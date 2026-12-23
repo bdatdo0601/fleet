@@ -74,10 +74,9 @@ export interface AssistantConfig {
   notifications?: {
     enabled?: boolean;
     fleet_base_url?: string;
-    discord_webhook_op_ref?: string;
-    discord_channel_op_refs?: { [key: string]: string };
     notify_approvals?: boolean;
     min_priority?: string;
+    async_notify_min_seconds?: number;
   };
   discord?: {
     enabled?: boolean;
@@ -89,9 +88,6 @@ export interface AssistantConfig {
     channels?: { [key: string]: string };
     allow_approvals?: boolean;
     auto_approve?: boolean;
-    mirror_web_turns?: boolean;
-    silent_web_mirrors?: boolean;
-    async_ping_min_seconds?: number;
     fleet_base_url?: string;
   };
   sandbox?: {
@@ -136,6 +132,7 @@ export interface AssistantConfig {
     alerting?: {
       smart_ping_gate?: boolean;
       default_policy?: {
+        notify_mode?: string;
         discord_ping?: string;
         channel_notify?: string;
       };

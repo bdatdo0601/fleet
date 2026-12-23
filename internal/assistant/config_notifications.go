@@ -9,7 +9,6 @@ import (
 
 func normalizeNotificationsConfig(n NotificationsConfig) NotificationsConfig {
 	n.FleetBaseURL = strings.TrimRight(strings.TrimSpace(n.FleetBaseURL), "/")
-	n.DiscordWebhookOPRef = strings.TrimSpace(n.DiscordWebhookOPRef)
 	if n.NotifyApprovals == nil {
 		t := true
 		n.NotifyApprovals = &t
@@ -20,16 +19,10 @@ func normalizeNotificationsConfig(n NotificationsConfig) NotificationsConfig {
 	default:
 		n.MinPriority = "normal"
 	}
-	if len(n.DiscordChannelOPRefs) > 0 {
-		clean := make(map[string]string, len(n.DiscordChannelOPRefs))
-		for k, v := range n.DiscordChannelOPRefs {
-			ck := strings.ToLower(strings.TrimSpace(k))
-			cv := strings.TrimSpace(v)
-			if ck != "" && cv != "" {
-				clean[ck] = cv
-			}
-		}
-		n.DiscordChannelOPRefs = clean
+	if n.AsyncNotifyMinSeconds <= 0 {
+		n.AsyncNotifyMinSeconds = DefaultAsyncNotifyMinSec
+	} else {
+		n.AsyncNotifyMinSeconds = min(n.AsyncNotifyMinSeconds, 3600)
 	}
 	return n
 }
@@ -47,19 +40,6 @@ func normalizeDiscordConfig(d DiscordConfig) DiscordConfig {
 	if d.AllowApprovals == nil {
 		t := true
 		d.AllowApprovals = &t
-	}
-	if d.MirrorWebTurns == nil {
-		t := true
-		d.MirrorWebTurns = &t
-	}
-	if d.SilentWebMirrors == nil {
-		t := true
-		d.SilentWebMirrors = &t
-	}
-	if d.AsyncPingMinSeconds <= 0 {
-		d.AsyncPingMinSeconds = DefaultDiscordAsyncPingMinSec
-	} else {
-		d.AsyncPingMinSeconds = min(d.AsyncPingMinSeconds, 3600)
 	}
 	if len(d.Channels) > 0 {
 		clean := make(map[string]string, len(d.Channels))

@@ -580,8 +580,8 @@ func TestTopicResolveToolPreventsNeedsUserReflag(t *testing.T) {
 	if reloaded.Status != TopicStatusDone || reloaded.NeedsUser {
 		t.Fatalf("expected finishTurnSuccess not to re-flag resolved topic, got %+v", reloaded)
 	}
-	if shouldSendDiscordPingForTurnCore(DiscordConfig{}, EventsConfig{}, opts, "Resolved", nil, false, time.Now(), false) {
-		t.Fatal("expected resolved turn not to ping Discord")
+	if shouldNotifyForTurnCore(NotificationsConfig{}, EventsConfig{}, opts, "Resolved", nil, false, time.Now(), false) {
+		t.Fatal("expected resolved turn not to notify")
 	}
 	if shouldIncludeDiscordDismiss(opts) {
 		t.Fatal("expected resolved turn not to include Discord Dismiss button")

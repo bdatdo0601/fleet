@@ -359,4 +359,110 @@ describe('service worker cache versioning and fetch routing', () => {
     expect(store?.has('/assets/app-abc12345.js') ?? false).toBe(false);
     expect(store?.has('/assets/vendor-def67890.js') ?? false).toBe(false);
   });
+
+  it('displays Web Push notifications and handles notification clicks', async () => {
+    const shown: { title: string; options: NotificationOptions }[] = [];
+    const opened: string[] = [];
+    const focused: string[] = [];
+    const posted: { url: string; msg: { type: string; url: string } }[] = [];
+
+    let clientsList: {
+      url: string;
+      focus: () => Promise<void>;
+      postMessage: (msg: { type: string; url: string }) => void;
+    }[] = [];
+
+    const sw = createSwHandlers(manifest, 'https://fleet.test', {
+      origin: 'https://fleet.test',
+      showNotification: (title, options) => {
+        shown.push({ title, options });
+
+        return Promise.resolve();
+      },
+      matchAllClients: () => Promise.resolve(clientsList),
+      openWindow: (url) => {
+        opened.push(url);
+
+        return Promise.resolve();
+      },
+    });
+
+    const jsonPush = makeExtendableHarness();
+    sw.onPush({
+      ...jsonPush.event,
+      data: {
+        text: () =>
+          JSON.stringify({
+            title: 'Approval needed',
+            body: 'Run deploy script',
+            tag: 'approval:apr-1',
+            url: '/#chat/work?topic=t1',
+            channel_id: 'work',
+            topic_id: 't1',
+            approval_id: 'apr-1',
+          }),
+      },
+    });
+    await jsonPush.flush();
+
+    expect(shown[0]?.title).toBe('Approval needed');
+    expect(shown[0]?.options.body).toBe('Run deploy script');
+    expect(shown[0]?.options.tag).toBe('approval:apr-1');
+    expect(shown[0]?.options.icon).toBe('/assets/icon-192.png');
+
+    const textPush = makeExtendableHarness();
+    sw.onPush({ ...textPush.event, data: { text: () => 'Plain alert text' } });
+    await textPush.flush();
+    expect(shown[1]?.title).toBe('Fleet Assistant');
+    expect(shown[1]?.options.body).toBe('Plain alert text');
+
+    const emptyPush = makeExtendableHarness();
+    sw.onPush({ ...emptyPush.event, data: null });
+    await emptyPush.flush();
+    expect(shown[2]?.title).toBe('Fleet Assistant');
+
+    let closedCount = 0;
+    clientsList = [
+      {
+        url: 'https://fleet.test/#overview',
+        focus: () => {
+          focused.push('https://fleet.test/#overview');
+
+          return Promise.resolve();
+        },
+        postMessage: (msg) => {
+          posted.push({ url: 'https://fleet.test/#overview', msg });
+        },
+      },
+    ];
+    const clickFocus = makeExtendableHarness();
+    sw.onNotificationClick({
+      ...clickFocus.event,
+      notification: {
+        data: { url: '/#chat/work?topic=t1', channel_id: 'work', topic_id: 't1', approval_id: '' },
+        close: () => {
+          closedCount += 1;
+        },
+      },
+    });
+    await clickFocus.flush();
+    expect(closedCount).toBe(1);
+    expect(focused).toEqual(['https://fleet.test/#overview']);
+    expect(posted[0]?.msg).toEqual({ type: 'fleet-push-navigate', url: '/#chat/work?topic=t1' });
+
+    clientsList = [];
+    const clickOpen = makeExtendableHarness();
+    sw.onNotificationClick({
+      ...clickOpen.event,
+      notification: {
+        data: { url: '/#chat/general', channel_id: 'general', topic_id: '', approval_id: '' },
+        close: () => {
+          closedCount += 1;
+        },
+      },
+    });
+    await clickOpen.flush();
+    expect(closedCount).toBe(2);
+    expect(opened).toEqual(['/#chat/general']);
+  });
 });

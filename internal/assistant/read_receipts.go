@@ -608,29 +608,6 @@ func (e *Engine) waitForOutboxReadReceipt(ctx context.Context, cfg Config, item 
 	}, key)
 }
 
-func (e *Engine) suppressTurnPingIfRead(
-	ctx context.Context,
-	cfg Config,
-	channelID string,
-	opts turnOptions,
-	assistantMsgID int64,
-	mirrorAllowed bool,
-	dec *discordDeliveryDecision,
-) {
-	if e == nil || dec == nil {
-		return
-	}
-	wouldNotify := dec.Notify || (mirrorAllowed && !dec.SilentMirror)
-	if !wouldNotify || opts.TriggerSource == "discord" || assistantMsgID <= 0 {
-		return
-	}
-	if e.waitForMessageReadReceipt(ctx, cfg, channelID, opts.TopicID, assistantMsgID) {
-		dec.Notify = false
-		dec.MentionUser = false
-		dec.SilentMirror = true
-	}
-}
-
 func (e *Engine) recordImplicitEnqueueReadReceipt(channelID, topicID, source string, replyToID, msgID int64) {
 	if e == nil || source == "escalation" || source == "timer" || source == "event_digest" {
 		return
@@ -650,7 +627,7 @@ func (e *Engine) recordImplicitEnqueueReadReceipt(channelID, topicID, source str
 	}
 }
 
-func (e *Engine) dispatchApprovalNotification(ctx context.Context, ch Channel, apr Approval, triggerSource string, allowWebhookFallback bool) {
+func (e *Engine) dispatchApprovalNotification(ctx context.Context, ch Channel, apr Approval, triggerSource string, allowExternalNotify bool) {
 	if e == nil || e.IsApprovalReadOrDecided(apr.ID) {
 		return
 	}
@@ -661,7 +638,11 @@ func (e *Engine) dispatchApprovalNotification(ctx context.Context, ch Channel, a
 		if e.IsApprovalReadOrDecided(apr.ID) {
 			return
 		}
-		if triggerSource != "discord" && e.waitForApprovalReadReceipt(nCtx, liveCfg, apr) {
+		if triggerSource == "discord" {
+			_ = e.sendApprovalToDiscord(nCtx, liveCfg, ch, apr)
+			return
+		}
+		if e.waitForApprovalReadReceipt(nCtx, liveCfg, apr) {
 			return
 		}
 		if e.IsApprovalReadOrDecided(apr.ID) {
@@ -679,35 +660,35 @@ func (e *Engine) dispatchApprovalNotification(ctx context.Context, ch Channel, a
 			TimeSensitive:    true,
 			Urgent:           true,
 			ExplicitOptIn:    true,
-			HasDiscordCh:     resolveDiscordTargetChannelID(liveCfg.Discord, ch.ID, true) != "",
 			WebViewingTarget: viewingTarget,
 			WebActiveOther:   activeOther,
 			QuietHours:       inQuietHours(liveCfg.Events, now),
 			ChannelPolicy:    pol,
 			Now:              now,
 			BaseReason:       "approval",
-		}, liveCfg.Discord.AuthorizedUserID)
-		if dec.Action == NotifyActionDrop {
+		})
+		if dec.Action != NotifyActionNotify && dec.Action != NotifyActionUrgent {
 			return
 		}
-		sentInteractive := dec.PostToDiscord && e.sendApprovalToDiscord(nCtx, liveCfg, ch, apr, dec.Silent, dec.MentionUser)
-		if !sentInteractive && allowWebhookFallback && liveCfg.Notifications.Enabled && (liveCfg.Notifications.NotifyApprovals == nil || *liveCfg.Notifications.NotifyApprovals) {
-			fields := []NotificationField{
-				{Name: "Channel", Value: "#" + cmp.Or(ch.ID, "general"), Inline: true},
-				{Name: "Risk", Value: apr.RiskLevel, Inline: true},
-			}
-			_ = e.dispatchNotification(nCtx, Notification{
-				Category:   "approval",
-				ChannelID:  ch.ID,
-				TopicID:    apr.TopicID,
-				MessageID:  apr.MessageID,
-				ApprovalID: apr.ID,
-				Priority:   "urgent",
-				Title:      "Approval needed: " + apr.ToolName,
-				Summary:    apr.Summary,
-				Silent:     dec.Silent,
-				Fields:     fields,
-			})
+		if !allowExternalNotify || !liveCfg.Notifications.Enabled || (liveCfg.Notifications.NotifyApprovals != nil && !*liveCfg.Notifications.NotifyApprovals) {
+			return
 		}
+		fields := []NotificationField{
+			{Name: "Channel", Value: "#" + cmp.Or(ch.ID, "general"), Inline: true},
+			{Name: "Risk", Value: apr.RiskLevel, Inline: true},
+		}
+		_ = e.dispatchNotification(nCtx, Notification{
+			Category:   "approval",
+			ChannelID:  ch.ID,
+			TopicID:    apr.TopicID,
+			MessageID:  apr.MessageID,
+			ApprovalID: apr.ID,
+			Priority:   "urgent",
+			Title:      "Approval needed: " + apr.ToolName,
+			Summary:    apr.Summary,
+			DeepLink:   buildFleetRelativeDeepLink(ch.ID, apr.TopicID, apr.MessageID),
+			Silent:     dec.Silent,
+			Fields:     fields,
+		})
 	})
 }

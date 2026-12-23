@@ -115,17 +115,13 @@ func (e *Engine) deliverEvaluatedOutboxNotification(reqCtx context.Context, cfg 
 	case NotifyActionDefer:
 		e.logOutboxDeferredOnce(item)
 		return
-	}
-	loud := dec.Action == NotifyActionNotify || dec.Action == NotifyActionUrgent
-
-	if cfg.Discord.Enabled && e.sendOutboxToDiscord(reqCtx, cfg, item, dec) {
-		if loud {
-			e.recordLoudPing(now)
-		}
-		e.warnErr("mark outbox delivered failed", e.store.MarkOutboxDelivered(item.ID), "outbox_id", item.ID)
+	case NotifyActionSilent:
+		e.warnErr("mark silent outbox delivered failed", e.store.MarkOutboxDelivered(item.ID), "outbox_id", item.ID)
 		e.clearOutboxTracking(item.ID)
 		return
 	}
+	loud := dec.Action == NotifyActionNotify || dec.Action == NotifyActionUrgent
+
 	if !cfg.Notifications.Enabled {
 		if canDeliverOutboxExternally(cfg, item) {
 			e.setOutboxRetryAfter(item.ID, now.Add(5*time.Minute))
@@ -139,6 +135,7 @@ func (e *Engine) deliverEvaluatedOutboxNotification(reqCtx context.Context, cfg 
 		Priority:  item.Priority,
 		Title:     cmp.Or(item.Title, "Assistant Notification"),
 		Summary:   item.Body,
+		DeepLink:  buildFleetRelativeDeepLink(item.ChannelID, "", 0),
 		Silent:    dec.Silent,
 	}); err == nil {
 		if loud {

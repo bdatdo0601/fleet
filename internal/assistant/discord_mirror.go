@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -9,7 +8,7 @@ import (
 	"time"
 )
 
-func buildMirrorDiscordBody(content string, widgets []WidgetPayload, hasChoiceButtons bool) (string, []map[string]any, bool) {
+func buildDiscordReplyBody(content string, widgets []WidgetPayload, hasChoiceButtons bool) (string, []map[string]any, bool) {
 	embeds, hasRichUI := widgetsToDiscordEmbeds(widgets, hasChoiceButtons)
 	return strings.TrimSpace(content), embeds, hasRichUI
 }
@@ -24,42 +23,7 @@ func resolveDiscordTargetChannelID(cfg DiscordConfig, fleetCh string, fallbackGe
 	return ""
 }
 
-func shouldSendPingByTriggerSourceCore(cfg DiscordConfig, eventsCfg EventsConfig, opts turnOptions, content string, widgets []WidgetPayload, webViewing bool, now time.Time, ignoreQuiet bool) bool {
-	quietNow := !ignoreQuiet && inQuietHours(eventsCfg, now)
-	switch opts.TriggerSource {
-	case "web", "chat", "":
-		if opts.TurnStartedAt.IsZero() || webViewing {
-			return false
-		}
-		minDur := time.Duration(max(cfg.AsyncPingMinSeconds, 1)) * time.Second
-		return now.Sub(opts.TurnStartedAt) >= minDur
-	case "agent_watch", "agent_handoff", "conversation_delegation", "timer":
-		return true
-	case "event":
-		return opts.EventType == "agent.transition" && !quietNow
-	case "event_batch":
-		if opts.ProactiveDecision == "escalate" {
-			return true
-		}
-		return opts.ProactiveDecision == "suggest" && !quietNow
-	case "event_digest":
-		return isBriefingTurnActionable(content, widgets) && !quietNow
-	default:
-		return false
-	}
-}
-
-func shouldSendDiscordPingForTurnCore(cfg DiscordConfig, eventsCfg EventsConfig, opts turnOptions, content string, widgets []WidgetPayload, webViewing bool, now time.Time, ignoreQuiet bool) bool {
-	if opts.TopicResolvedInTurn || opts.TriggerSource == "discord" || opts.ProactiveDecision == "quiet_prep" {
-		return false
-	}
-	if opts.NotifyOnDone || opts.CriticalSystemAlert {
-		return true
-	}
-	return shouldSendPingByTriggerSourceCore(cfg, eventsCfg, opts, content, widgets, webViewing, now, ignoreQuiet)
-}
-
-func (e *Engine) sendDiscordMirrorChunk(ctx context.Context, api *discordAPI, tok, discChannelID, deepLink string, payload map[string]any, attachments []discordUploadFile) (string, error) {
+func (e *Engine) sendDiscordReplyChunk(ctx context.Context, api *discordAPI, tok, discChannelID, deepLink string, payload map[string]any, attachments []discordUploadFile) (string, error) {
 	if len(attachments) == 0 {
 		return api.CreateMessage(ctx, tok, discChannelID, payload)
 	}
@@ -90,81 +54,22 @@ func (e *Engine) activeTopicSlug(channelID, topicID string) string {
 	return ""
 }
 
-func (e *Engine) mirrorWebUserPrompt(ctx context.Context, tok, fleetChID, discChannelID string, opts turnOptions) {
-	if opts.TriggerSource != "web" && opts.TriggerSource != "chat" {
+// replyTurnToDiscord sends assistant replies exclusively for turns that originated in Discord.
+func (e *Engine) replyTurnToDiscord(ctx context.Context, cfg Config, ch Channel, opts turnOptions, assistantMsgID int64, content string, widgets []WidgetPayload) {
+	if !cfg.Discord.Enabled || (opts.TriggerSource != "discord" && !opts.ReplyToDiscord) || ch.ID == "events" {
 		return
 	}
-	userText := strings.TrimSpace(opts.TriggerUserText)
-	if userText == "" {
-		return
-	}
-	singleLine := strings.Join(strings.Fields(userText), " ")
-	payload := map[string]any{
-		"content": "> **You:** " + truncateText(singleLine, 400),
-		"flags":   discordFlagSuppressNotifications,
-	}
-	msgID, err := e.discordClient().CreateMessage(ctx, tok, discChannelID, payload)
-	if err != nil {
-		e.log().Warn("discord mirror web user prompt failed", "channel_id", fleetChID, "err", err)
-		return
-	}
-	if msgID != "" {
-		e.warnErr("set discord cursor failed", e.store.SetDiscordCursor(fleetChID, discChannelID, msgID), "channel_id", fleetChID)
-		if opts.UserMessageID > 0 {
-			e.warnErr("record external message ref failed", e.store.RecordExternalMessageRef("discord", msgID, opts.UserMessageID, fleetChID, opts.TopicID), "channel_id", fleetChID)
-		}
-	}
-}
-
-func (e *Engine) deferQuietHoursTurnPing(channelID string, assistantMsgID int64, content string, _ turnOptions, dec discordDeliveryDecision) {
-	if e == nil || e.store == nil || !dec.DeferredByQuietHours {
-		return
-	}
-	if assistantMsgID > 0 && e.IsMessageRead(channelID, assistantMsgID) {
-		return
-	}
-	priority := "normal"
-	if dec.Urgent {
-		priority = "urgent"
-	}
-	title := cmp.Or(extractNotificationHeadline(content), "#"+channelID+" update")
-	body := truncateText(strings.TrimSpace(content), 300)
-	if item, err := e.store.AddOutboxWithOptions(OutboxInput{
-		ChannelID:     channelID,
-		Priority:      priority,
-		Title:         title,
-		Body:          body,
-		Actionable:    true,
-		TimeSensitive: dec.Urgent,
-	}); err == nil {
-		e.publishEvent(StreamEvent{Type: "outbox", ChannelID: channelID, Data: item})
-		e.logOutboxDeferredOnce(item)
-	}
-}
-
-func (e *Engine) mirrorTurnToDiscord(ctx context.Context, cfg Config, ch Channel, opts turnOptions, assistantMsgID int64, content string, widgets []WidgetPayload) bool {
-	if !cfg.Discord.Enabled || ch.ID == "events" {
-		return false
-	}
-	now := time.Now()
 	discChannelID := resolveDiscordTargetChannelID(cfg.Discord, ch.ID, false)
-	dec := e.resolveTurnDiscordDelivery(ctx, cfg, ch, opts, content, widgets, e.IsWebUserViewing(now), now)
-	mirrorAllowed := dec.Mirror && discChannelID != ""
-	e.deferQuietHoursTurnPing(ch.ID, assistantMsgID, content, opts, dec)
-	if !mirrorAllowed {
-		return false
+	if discChannelID == "" {
+		return
 	}
-	e.suppressTurnPingIfRead(ctx, cfg, ch.ID, opts, assistantMsgID, mirrorAllowed, &dec)
 	tok, err := e.resolveDiscordBotToken(ctx, cfg.Discord)
 	if err != nil {
-		return false
+		return
 	}
 	topicSlug := e.activeTopicSlug(ch.ID, opts.TopicID)
 	deepLink := buildFleetMessageDeepLink(cfg.Discord.FleetBaseURL, ch.ID, opts.TopicID, assistantMsgID)
-	e.mirrorWebUserPrompt(ctx, tok, ch.ID, discChannelID, opts)
-	mirrorMention := dec.MentionUser && !dec.SilentMirror
-	e.deliverAssistantMirror(ctx, tok, ch.ID, opts, assistantMsgID, discChannelID, deepLink, topicSlug, content, widgets, dec.SilentMirror, mirrorMention)
-	return !dec.SilentMirror
+	e.deliverAssistantReply(ctx, tok, ch.ID, opts, assistantMsgID, discChannelID, deepLink, topicSlug, content, widgets)
 }
 
 func shouldIncludeDiscordDismiss(opts turnOptions) bool {
@@ -183,16 +88,11 @@ func shouldIncludeDiscordDismiss(opts turnOptions) bool {
 	}
 }
 
-func (e *Engine) deliverAssistantMirror(ctx context.Context, tok, fleetChID string, opts turnOptions, assistantMsgID int64, discChannelID, deepLink, topicSlug, content string, widgets []WidgetPayload, silent, mentionUser bool) {
+func (e *Engine) deliverAssistantReply(ctx context.Context, tok, fleetChID string, opts turnOptions, assistantMsgID int64, discChannelID, deepLink, topicSlug, content string, widgets []WidgetPayload) {
 	choiceBtns := extractDiscordChoiceButtons(assistantMsgID, widgets)
-	bodyText, embeds, hasRichUI := buildMirrorDiscordBody(content, widgets, len(choiceBtns) > 0)
+	bodyText, embeds, hasRichUI := buildDiscordReplyBody(content, widgets, len(choiceBtns) > 0)
 	attachments, skippedFiles := e.collectDiscordFiles(widgets)
 	var out strings.Builder
-	if mentionUser {
-		if uid := strings.TrimSpace(e.Config().Discord.AuthorizedUserID); uid != "" {
-			out.WriteString("<@" + uid + "> ")
-		}
-	}
 	out.WriteString(bodyText)
 	if len(skippedFiles) > 0 {
 		fmt.Fprintf(&out, "\n\n*File(s) available in Fleet Console (%s)*", strings.Join(skippedFiles, ", "))
@@ -206,22 +106,19 @@ func (e *Engine) deliverAssistantMirror(ctx context.Context, tok, fleetChID stri
 	}
 	includeDismiss := shouldIncludeDiscordDismiss(opts)
 	includeMute := includeDismiss && e.hasTopicMuteSpec(opts.TopicID)
-	includeLink := (!silent || hasRichUI || len(skippedFiles) > 0 || includeDismiss) && deepLink != ""
+	includeLink := (hasRichUI || len(skippedFiles) > 0 || includeDismiss) && deepLink != ""
 	components := buildDiscordMessageRows(choiceBtns, opts.TopicID, includeDismiss, includeMute, includeLink, deepLink)
 	chunks := splitDiscordContent(out.String(), 1900)
 	if len(chunks) == 0 && (len(embeds) > 0 || len(attachments) > 0 || len(components) > 0) {
 		chunks = []string{""}
 	}
-	e.deliverDiscordMirrorChunks(ctx, tok, fleetChID, opts.TopicID, assistantMsgID, discChannelID, deepLink, opts.ReplyToExternalID, chunks, embeds, components, attachments, silent)
+	e.deliverDiscordReplyChunks(ctx, tok, fleetChID, opts.TopicID, assistantMsgID, discChannelID, deepLink, opts.ReplyToExternalID, chunks, embeds, components, attachments)
 }
 
-func (e *Engine) deliverDiscordMirrorChunks(ctx context.Context, tok, fleetChID, topicID string, assistantMsgID int64, discChannelID, deepLink, replyTo string, chunks []string, embeds, components []map[string]any, attachments []discordUploadFile, silent bool) {
+func (e *Engine) deliverDiscordReplyChunks(ctx context.Context, tok, fleetChID, topicID string, assistantMsgID int64, discChannelID, deepLink, replyTo string, chunks []string, embeds, components []map[string]any, attachments []discordUploadFile) {
 	api := e.discordClient()
 	for i, chunk := range chunks {
 		payload := map[string]any{"content": chunk}
-		if silent || i > 0 {
-			payload["flags"] = discordFlagSuppressNotifications
-		}
 		if i == 0 && replyTo != "" {
 			payload["message_reference"] = map[string]string{"message_id": replyTo}
 		}
@@ -237,9 +134,9 @@ func (e *Engine) deliverDiscordMirrorChunks(ctx context.Context, tok, fleetChID,
 			}
 			chunkAtts = attachments
 		}
-		msgID, pErr := e.sendDiscordMirrorChunk(ctx, api, tok, discChannelID, deepLink, payload, chunkAtts)
+		msgID, pErr := e.sendDiscordReplyChunk(ctx, api, tok, discChannelID, deepLink, payload, chunkAtts)
 		if pErr != nil {
-			e.log().Warn("discord mirror chunk delivery failed", "channel_id", fleetChID, "chunk", i, "err", pErr)
+			e.log().Warn("discord reply chunk delivery failed", "channel_id", fleetChID, "chunk", i, "err", pErr)
 			continue
 		}
 		if msgID != "" {
@@ -308,7 +205,7 @@ func (e *Engine) syncDiscordWidgetActions(ctx context.Context, msgs []Message, s
 	}
 }
 
-func (e *Engine) sendApprovalToDiscord(ctx context.Context, cfg Config, ch Channel, apr Approval, silent, mentionUser bool) bool {
+func (e *Engine) sendApprovalToDiscord(ctx context.Context, cfg Config, ch Channel, apr Approval) bool {
 	if !cfg.Discord.Enabled {
 		return false
 	}
@@ -324,14 +221,6 @@ func (e *Engine) sendApprovalToDiscord(ctx context.Context, cfg Config, ch Chann
 	}
 	deepLink := buildFleetMessageDeepLink(cfg.Discord.FleetBaseURL, ch.ID, apr.TopicID, apr.MessageID)
 	payload := buildApprovalDiscordPayload(apr, deepLink)
-	if silent {
-		payload["flags"] = discordFlagSuppressNotifications
-	} else if mentionUser {
-		if uid := strings.TrimSpace(cfg.Discord.AuthorizedUserID); uid != "" {
-			cur, _ := payload["content"].(string)
-			payload["content"] = truncateText("<@"+uid+"> "+cur, 1950)
-		}
-	}
 	msgID, err := e.discordClient().CreateMessage(reqCtx, tok, discChannelID, payload)
 	if err != nil {
 		e.log().Warn("discord approval delivery failed", "channel_id", ch.ID, "approval_id", apr.ID, "err", err)
@@ -339,64 +228,6 @@ func (e *Engine) sendApprovalToDiscord(ctx context.Context, cfg Config, ch Chann
 	}
 	if msgID != "" && discChannelID == cfg.Discord.Channels[ch.ID] {
 		e.warnErr("set discord cursor failed", e.store.SetDiscordCursor(ch.ID, discChannelID, msgID), "channel_id", ch.ID)
-	}
-	return true
-}
-
-func buildOutboxDiscordPayload(item OutboxItem, deepLink string, silent, mentionUser bool, authorizedUserID string) map[string]any {
-	title := cmp.Or(strings.TrimSpace(item.Title), "Assistant Notification")
-	body := truncateText(strings.TrimSpace(item.Body), 1500)
-	headline := extractNotificationHeadline(title + " — " + body)
-	if mentionUser && !silent {
-		if uid := strings.TrimSpace(authorizedUserID); uid != "" {
-			headline = truncateText("<@"+uid+"> "+headline, 1950)
-		}
-	}
-	payload := map[string]any{
-		"content": headline,
-		"embeds": []map[string]any{{
-			"title":       truncateText(title, 120),
-			"description": body,
-			"url":         deepLink,
-			"color":       discordEmbedColor(Notification{Category: "outbox", Priority: item.Priority}),
-			"fields": []map[string]any{
-				{"name": "Channel", "value": "#" + item.ChannelID, "inline": true},
-				{"name": "Priority", "value": cmp.Or(item.Priority, "normal"), "inline": true},
-			},
-			"footer":    map[string]string{"text": "Fleet Assistant · Proactive alert"},
-			"timestamp": time.Now().UTC().Format(time.RFC3339),
-		}},
-	}
-	if silent {
-		payload["flags"] = discordFlagSuppressNotifications
-	}
-	if deepLink != "" {
-		payload["components"] = buildDiscordActionRow([]map[string]any{buildDiscordLinkButton(deepLink)})
-	}
-	return payload
-}
-
-func (e *Engine) sendOutboxToDiscord(ctx context.Context, cfg Config, item OutboxItem, dec NotificationDecision) bool {
-	if !cfg.Discord.Enabled || item.ChannelID == "events" || !dec.PostToDiscord {
-		return false
-	}
-	discChannelID := resolveDiscordTargetChannelID(cfg.Discord, item.ChannelID, true)
-	if discChannelID == "" {
-		return false
-	}
-	tok, err := e.resolveDiscordBotToken(ctx, cfg.Discord)
-	if err != nil {
-		return false
-	}
-	deepLink := buildFleetDeepLink(cfg.Discord.FleetBaseURL, item.ChannelID)
-	payload := buildOutboxDiscordPayload(item, deepLink, dec.Silent, dec.MentionUser, cfg.Discord.AuthorizedUserID)
-	msgID, err := e.discordClient().CreateMessage(ctx, tok, discChannelID, payload)
-	if err != nil {
-		e.log().Warn("discord outbox delivery failed", "channel_id", item.ChannelID, "outbox_id", item.ID, "err", err)
-		return false
-	}
-	if msgID != "" && discChannelID == cfg.Discord.Channels[item.ChannelID] {
-		e.warnErr("set discord cursor failed", e.store.SetDiscordCursor(item.ChannelID, discChannelID, msgID), "channel_id", item.ChannelID)
 	}
 	return true
 }

@@ -23,9 +23,6 @@ const (
 	// Intents: GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | DIRECT_MESSAGES (1<<12) | MESSAGE_CONTENT (1<<15) = 37377
 	discordGatewayIntents = 37377
 
-	// Discord message flag SUPPRESS_NOTIFICATIONS (1 << 12): silent history mirror without push ping.
-	discordFlagSuppressNotifications = 1 << 12
-
 	defaultDiscordMaxUploadBytes int64 = 10 * 1024 * 1024
 	discordUploadSafetyMargin    int64 = 256 * 1024
 	discordMaxFilesPerMessage          = 10

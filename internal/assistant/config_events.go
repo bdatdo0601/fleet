@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
@@ -57,13 +58,32 @@ type EventInboxConfig struct {
 	PullSources       []PullSourceConfig           `json:"pull_sources,omitempty"`
 }
 
-// ChannelAlertPolicy controls per-channel Discord notification loudness (via flags: 4096) and System-1 hints.
+// ChannelAlertPolicy controls per-channel notification loudness and delivery gating.
 type ChannelAlertPolicy struct {
-	DiscordPing           string `json:"discord_ping,omitempty"`   // opt_in | smart | always | action_only | urgent_only | never
+	NotifyMode            string `json:"notify_mode,omitempty"`    // opt_in | smart | always | action_only | urgent_only | never
 	ChannelNotify         string `json:"channel_notify,omitempty"` // smart | silent | loud | off
 	AllowQuietHoursBypass *bool  `json:"allow_quiet_hours_bypass,omitempty"`
-	MentionOnUrgent       *bool  `json:"mention_on_urgent,omitempty"`
 	Notes                 string `json:"notes,omitempty"`
+}
+
+// UnmarshalJSON accepts legacy "discord_ping" as an alias for "notify_mode".
+func (p *ChannelAlertPolicy) UnmarshalJSON(data []byte) error {
+	type plainPolicy struct {
+		NotifyMode            string `json:"notify_mode,omitempty"`
+		DiscordPing           string `json:"discord_ping,omitempty"`
+		ChannelNotify         string `json:"channel_notify,omitempty"`
+		AllowQuietHoursBypass *bool  `json:"allow_quiet_hours_bypass,omitempty"`
+		Notes                 string `json:"notes,omitempty"`
+	}
+	var raw plainPolicy
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	p.NotifyMode = cmp.Or(strings.TrimSpace(raw.NotifyMode), strings.TrimSpace(raw.DiscordPing))
+	p.ChannelNotify = raw.ChannelNotify
+	p.AllowQuietHoursBypass = raw.AllowQuietHoursBypass
+	p.Notes = raw.Notes
+	return nil
 }
 
 const (
@@ -73,7 +93,7 @@ const (
 	MaxReadReceiptGraceSeconds = 30
 )
 
-// AlertingConfig configures adaptive per-channel Discord ping and notification gating.
+// AlertingConfig configures adaptive per-channel notification gating.
 type AlertingConfig struct {
 	SmartPingGate           *bool                         `json:"smart_ping_gate,omitempty"`
 	ReadReceiptGraceSeconds *int                          `json:"read_receipt_grace_seconds,omitempty"`
@@ -177,10 +197,9 @@ func DefaultAlertingConfig() AlertingConfig {
 		SmartPingGate:           &on,
 		ReadReceiptGraceSeconds: &grace,
 		DefaultPolicy: ChannelAlertPolicy{
-			DiscordPing:           "opt_in",
+			NotifyMode:            "opt_in",
 			ChannelNotify:         "smart",
 			AllowQuietHoursBypass: &off,
-			MentionOnUrgent:       &on,
 		},
 	}
 }
@@ -306,17 +325,15 @@ func normalizeEventInboxConfig(in EventInboxConfig) EventInboxConfig {
 }
 
 func normalizeChannelAlertPolicy(p ChannelAlertPolicy, isDefault bool, def ChannelAlertPolicy) ChannelAlertPolicy {
-	p.DiscordPing = strings.ToLower(strings.TrimSpace(p.DiscordPing))
+	p.NotifyMode = strings.ToLower(strings.TrimSpace(p.NotifyMode))
 	p.ChannelNotify = strings.ToLower(strings.TrimSpace(p.ChannelNotify))
 	p.Notes = truncateText(strings.TrimSpace(p.Notes), 400)
 	if isDefault {
-		p.DiscordPing = cmp.Or(p.DiscordPing, def.DiscordPing)
+		p.NotifyMode = cmp.Or(p.NotifyMode, def.NotifyMode)
 		p.ChannelNotify = cmp.Or(p.ChannelNotify, def.ChannelNotify)
 		p.AllowQuietHoursBypass = cloneBoolPtr(p.AllowQuietHoursBypass, def.AllowQuietHoursBypass)
-		p.MentionOnUrgent = cloneBoolPtr(p.MentionOnUrgent, def.MentionOnUrgent)
 	} else {
 		p.AllowQuietHoursBypass = cloneBoolPtr(p.AllowQuietHoursBypass, nil)
-		p.MentionOnUrgent = cloneBoolPtr(p.MentionOnUrgent, nil)
 	}
 	return p
 }
@@ -565,10 +582,10 @@ func validateAlertingConfig(a AlertingConfig) error {
 }
 
 func validateChannelAlertPolicy(prefix string, p ChannelAlertPolicy) error {
-	switch p.DiscordPing {
+	switch p.NotifyMode {
 	case "", "opt_in", "smart", "always", "action_only", "urgent_only", "never":
 	default:
-		return newErr(fmt.Sprintf("%s.discord_ping invalid %q (expected opt_in, smart, always, action_only, urgent_only, or never)", prefix, p.DiscordPing), http.StatusBadRequest)
+		return newErr(fmt.Sprintf("%s.notify_mode invalid %q (expected opt_in, smart, always, action_only, urgent_only, or never)", prefix, p.NotifyMode), http.StatusBadRequest)
 	}
 	switch p.ChannelNotify {
 	case "", "smart", "silent", "loud", "off":

@@ -278,6 +278,7 @@ func (e *Engine) executeAutoApprovedPause(ctx context.Context, liveCfg Config, c
 		ReplyToID:           opts.ReplyToID,
 		AutoApprove:         opts.AutoApprove,
 		TriggerSource:       "approval",
+		ReplyToDiscord:      opts.ReplyToDiscord || strings.EqualFold(opts.TriggerSource, "discord"),
 		TriggerActor:        opts.TriggerActor,
 		TriggerDigestID:     opts.TriggerDigestID,
 		TriggerEventIDs:     opts.TriggerEventIDs,

@@ -318,9 +318,6 @@ func opRequiredByConfig(cfg Config) bool {
 	if cfg.Discord.Enabled && strings.TrimSpace(cfg.Discord.BotTokenOPRef) != "" {
 		return true
 	}
-	if cfg.Notifications.Enabled && (strings.TrimSpace(cfg.Notifications.DiscordWebhookOPRef) != "" || len(cfg.Notifications.DiscordChannelOPRefs) > 0) {
-		return true
-	}
 	if cfg.Events.Inbox.Enabled && (cfg.Events.Inbox.AWSAccessKeyOPRef != "" || cfg.Events.Inbox.AWSSecretKeyOPRef != "") {
 		return true
 	}

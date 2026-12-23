@@ -42,15 +42,14 @@ func (e *Engine) Status() map[string]any {
 }
 
 func isZeroNotificationsConfig(n NotificationsConfig) bool {
-	return n.NotifyApprovals == nil && !n.Enabled && n.DiscordWebhookOPRef == "" &&
-		len(n.DiscordChannelOPRefs) == 0 && n.FleetBaseURL == "" && n.MinPriority == ""
+	return n.NotifyApprovals == nil && !n.Enabled && n.FleetBaseURL == "" &&
+		n.MinPriority == "" && n.AsyncNotifyMinSeconds == 0
 }
 
 func isZeroDiscordConfig(d DiscordConfig) bool {
-	return d.AllowApprovals == nil && d.MirrorWebTurns == nil && d.SilentWebMirrors == nil &&
-		d.AutoSyncChannels == nil && !d.Enabled && !d.AutoApprove &&
+	return d.AllowApprovals == nil && d.AutoSyncChannels == nil && !d.Enabled && !d.AutoApprove &&
 		d.BotTokenOPRef == "" && d.AuthorizedUserID == "" && d.GuildID == "" &&
-		d.CategoryName == "" && d.AsyncPingMinSeconds == 0 && len(d.Channels) == 0 && d.FleetBaseURL == ""
+		d.CategoryName == "" && len(d.Channels) == 0 && d.FleetBaseURL == ""
 }
 
 func isZeroSandboxConfig(s SandboxConfig) bool {
@@ -93,9 +92,8 @@ func isZeroEventInboxConfig(in EventInboxConfig) bool {
 
 func isZeroAlertingConfig(a AlertingConfig) bool {
 	return a.SmartPingGate == nil && a.ReadReceiptGraceSeconds == nil && len(a.ChannelPolicies) == 0 &&
-		a.DefaultPolicy.DiscordPing == "" && a.DefaultPolicy.ChannelNotify == "" &&
-		a.DefaultPolicy.AllowQuietHoursBypass == nil && a.DefaultPolicy.MentionOnUrgent == nil &&
-		a.DefaultPolicy.Notes == ""
+		a.DefaultPolicy.NotifyMode == "" && a.DefaultPolicy.ChannelNotify == "" &&
+		a.DefaultPolicy.AllowQuietHoursBypass == nil && a.DefaultPolicy.Notes == ""
 }
 
 func isZeroTriageSettleAndModelConfig(t EventTriageConfig) bool {

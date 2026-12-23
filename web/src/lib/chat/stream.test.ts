@@ -313,6 +313,7 @@ describe('clean-slate stream state & SSE race regressions', () => {
       getRoute: () => 'chat',
       getActiveChatChannel: () => 'general',
       getAlertsActive: () => false,
+      getWebPushSubscribed: () => false,
       getOverview: () => null,
       getSseStatus: () => sseStatus,
       setSseStatus: (next) => {

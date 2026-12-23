@@ -2,11 +2,14 @@ package assistant
 
 import (
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -20,7 +23,7 @@ func TestAssistantConfigAlertsInstantAndValidated(t *testing.T) {
 	res, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
 		"action":                   "set_channel",
 		"channel_id":               "fleet-ops",
-		"discord_ping":             "urgent_only",
+		"policy_notify_mode":       "urgent_only",
 		"channel_notify":           "silent",
 		"allow_quiet_hours_bypass": true,
 		"notes":                    "Only wake me if prod or main CI is broken.",
@@ -33,11 +36,20 @@ func TestAssistantConfigAlertsInstantAndValidated(t *testing.T) {
 		t.Fatalf("unexpected set_channel result: %+v", resMap)
 	}
 	eff := effectiveChannelAlertPolicy(eng.Config().Events.Alerting, "fleet-ops")
-	if eff.DiscordPing != "urgent_only" || eff.ChannelNotify != "silent" || !boolPtrVal(eff.AllowQuietHoursBypass, false) || !strings.Contains(eff.Notes, "prod") {
+	if eff.NotifyMode != "urgent_only" || eff.ChannelNotify != "silent" || !boolPtrVal(eff.AllowQuietHoursBypass, false) || !strings.Contains(eff.Notes, "prod") {
 		t.Fatalf("unexpected effective policy: %+v", eff)
 	}
 
-	// 2. get returns effective_policy and quiet hours.
+	// 2. Legacy discord_ping key unmarshals cleanly into NotifyMode.
+	var legacy ChannelAlertPolicy
+	if err := json.Unmarshal([]byte(`{"discord_ping":"action_only","channel_notify":"smart"}`), &legacy); err != nil {
+		t.Fatalf("legacy ChannelAlertPolicy unmarshal failed: %v", err)
+	}
+	if legacy.NotifyMode != "action_only" || legacy.ChannelNotify != "smart" {
+		t.Fatalf("expected legacy discord_ping mapped to notify_mode=action_only, got %+v", legacy)
+	}
+
+	// 3. get returns effective_policy and quiet hours.
 	gotRaw, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
 		"action":     "get",
 		"channel_id": "fleet-ops",
@@ -45,27 +57,32 @@ func TestAssistantConfigAlertsInstantAndValidated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get alerts config failed: %v", err)
 	}
-	if gotMap := gotRaw.(map[string]any); gotMap["quiet_hours_start"] == "" {
+	gotMap := gotRaw.(map[string]any)
+	if gotMap["quiet_hours_start"] == "" {
 		t.Fatalf("expected quiet_hours_start in get output, got %+v", gotMap)
 	}
+	if _, hasNotif := gotMap["notifications"]; !hasNotif {
+		t.Fatalf("expected notifications summary in get output, got %+v", gotMap)
+	}
 
-	// 3. set_quiet_hours and set_global persist cleanly.
+	// 4. set_quiet_hours and set_global persist cleanly.
 	if _, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
-		"action":                "set_quiet_hours",
-		"quiet_hours_start":     "22:30",
-		"quiet_hours_end":       "06:30",
-		"timezone":              "UTC",
-		"waiting_dwell_minutes": 3,
-		"smart_ping_gate":       false,
+		"action":                   "set_quiet_hours",
+		"quiet_hours_start":        "22:30",
+		"quiet_hours_end":          "06:30",
+		"timezone":                 "UTC",
+		"waiting_dwell_minutes":    3,
+		"smart_ping_gate":          false,
+		"async_notify_min_seconds": 45,
 	}, "", chatCtx); err != nil {
 		t.Fatalf("set_quiet_hours failed: %v", err)
 	}
 	cfg := eng.Config()
-	if cfg.Events.QuietHoursStart != "22:30" || cfg.Events.WaitingDwellMinutes != 3 || boolPtrVal(cfg.Events.Alerting.SmartPingGate, true) {
-		t.Fatalf("unexpected global alerting config after set_quiet_hours: %+v", cfg.Events)
+	if cfg.Events.QuietHoursStart != "22:30" || cfg.Events.WaitingDwellMinutes != 3 || boolPtrVal(cfg.Events.Alerting.SmartPingGate, true) || cfg.Notifications.AsyncNotifyMinSeconds != 45 {
+		t.Fatalf("unexpected global alerting config after set_quiet_hours: events=%+v notifications=%+v", cfg.Events, cfg.Notifications)
 	}
 
-	// 4. remove_channel falls back to default_policy.
+	// 5. remove_channel falls back to default_policy.
 	if _, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
 		"action":     "remove_channel",
 		"channel_id": "fleet-ops",
@@ -73,25 +90,25 @@ func TestAssistantConfigAlertsInstantAndValidated(t *testing.T) {
 		t.Fatalf("remove_channel failed: %v", err)
 	}
 	effAfterRemove := effectiveChannelAlertPolicy(eng.Config().Events.Alerting, "fleet-ops")
-	if effAfterRemove.DiscordPing != "opt_in" || effAfterRemove.ChannelNotify != "smart" {
+	if effAfterRemove.NotifyMode != "opt_in" || effAfterRemove.ChannelNotify != "smart" {
 		t.Fatalf("expected fallback to default opt_in policy after remove_channel, got %+v", effAfterRemove)
 	}
 
-	// 5. Invalid enum returns 400.
+	// 6. Invalid enum returns 400.
 	if _, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
-		"action":       "set_channel",
-		"channel_id":   "general",
-		"discord_ping": "bogus",
+		"action":             "set_channel",
+		"channel_id":         "general",
+		"policy_notify_mode": "bogus",
 	}, "", chatCtx); err == nil {
-		t.Fatal("expected 400 validation error for invalid discord_ping")
+		t.Fatal("expected 400 validation error for invalid notify_mode")
 	}
 
-	// 6. Event/timer turns cannot mutate alerting config (403).
+	// 7. Event/timer turns cannot mutate alerting config (403).
 	for _, src := range []string{"event", "agent_watch", "timer"} {
 		if _, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
-			"action":       "set_channel",
-			"channel_id":   "general",
-			"discord_ping": "always",
+			"action":             "set_channel",
+			"channel_id":         "general",
+			"policy_notify_mode": "always",
 		}, "", &toolExecContext{ChannelID: "fleet-ops", Source: src}); err == nil {
 			t.Fatalf("expected 403 for source=%s", src)
 		}
@@ -111,10 +128,7 @@ func TestSetTurnAlertAndChannelPolicyMatrix(t *testing.T) {
 	cfg.Events.QuietHoursEnd = "06:00"
 	off := false
 	cfg.Events.Alerting.SmartPingGate = &off
-	cfg.Events.Alerting.DefaultPolicy.DiscordPing = "smart"
-	cfg.Discord.Enabled = true
-	cfg.Discord.AuthorizedUserID = "999"
-	cfg.Discord.Channels = map[string]string{"fleet-ops": "666", "general": "777"}
+	cfg.Events.Alerting.DefaultPolicy.NotifyMode = "smart"
 
 	// 1. set_turn_alert downgrades "urgent" -> "channel" on untrusted event turns.
 	var ta *TurnAlertOverride
@@ -129,65 +143,65 @@ func TestSetTurnAlertAndChannelPolicyMatrix(t *testing.T) {
 		t.Fatalf("expected untrusted event turn urgent downgraded to channel, got %+v (%+v)", ta, res)
 	}
 
-	// 2. set_turn_alert silent suppresses notification on agent_watch; channel makes mirror loud.
-	dSilent := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+	// 2. set_turn_alert silent suppresses notification on agent_watch; channel notifies.
+	dSilent := eng.resolveTurnNotification(t.Context(), cfg, ch, turnOptions{
 		TriggerSource: "agent_watch",
 		TurnAlert:     &TurnAlertOverride{Level: "silent"},
 	}, "Routine update", nil, false, daytime)
-	if dSilent.Notify || !dSilent.SilentMirror || !dSilent.Mirror {
-		t.Fatalf("expected silent turn alert to suppress notification and keep mirror silent, got %+v", dSilent)
+	if dSilent.Notify {
+		t.Fatalf("expected silent turn alert to suppress notification, got %+v", dSilent)
 	}
 
-	dChannel := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+	dChannel := eng.resolveTurnNotification(t.Context(), cfg, ch, turnOptions{
 		TriggerSource: "agent_watch",
 		TurnAlert:     &TurnAlertOverride{Level: "channel"},
 	}, "FYI in channel", nil, false, daytime)
-	if !dChannel.Notify || dChannel.SilentMirror || !dChannel.Mirror {
-		t.Fatalf("expected channel turn alert to be loud in channel, got %+v", dChannel)
+	if !dChannel.Notify {
+		t.Fatalf("expected channel turn alert to notify, got %+v", dChannel)
 	}
 
-	// 3. Smart policy delivers actionable agent_watch loudly directly in channel (no #pings cross-post).
-	dSmartPing := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+	// 3. Smart policy notifies on actionable agent_watch.
+	dSmartPing := eng.resolveTurnNotification(t.Context(), cfg, ch, turnOptions{
 		TriggerSource: "agent_watch",
 	}, "Agent waiting on permission", nil, false, daytime)
-	if !dSmartPing.Notify || dSmartPing.SilentMirror {
-		t.Fatalf("expected loud in-channel notification without silent flag, got %+v", dSmartPing)
+	if !dSmartPing.Notify {
+		t.Fatalf("expected smart notification for actionable agent_watch, got %+v", dSmartPing)
 	}
 
 	// 4. Per-channel policy matrix: never, urgent_only, action_only, always; channel_notify=off/loud.
 	cfg.Events.Alerting.ChannelPolicies = map[string]ChannelAlertPolicy{
-		"fleet-ops": {DiscordPing: "never", ChannelNotify: "off"},
+		"fleet-ops": {NotifyMode: "never", ChannelNotify: "off"},
 	}
-	dNever := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+	dNever := eng.resolveTurnNotification(t.Context(), cfg, ch, turnOptions{
 		TriggerSource: "agent_watch",
 	}, "Blocked", nil, false, daytime)
-	if dNever.Notify || dNever.Mirror {
-		t.Fatalf("expected discord_ping=never & channel_notify=off to block both, got %+v", dNever)
+	if dNever.Notify {
+		t.Fatalf("expected notify_mode=never & channel_notify=off to suppress, got %+v", dNever)
 	}
 
 	bypass := true
 	cfg.Events.Alerting.ChannelPolicies["fleet-ops"] = ChannelAlertPolicy{
-		DiscordPing:           "urgent_only",
+		NotifyMode:            "urgent_only",
 		ChannelNotify:         "smart",
 		AllowQuietHoursBypass: &bypass,
 	}
-	dNonUrgent := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+	dNonUrgent := eng.resolveTurnNotification(t.Context(), cfg, ch, turnOptions{
 		TriggerSource:     "event_batch",
 		ProactiveDecision: "suggest",
 	}, "Non-urgent suggest", nil, false, daytime)
-	if dNonUrgent.Notify || !dNonUrgent.SilentMirror {
+	if dNonUrgent.Notify {
 		t.Fatalf("expected urgent_only to silence non-urgent suggest notification, got %+v", dNonUrgent)
 	}
-	dUrgentNight := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+	dUrgentNight := eng.resolveTurnNotification(t.Context(), cfg, ch, turnOptions{
 		TriggerSource:     "event_batch",
 		ProactiveDecision: "escalate",
 	}, "Prod outage", nil, false, nighttime)
-	if !dUrgentNight.Notify || !dUrgentNight.Urgent || !dUrgentNight.MentionUser || dUrgentNight.SilentMirror || dUrgentNight.DeferredByQuietHours {
-		t.Fatalf("expected urgent + allow_quiet_hours_bypass to notify loudly with mention at night, got %+v", dUrgentNight)
+	if !dUrgentNight.Notify || !dUrgentNight.Urgent || dUrgentNight.DeferredByQuietHours {
+		t.Fatalf("expected urgent + allow_quiet_hours_bypass to notify urgently at night, got %+v", dUrgentNight)
 	}
 
-	cfg.Events.Alerting.ChannelPolicies["fleet-ops"] = ChannelAlertPolicy{DiscordPing: "action_only"}
-	dSuggestNight := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+	cfg.Events.Alerting.ChannelPolicies["fleet-ops"] = ChannelAlertPolicy{NotifyMode: "action_only"}
+	dSuggestNight := eng.resolveTurnNotification(t.Context(), cfg, ch, turnOptions{
 		TriggerSource:     "event_batch",
 		ProactiveDecision: "suggest",
 	}, "PR needs review", nil, false, nighttime)
@@ -195,27 +209,25 @@ func TestSetTurnAlertAndChannelPolicyMatrix(t *testing.T) {
 		t.Fatalf("expected quiet-hours suggest under action_only to mark DeferredByQuietHours, got %+v", dSuggestNight)
 	}
 
-	cfg.Events.Alerting.ChannelPolicies["fleet-ops"] = ChannelAlertPolicy{DiscordPing: "action_only"}
-	dAction := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+	dAction := eng.resolveTurnNotification(t.Context(), cfg, ch, turnOptions{
 		TriggerSource: "event_digest",
 	}, "All green, nothing needed.", nil, false, daytime)
 	if dAction.Notify {
 		t.Fatalf("expected action_only not to notify on non-actionable event_digest, got %+v", dAction)
 	}
 
-	cfg.Events.Alerting.ChannelPolicies["fleet-ops"] = ChannelAlertPolicy{DiscordPing: "always"}
-	dAlways := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+	cfg.Events.Alerting.ChannelPolicies["fleet-ops"] = ChannelAlertPolicy{NotifyMode: "always"}
+	dAlways := eng.resolveTurnNotification(t.Context(), cfg, ch, turnOptions{
 		TriggerSource: "web",
 		TurnStartedAt: daytime.Add(-2 * time.Second),
 	}, "Done", nil, true, daytime)
 	if !dAlways.Notify {
-		t.Fatalf("expected discord_ping=always to notify loudly in channel, got %+v", dAlways)
+		t.Fatalf("expected notify_mode=always to notify, got %+v", dAlways)
 	}
 
-	// 5. Sacred opt_in policy: suppresses agent_watch, agent_handoff, event_batch suggest/escalate, and event_digest;
-	// allows NotifyOnDone, explicit set_turn_alert(ping), and CriticalSystemAlert.
+	// 5. Sacred opt_in policy: suppresses unrequested proactive sources; honors explicit opt-ins.
 	cfg.Events.Alerting.ChannelPolicies = nil
-	cfg.Events.Alerting.DefaultPolicy.DiscordPing = "opt_in"
+	cfg.Events.Alerting.DefaultPolicy.NotifyMode = "opt_in"
 	for _, tc := range []struct {
 		name string
 		opts turnOptions
@@ -227,114 +239,38 @@ func TestSetTurnAlertAndChannelPolicyMatrix(t *testing.T) {
 		{"event_digest", turnOptions{TriggerSource: "event_digest"}},
 		{"agent_transition", turnOptions{TriggerSource: "event", EventType: "agent.transition"}},
 	} {
-		d := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, tc.opts, "Action needed: unrequested item", nil, false, daytime)
-		if d.Notify || !d.SilentMirror {
-			t.Fatalf("opt_in should silence %s notification with flags: 4096, got %+v", tc.name, d)
+		d := eng.resolveTurnNotification(t.Context(), cfg, ch, tc.opts, "Action needed: unrequested item", nil, false, daytime)
+		if d.Notify {
+			t.Fatalf("opt_in should suppress %s notification, got %+v", tc.name, d)
 		}
 	}
-	dUrgentTurn := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+	dUrgentTurn := eng.resolveTurnNotification(t.Context(), cfg, ch, turnOptions{
 		TriggerSource: "timer",
 		TurnAlert:     &TurnAlertOverride{Level: "urgent", Reason: "deploy"},
 	}, "Deploy failed", nil, false, daytime)
-	if !dUrgentTurn.Notify || !dUrgentTurn.Urgent || !dUrgentTurn.MentionUser {
+	if !dUrgentTurn.Notify || !dUrgentTurn.Urgent {
 		t.Fatalf("opt_in should notify urgently for explicit urgent TurnAlert, got %+v", dUrgentTurn)
 	}
-	dExplicit := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+	dExplicit := eng.resolveTurnNotification(t.Context(), cfg, ch, turnOptions{
 		TriggerSource: "timer",
 		TurnAlert:     &TurnAlertOverride{Level: "ping", Reason: "explicit"},
 	}, "Reminder", nil, false, daytime)
 	if !dExplicit.Notify {
 		t.Fatalf("opt_in should honor explicit TurnAlert ping, got %+v", dExplicit)
 	}
-	dDone := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+	dDone := eng.resolveTurnNotification(t.Context(), cfg, ch, turnOptions{
 		TriggerSource: "web",
 		NotifyOnDone:  true,
 	}, "Finished", nil, true, daytime)
 	if !dDone.Notify {
 		t.Fatalf("opt_in should honor NotifyOnDone, got %+v", dDone)
 	}
-	dCritical := eng.resolveTurnDiscordDelivery(t.Context(), cfg, ch, turnOptions{
+	dCritical := eng.resolveTurnNotification(t.Context(), cfg, ch, turnOptions{
 		TriggerSource:       "event",
 		CriticalSystemAlert: true,
 	}, "TLS outage", nil, false, daytime)
 	if !dCritical.Notify || !dCritical.Urgent {
 		t.Fatalf("opt_in should allow CriticalSystemAlert, got %+v", dCritical)
-	}
-}
-
-func TestSmartPingGateSystem1AndDiscordMentionDelivery(t *testing.T) {
-	t.Parallel()
-	disc := newMockDiscordServer(t)
-	defer disc.Close()
-
-	eng, _ := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
-		http.NotFound(w, r)
-	}, disc)
-	cfg := eng.Config()
-	cfg.Events.Timezone = "UTC"
-	cfg.Events.QuietHoursStart = "00:00"
-	cfg.Events.QuietHoursEnd = "00:00"
-	cfg.Events.Alerting.DefaultPolicy.DiscordPing = "smart"
-	cfg.Discord.Enabled = true
-	cfg.Discord.AuthorizedUserID = "222222222222222222"
-	cfg.Discord.Channels["work"] = "666666666666666666"
-	if _, err := eng.UpdateConfig(cfg, false); err != nil {
-		t.Fatal(err)
-	}
-	eng.Start(t.Context())
-	defer eng.Stop()
-	select {
-	case <-disc.identified:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for Discord Gateway Identify")
-	}
-
-	opsCh, err := eng.store.UpsertChannel("work", "#work", "Work", "")
-	if err != nil {
-		t.Fatalf("seed #work channel: %v", err)
-	}
-	daytime := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
-
-	// 1. Explicit TurnAlert=silent -> silent channel mirror (flags: 4096).
-	d1 := eng.resolveTurnDiscordDelivery(t.Context(), eng.Config(), opsCh, turnOptions{
-		TriggerSource: "agent_watch",
-		TurnAlert:     &TurnAlertOverride{Level: "silent", Reason: "triage_silent"},
-	}, "Session idle waiting on CI", nil, false, daytime)
-	if d1.Notify || !d1.SilentMirror {
-		t.Fatalf("expected silent mirror delivery, got %+v", d1)
-	}
-
-	// 2. Explicit TurnAlert=ping -> loud channel notification.
-	d2 := eng.resolveTurnDiscordDelivery(t.Context(), eng.Config(), opsCh, turnOptions{
-		TriggerSource: "agent_watch",
-		TurnAlert:     &TurnAlertOverride{Level: "ping", Reason: "triage_notify"},
-	}, "Minor diff ready", nil, false, daytime)
-	if !d2.Notify || d2.SilentMirror {
-		t.Fatalf("expected loud channel delivery, got %+v", d2)
-	}
-
-	// 3. Urgent turn override -> loud in #work with @mention.
-	top, _ := eng.store.CreateTopic(Topic{ChannelID: opsCh.ID, ContextEpoch: opsCh.ContextEpoch, Title: "Urgent watch"})
-	msg, _ := eng.store.AppendMessage(Message{
-		ChannelID: opsCh.ID, ContextEpoch: opsCh.ContextEpoch, TopicID: top.ID,
-		Role: "assistant", Content: "Prod deploy blocked on migration lock.",
-	})
-	eng.mirrorTurnToDiscord(t.Context(), eng.Config(), opsCh, turnOptions{
-		TopicID:       top.ID,
-		TriggerSource: "agent_watch",
-		TurnAlert:     &TurnAlertOverride{Level: "urgent", Reason: "triage_urgent"},
-		TurnStartedAt: daytime,
-	}, msg.ID, "Prod deploy blocked on migration lock.", nil)
-
-	pingPost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
-		return p.ChannelID == cfg.Discord.Channels["work"]
-	})
-	if flags, _ := pingPost.Payload["flags"].(float64); int(flags) != 0 {
-		t.Fatalf("expected urgent post without flags: 4096, got %v", pingPost.Payload["flags"])
-	}
-	contentStr, _ := pingPost.Payload["content"].(string)
-	if !strings.HasPrefix(contentStr, "<@222222222222222222> ") {
-		t.Fatalf("expected @mention prefix on urgent notification, got %q", contentStr)
 	}
 }
 
@@ -366,18 +302,23 @@ func TestAssistantConfigAlertsUpdatesTriageInstructionsAndAgentStates(t *testing
 
 func TestOutboxQuietHoursDeferAndFlush(t *testing.T) {
 	t.Parallel()
-	disc := newMockDiscordServer(t)
-	defer disc.Close()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	var delivered []Notification
+	eng.notifyMu.Lock()
+	eng.notifier = testNotifier(func(_ context.Context, n Notification) error {
+		delivered = append(delivered, n)
+		return nil
+	})
+	eng.notifyMu.Unlock()
 
-	eng, cfg := setupDiscordTestEngine(t, func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-	}, disc)
 	bypass := true
+	cfg := eng.Config()
+	cfg.Notifications.Enabled = true
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "23:00"
 	cfg.Events.QuietHoursEnd = "07:00"
 	cfg.Events.Alerting.ChannelPolicies = map[string]ChannelAlertPolicy{
-		"general": {DiscordPing: "smart", ChannelNotify: "smart", AllowQuietHoursBypass: &bypass},
+		"general": {NotifyMode: "smart", ChannelNotify: "smart", AllowQuietHoursBypass: &bypass},
 	}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
@@ -386,31 +327,14 @@ func TestOutboxQuietHoursDeferAndFlush(t *testing.T) {
 	night := time.Date(2026, 12, 9, 1, 0, 0, 0, time.UTC)
 	morning := time.Date(2026, 12, 9, 7, 5, 0, 0, time.UTC)
 
-	// 1. Normal item during quiet hours is deferred (0 Discord posts, delivered=false, [OUTBOX] deferred in #events).
+	// 1. Normal item during quiet hours is deferred.
 	normalItem, err := eng.store.AddOutbox("general", "normal", "PR #99 CI failed", "test suite failed on PR #99")
 	if err != nil {
 		t.Fatal(err)
 	}
 	eng.dispatchOutboxNotificationAt(t.Context(), normalItem, night)
-
-	select {
-	case p := <-disc.postCh:
-		t.Fatalf("expected no Discord post during quiet hours, got %+v", p)
-	case <-time.After(80 * time.Millisecond):
-	}
-	if eng.store.IsOutboxDelivered(normalItem.ID) {
-		t.Fatal("expected deferred outbox item to remain undelivered during quiet hours")
-	}
-	evMsgs, _ := eng.store.ListMessages("events", 20)
-	loggedDeferred := false
-	for _, m := range evMsgs {
-		if strings.Contains(m.Content, "[OUTBOX] deferred #general") {
-			loggedDeferred = true
-			break
-		}
-	}
-	if !loggedDeferred {
-		t.Fatalf("expected [OUTBOX] deferred log in #events, got %+v", evMsgs)
+	if len(delivered) != 0 || eng.store.IsOutboxDelivered(normalItem.ID) {
+		t.Fatalf("expected deferred normal outbox item during quiet hours, delivered=%+v", delivered)
 	}
 
 	// 2. Flushing while still in quiet hours does nothing.
@@ -424,28 +348,16 @@ func TestOutboxQuietHoursDeferAndFlush(t *testing.T) {
 		t.Fatal(err)
 	}
 	eng.dispatchOutboxNotificationAt(t.Context(), urgentItem, night)
-	urgentPost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
-		return p.ChannelID == cfg.Discord.Channels["general"]
-	})
-	if flags, _ := urgentPost.Payload["flags"].(float64); int(flags) != 0 {
-		t.Fatalf("expected urgent post without flags: 4096, got %v", urgentPost.Payload["flags"])
-	}
-	if urgentPost.ChannelID != cfg.Discord.Channels["general"] || !eng.store.IsOutboxDelivered(urgentItem.ID) {
-		t.Fatalf("expected urgent item with bypass delivered during quiet hours (delivered=%v)", eng.store.IsOutboxDelivered(urgentItem.ID))
+	if len(delivered) != 1 || delivered[0].Title != "Prod outage" || !eng.store.IsOutboxDelivered(urgentItem.ID) {
+		t.Fatalf("expected urgent item delivered during quiet hours, delivered=%+v", delivered)
 	}
 
 	// 4. After quiet hours end at 07:05, FlushDeferredOutboxNotifications flushes the deferred normal item.
 	if flushed := eng.FlushDeferredOutboxNotifications(t.Context(), morning); flushed != 1 {
 		t.Fatalf("expected 1 deferred outbox item flushed after quiet hours, got %d", flushed)
 	}
-	morningPost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
-		return p.ChannelID == cfg.Discord.Channels["general"]
-	})
-	if flags, _ := morningPost.Payload["flags"].(float64); int(flags) != 0 {
-		t.Fatalf("expected morning flushed post without flags: 4096, got %v", morningPost.Payload["flags"])
-	}
-	if morningPost.ChannelID != cfg.Discord.Channels["general"] || !eng.store.IsOutboxDelivered(normalItem.ID) {
-		t.Fatalf("expected normal item marked delivered after 07:05 flush")
+	if len(delivered) != 2 || delivered[1].Title != "PR #99 CI failed" || !eng.store.IsOutboxDelivered(normalItem.ID) {
+		t.Fatalf("expected normal item flushed at 07:05, delivered=%+v", delivered)
 	}
 	if flushedAgain := eng.FlushDeferredOutboxNotifications(t.Context(), morning.Add(time.Minute)); flushedAgain != 0 {
 		t.Fatalf("expected 0 remaining outbox items on second flush, got %d", flushedAgain)
@@ -456,8 +368,6 @@ func TestEvaluateNotificationFlowchartMatrix(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC)
 	on := true
-	off := false
-	const uid = "222222222222222222"
 
 	tests := []struct {
 		name              string
@@ -465,7 +375,6 @@ func TestEvaluateNotificationFlowchartMatrix(t *testing.T) {
 		wantAction        NotificationAction
 		wantSilent        bool
 		wantUrgent        bool
-		wantMention       bool
 		wantDefer         bool
 		wantSuppressedWeb bool
 		wantExpired       bool
@@ -477,9 +386,7 @@ func TestEvaluateNotificationFlowchartMatrix(t *testing.T) {
 				Actionable:    true,
 				TimeSensitive: true,
 				Urgent:        true,
-				HasDiscordCh:  true,
-				MirrorAllowed: true,
-				ChannelPolicy: ChannelAlertPolicy{DiscordPing: "always"},
+				ChannelPolicy: ChannelAlertPolicy{NotifyMode: "always"},
 				Now:           now,
 				ExpiresAt:     now.Add(-time.Minute),
 			},
@@ -491,10 +398,8 @@ func TestEvaluateNotificationFlowchartMatrix(t *testing.T) {
 			in: NotificationEvalInput{
 				Kind:          NotifyKindOutbox,
 				Actionable:    true,
-				HasDiscordCh:  true,
-				MirrorAllowed: true,
 				QuietHours:    true,
-				ChannelPolicy: ChannelAlertPolicy{DiscordPing: "action_only"},
+				ChannelPolicy: ChannelAlertPolicy{NotifyMode: "action_only"},
 				Now:           now,
 			},
 			wantAction: NotifyActionDefer,
@@ -502,22 +407,19 @@ func TestEvaluateNotificationFlowchartMatrix(t *testing.T) {
 			wantDefer:  true,
 		},
 		{
-			name: "quiet_hours_urgent_bypass_mentions_user",
+			name: "quiet_hours_urgent_bypass",
 			in: NotificationEvalInput{
 				Kind:          NotifyKindOutbox,
 				Actionable:    true,
 				TimeSensitive: true,
 				Urgent:        true,
-				HasDiscordCh:  true,
-				MirrorAllowed: true,
 				QuietHours:    true,
-				ChannelPolicy: ChannelAlertPolicy{DiscordPing: "urgent_only", AllowQuietHoursBypass: &on, MentionOnUrgent: &on},
+				ChannelPolicy: ChannelAlertPolicy{NotifyMode: "urgent_only", AllowQuietHoursBypass: &on},
 				Now:           now,
 			},
-			wantAction:  NotifyActionUrgent,
-			wantSilent:  false,
-			wantUrgent:  true,
-			wantMention: true,
+			wantAction: NotifyActionUrgent,
+			wantSilent: false,
+			wantUrgent: true,
 		},
 		{
 			name: "web_viewing_target_silences_non_urgent",
@@ -527,10 +429,8 @@ func TestEvaluateNotificationFlowchartMatrix(t *testing.T) {
 				Actionable:       true,
 				TimeSensitive:    true,
 				TurnStaticAllow:  true,
-				HasDiscordCh:     true,
-				MirrorAllowed:    true,
 				WebViewingTarget: true,
-				ChannelPolicy:    ChannelAlertPolicy{DiscordPing: "smart"},
+				ChannelPolicy:    ChannelAlertPolicy{NotifyMode: "smart"},
 				Now:              now,
 			},
 			wantAction:        NotifyActionSilent,
@@ -542,10 +442,8 @@ func TestEvaluateNotificationFlowchartMatrix(t *testing.T) {
 			in: NotificationEvalInput{
 				Kind:           NotifyKindOutbox,
 				Actionable:     true,
-				HasDiscordCh:   true,
-				MirrorAllowed:  true,
 				WebActiveOther: true,
-				ChannelPolicy:  ChannelAlertPolicy{DiscordPing: "action_only"},
+				ChannelPolicy:  ChannelAlertPolicy{NotifyMode: "action_only"},
 				Now:            now,
 			},
 			wantAction:        NotifyActionSilent,
@@ -559,27 +457,22 @@ func TestEvaluateNotificationFlowchartMatrix(t *testing.T) {
 				Actionable:     true,
 				TimeSensitive:  true,
 				Urgent:         true,
-				HasDiscordCh:   true,
-				MirrorAllowed:  true,
 				WebActiveOther: true,
-				ChannelPolicy:  ChannelAlertPolicy{DiscordPing: "smart", MentionOnUrgent: &on},
+				ChannelPolicy:  ChannelAlertPolicy{NotifyMode: "smart"},
 				Now:            now,
 			},
-			wantAction:  NotifyActionUrgent,
-			wantSilent:  false,
-			wantUrgent:  true,
-			wantMention: true,
+			wantAction: NotifyActionUrgent,
+			wantSilent: false,
+			wantUrgent: true,
 		},
 		{
-			name: "low_non_actionable_outbox_silent_under_action_only_and_opt_in",
+			name: "low_non_actionable_outbox_silent_under_action_only",
 			in: NotificationEvalInput{
 				Kind:          NotifyKindOutbox,
 				Priority:      "low",
 				FYI:           true,
 				Actionable:    false,
-				HasDiscordCh:  true,
-				MirrorAllowed: true,
-				ChannelPolicy: ChannelAlertPolicy{DiscordPing: "action_only"},
+				ChannelPolicy: ChannelAlertPolicy{NotifyMode: "action_only"},
 				Now:           now,
 			},
 			wantAction: NotifyActionSilent,
@@ -591,9 +484,7 @@ func TestEvaluateNotificationFlowchartMatrix(t *testing.T) {
 				Kind:          NotifyKindOutbox,
 				Priority:      "normal",
 				Actionable:    true,
-				HasDiscordCh:  true,
-				MirrorAllowed: true,
-				ChannelPolicy: ChannelAlertPolicy{DiscordPing: "opt_in"},
+				ChannelPolicy: ChannelAlertPolicy{NotifyMode: "opt_in"},
 				Now:           now,
 			},
 			wantAction: NotifyActionNotify,
@@ -604,9 +495,7 @@ func TestEvaluateNotificationFlowchartMatrix(t *testing.T) {
 			in: NotificationEvalInput{
 				Kind:          NotifyKindOutbox,
 				Actionable:    true,
-				HasDiscordCh:  true,
-				MirrorAllowed: true,
-				ChannelPolicy: ChannelAlertPolicy{DiscordPing: "urgent_only"},
+				ChannelPolicy: ChannelAlertPolicy{NotifyMode: "urgent_only"},
 				Now:           now,
 			},
 			wantAction: NotifyActionSilent,
@@ -619,9 +508,7 @@ func TestEvaluateNotificationFlowchartMatrix(t *testing.T) {
 				Actionable:    true,
 				TimeSensitive: true,
 				Urgent:        true,
-				HasDiscordCh:  true,
-				MirrorAllowed: true,
-				ChannelPolicy: ChannelAlertPolicy{DiscordPing: "never"},
+				ChannelPolicy: ChannelAlertPolicy{NotifyMode: "never"},
 				Now:           now,
 			},
 			wantAction: NotifyActionSilent,
@@ -634,9 +521,7 @@ func TestEvaluateNotificationFlowchartMatrix(t *testing.T) {
 				Kind:          NotifyKindOutbox,
 				Priority:      "normal",
 				Actionable:    false,
-				HasDiscordCh:  true,
-				MirrorAllowed: true,
-				ChannelPolicy: ChannelAlertPolicy{DiscordPing: "always"},
+				ChannelPolicy: ChannelAlertPolicy{NotifyMode: "always"},
 				Now:           now,
 			},
 			wantAction: NotifyActionNotify,
@@ -647,9 +532,7 @@ func TestEvaluateNotificationFlowchartMatrix(t *testing.T) {
 				Kind:          NotifyKindOutbox,
 				Actionable:    true,
 				Urgent:        true,
-				HasDiscordCh:  true,
-				MirrorAllowed: true,
-				ChannelPolicy: ChannelAlertPolicy{DiscordPing: "always", ChannelNotify: "off", MentionOnUrgent: &off},
+				ChannelPolicy: ChannelAlertPolicy{NotifyMode: "always", ChannelNotify: "off"},
 				Now:           now,
 			},
 			wantAction: NotifyActionDrop,
@@ -660,9 +543,7 @@ func TestEvaluateNotificationFlowchartMatrix(t *testing.T) {
 				Kind:          NotifyKindOutbox,
 				Actionable:    true,
 				Urgent:        true,
-				HasDiscordCh:  true,
-				MirrorAllowed: true,
-				ChannelPolicy: ChannelAlertPolicy{DiscordPing: "always", ChannelNotify: "silent"},
+				ChannelPolicy: ChannelAlertPolicy{NotifyMode: "always", ChannelNotify: "silent"},
 				Now:           now,
 			},
 			wantAction: NotifyActionSilent,
@@ -674,29 +555,43 @@ func TestEvaluateNotificationFlowchartMatrix(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := evaluateNotificationFlowchart(tc.in, uid)
+			got := evaluateNotificationFlowchart(tc.in)
 			if got.Action != tc.wantAction ||
 				got.Silent != tc.wantSilent ||
 				got.Urgent != tc.wantUrgent ||
-				got.MentionUser != tc.wantMention ||
 				got.DeferToOutbox != tc.wantDefer ||
 				got.SuppressedByWebUI != tc.wantSuppressedWeb ||
 				got.Expired != tc.wantExpired {
-				t.Fatalf("unexpected decision: got=%+v want=(action=%s silent=%v urgent=%v mention=%v defer=%v web=%v expired=%v)",
-					got, tc.wantAction, tc.wantSilent, tc.wantUrgent, tc.wantMention, tc.wantDefer, tc.wantSuppressedWeb, tc.wantExpired)
+				t.Fatalf("unexpected decision: got=%+v want=(action=%s silent=%v urgent=%v defer=%v web=%v expired=%v)",
+					got, tc.wantAction, tc.wantSilent, tc.wantUrgent, tc.wantDefer, tc.wantSuppressedWeb, tc.wantExpired)
 			}
 		})
 	}
 }
 
-func TestOutboxExpiryAndWebhookSilentFlag(t *testing.T) {
+func TestOutboxExpiryAndWebPushSilentSkip(t *testing.T) {
 	t.Parallel()
-	disc := newMockDiscordServer(t)
-	defer disc.Close()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	var pushCalls atomic.Int32
+	pushSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		pushCalls.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer pushSrv.Close()
 
-	eng, cfg := setupDiscordTestEngine(t, func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-	}, disc)
+	uaPriv, _ := ecdh.P256().GenerateKey(rand.Reader)
+	auth := make([]byte, 16)
+	_, _ = rand.Read(auth)
+	if _, err := eng.store.UpsertPushSubscription(PushSubscription{
+		Endpoint: pushSrv.URL + "/sub/1",
+		P256DH:   base64.RawURLEncoding.EncodeToString(uaPriv.PublicKey().Bytes()),
+		Auth:     base64.RawURLEncoding.EncodeToString(auth),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := eng.Config()
+	cfg.Notifications.Enabled = true
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "23:00"
 	cfg.Events.QuietHoursEnd = "07:00"
@@ -704,9 +599,15 @@ func TestOutboxExpiryAndWebhookSilentFlag(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	notifier := NewWebPushNotifier(eng.store, cfg.Notifications, pushSrv.Client())
+	notifier.allowInsecureTestURL = true
+	eng.notifyMu.Lock()
+	eng.notifier = notifier
+	eng.notifyMu.Unlock()
+
 	now := time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC)
 
-	// 1. Expired outbox item on dispatch is marked delivered without posting to Discord.
+	// 1. Expired outbox item on dispatch is marked delivered without sending a push.
 	expiredDispatch, err := eng.store.AddOutboxWithOptions(OutboxInput{
 		ChannelID:     "general",
 		Priority:      "normal",
@@ -720,16 +621,11 @@ func TestOutboxExpiryAndWebhookSilentFlag(t *testing.T) {
 		t.Fatal(err)
 	}
 	eng.dispatchOutboxNotificationAt(t.Context(), expiredDispatch, now)
-	select {
-	case p := <-disc.postCh:
-		t.Fatalf("expected no Discord post for expired outbox item, got %+v", p)
-	case <-time.After(80 * time.Millisecond):
-	}
-	if !eng.store.IsOutboxDelivered(expiredDispatch.ID) {
-		t.Fatal("expected expired outbox item marked delivered on dispatch")
+	if pushCalls.Load() != 0 || !eng.store.IsOutboxDelivered(expiredDispatch.ID) {
+		t.Fatalf("expected expired outbox item marked delivered with 0 pushes, calls=%d", pushCalls.Load())
 	}
 
-	// 2. Deferred item that expires before morning flush is cleaned up without posting.
+	// 2. Deferred item that expires before morning flush is cleaned up without sending a push.
 	deferredExpired, err := eng.store.AddOutboxWithOptions(OutboxInput{
 		ChannelID:     "general",
 		Priority:      "normal",
@@ -748,60 +644,28 @@ func TestOutboxExpiryAndWebhookSilentFlag(t *testing.T) {
 	if !eng.store.IsOutboxDelivered(deferredExpired.ID) {
 		t.Fatal("expected expired deferred outbox item marked delivered during flush")
 	}
-	evMsgs, _ := eng.store.ListMessages("events", 20)
-	var sawExpiredNotice bool
-	for _, m := range evMsgs {
-		if strings.Contains(m.Content, "[OUTBOX] expired #general") {
-			sawExpiredNotice = true
-			break
-		}
-	}
-	if !sawExpiredNotice {
-		t.Fatalf("expected [OUTBOX] expired notice in #events, got %+v", evMsgs)
-	}
 
-	// 3. DiscordWebhookNotifier sets flags: 4096 when Silent=true and omits flags when Silent=false.
-	var payloads []map[string]any
-	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		var m map[string]any
-		_ = json.Unmarshal(raw, &m)
-		payloads = append(payloads, m)
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer whSrv.Close()
-
-	notifier := NewDiscordWebhookNotifier(NotificationsConfig{
-		Enabled:             true,
-		DiscordWebhookOPRef: "op://Fleet/Discord/webhook",
-	}, func(_ context.Context, _ string) (string, error) {
-		return whSrv.URL + "/api/webhooks/1/tok", nil
-	}, whSrv.Client())
-	notifier.allowInsecureTestURL = true
-
+	// 3. WebPushNotifier skips Silent=true notifications (unless category=="test") to comply with iOS Safari rules.
 	if err := notifier.Send(t.Context(), Notification{
 		ChannelID: "general",
-		Title:     "Silent webhook",
-		Summary:   "Should carry 4096",
+		Title:     "Silent alert",
+		Summary:   "Should be skipped",
 		Silent:    true,
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if pushCalls.Load() != 0 {
+		t.Fatalf("expected 0 pushes for Silent=true notification, got %d", pushCalls.Load())
+	}
 	if err := notifier.Send(t.Context(), Notification{
 		ChannelID: "general",
-		Title:     "Loud webhook",
-		Summary:   "Should omit flags",
+		Title:     "Loud alert",
+		Summary:   "Should be sent",
 		Silent:    false,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if len(payloads) != 2 {
-		t.Fatalf("expected 2 webhook calls, got %d", len(payloads))
-	}
-	if flags, _ := payloads[0]["flags"].(float64); int(flags) != discordFlagSuppressNotifications {
-		t.Fatalf("expected silent webhook flags=%d, got %v", discordFlagSuppressNotifications, payloads[0]["flags"])
-	}
-	if _, hasFlags := payloads[1]["flags"]; hasFlags {
-		t.Fatalf("expected loud webhook to omit flags, got %v", payloads[1]["flags"])
+	if pushCalls.Load() != 1 {
+		t.Fatalf("expected 1 push for Silent=false notification, got %d", pushCalls.Load())
 	}
 }

@@ -256,10 +256,12 @@ func (e *Engine) buildAlertsSnapshotResponse(chID string) map[string]any {
 		"correlation_rules":           corrRules,
 		"grouping_calibration":        cal,
 		"channel_routes":              cfg.Events.ChannelRoutes,
-		"discord_alerting": map[string]any{
-			"enabled":                cfg.Discord.Enabled,
-			"silent_web_mirrors":     cfg.Discord.SilentWebMirrors,
-			"async_ping_min_seconds": cfg.Discord.AsyncPingMinSeconds,
+		"notifications": map[string]any{
+			"enabled":                  cfg.Notifications.Enabled,
+			"subscribed_devices":       e.store.CountPushSubscriptions(),
+			"min_priority":             cfg.Notifications.MinPriority,
+			"notify_approvals":         cfg.Notifications.NotifyApprovals == nil || *cfg.Notifications.NotifyApprovals,
+			"async_notify_min_seconds": cfg.Notifications.AsyncNotifyMinSeconds,
 		},
 	}
 	if cleanCh := strings.TrimSpace(chID); cleanCh != "" {

@@ -151,8 +151,6 @@ func TestWidgetActionDiscordClickUpdatesSiblingAndPreventsReplay(t *testing.T) {
 		_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
 		_, _ = w.Write([]byte("data: [DONE]\n\n"))
 	}, disc)
-	noSilent := false
-	cfg.Discord.SilentWebMirrors = &noSilent
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -179,20 +177,17 @@ func TestWidgetActionDiscordClickUpdatesSiblingAndPreventsReplay(t *testing.T) {
 	}}
 	if err := eng.finishTurnSuccess(t.Context(), eng.Config(), *ch, "model", "Ready to deploy?", StreamUsage{}, widgets, turnOptions{
 		TopicID:       top.ID,
-		TriggerSource: "agent_watch",
+		TriggerSource: "discord",
 		TurnAlert:     &TurnAlertOverride{Level: "ping", Reason: "test"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	// Wait for loud in-channel post (#general).
+	// Wait for Discord reply in #general.
 	mirrorPost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
 		c, _ := p.Payload["content"].(string)
 		return p.ChannelID == "555555555555555555" && strings.Contains(c, "Ready to deploy?")
 	})
-	if flags, _ := mirrorPost.Payload["flags"].(float64); int(flags) != 0 {
-		t.Fatalf("expected loud channel notification (no flags: 4096), got %v", mirrorPost.Payload["flags"])
-	}
 	msgs, _ := eng.store.ListMessagesByTopic("general", top.ID, 10)
 	srcMsg := msgs[0]
 	refs := waitForExternalRefsCount(t, eng, srcMsg.ID, 1)
@@ -314,7 +309,7 @@ func TestWidgetActionReplySupersedesAndTopicResolves(t *testing.T) {
 	}
 
 	// 1. Follow-up manual reply supersedes open action in Topic 1 + patches Discord.
-	_ = eng.finishTurnSuccess(t.Context(), cfg, *ch, "m", "First action", StreamUsage{}, choiceWidgets(), turnOptions{TopicID: top1.ID, TriggerSource: "agent_watch"})
+	_ = eng.finishTurnSuccess(t.Context(), cfg, *ch, "m", "First action", StreamUsage{}, choiceWidgets(), turnOptions{TopicID: top1.ID, TriggerSource: "discord"})
 	_ = waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool { return p.ChannelID == "555555555555555555" })
 	msgs1Before, _ := eng.store.ListMessagesByTopic("general", top1.ID, 10)
 	_ = waitForExternalRefsCount(t, eng, msgs1Before[0].ID, 1)
@@ -404,7 +399,7 @@ func TestWidgetActionTTLSweepAndOverdueClick(t *testing.T) {
 	}
 	applyWidgetActionTTLArg(&noTTLWidget, map[string]any{"ttl_minutes": 0}, baseNow)
 
-	_ = eng.finishTurnSuccess(t.Context(), cfg, *ch, "m", "Sweep me", StreamUsage{}, []WidgetPayload{shortWidget}, turnOptions{TopicID: topExp.ID, TriggerSource: "agent_watch"})
+	_ = eng.finishTurnSuccess(t.Context(), cfg, *ch, "m", "Sweep me", StreamUsage{}, []WidgetPayload{shortWidget}, turnOptions{TopicID: topExp.ID, TriggerSource: "discord"})
 	_ = waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool { return p.ChannelID == "555555555555555555" })
 	expMsgsBefore, _ := eng.store.ListMessagesByTopic("general", topExp.ID, 10)
 	_ = waitForExternalRefsCount(t, eng, expMsgsBefore[0].ID, 1)
