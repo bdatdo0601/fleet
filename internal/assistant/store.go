@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"testing"
 
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/telemetry"
@@ -40,8 +42,60 @@ func randomHexID(prefix string) string {
 	return prefix + "-" + hex.EncodeToString(b[:])
 }
 
+var (
+	testDBTemplateOnce  sync.Once
+	testDBTemplateBytes []byte
+	testDBTemplateErr   error
+)
+
+func testAssistantDBTemplate() ([]byte, error) {
+	testDBTemplateOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "fleet-asst-tmpl-*")
+		if err != nil {
+			testDBTemplateErr = err
+			return
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
+		dbPath := filepath.Join(dir, "assistant.db")
+		st, err := openStoreUncached(dbPath)
+		if err != nil {
+			testDBTemplateErr = err
+			return
+		}
+		if err := st.Close(); err != nil {
+			testDBTemplateErr = err
+			return
+		}
+		testDBTemplateBytes, testDBTemplateErr = os.ReadFile(dbPath)
+	})
+	return testDBTemplateBytes, testDBTemplateErr
+}
+
 // OpenStore initializes assistant.db at path, applies v2 clean reset when upgrading from v1, and seeds default channels.
 func OpenStore(path string) (*Store, error) {
+	if testing.Testing() && path != "" && path != ":memory:" && !strings.HasPrefix(path, "file:") {
+		if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
+			tmpl, err := testAssistantDBTemplate()
+			if err != nil {
+				return nil, err
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(path, tmpl, 0o600); err != nil {
+				return nil, err
+			}
+			db, err := registry.OpenSQLite(path, "", "", nil)
+			if err != nil {
+				return nil, err
+			}
+			return &Store{Path: path, db: db}, nil
+		}
+	}
+	return openStoreUncached(path)
+}
+
+func openStoreUncached(path string) (*Store, error) {
 	db, err := registry.OpenSQLite(path, `CREATE TABLE IF NOT EXISTS assistant_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`, "", nil)
 	if err != nil {
 		return nil, err

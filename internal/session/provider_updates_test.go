@@ -136,57 +136,8 @@ func (pe *providerTestEnv) writeExec(path, content string) {
 
 func (pe *providerTestEnv) installFakeBrew(cfg fakeBrewConfig) {
 	pe.writeJSON(pe.brewConfig, cfg)
-	pe.writeExec(filepath.Join(pe.brewBin, "brew"), fmt.Sprintf(`#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-
-cfg_path = Path(%q)
-log_path = Path(%q)
-prefix = %q
-
-cfg = json.loads(cfg_path.read_text())
-log = json.loads(log_path.read_text())
-args = sys.argv[1:]
-log.append({"args": args, "no_auto_update": os.environ.get("HOMEBREW_NO_AUTO_UPDATE", "")})
-log_path.write_text(json.dumps(log))
-
-if args == ["--prefix"]:
-    print(prefix)
-    sys.exit(0)
-if args == ["list", "--cask"]:
-    for c in cfg.get("casks", []):
-        print(c)
-    sys.exit(0)
-if args == ["list", "--formula"]:
-    for f in cfg.get("formulae", []):
-        print(f)
-    sys.exit(0)
-if args == ["update"]:
-    if cfg.get("fail_cmd") == "update":
-        sys.stderr.write("brew update failed\n")
-        sys.exit(1)
-    sys.exit(0)
-if args[:3] == ["outdated", "--json=v2", "--greedy"]:
-    if cfg.get("fail_cmd") == "outdated":
-        sys.stderr.write("brew outdated failed\n")
-        sys.exit(1)
-    wanted = set(args[3:])
-    outdated = cfg.get("outdated", {})
-    res = {
-        "formulae": [f for f in outdated.get("formulae", []) if f["name"] in wanted],
-        "casks": [c for c in outdated.get("casks", []) if c["name"] in wanted],
-    }
-    print(json.dumps(res))
-    sys.exit(0)
-if args and args[0] == "upgrade":
-    target = args[-1]
-    if target in cfg.get("fail_items", []):
-        sys.stderr.write(f"upgrade failed for {target}\n")
-        sys.exit(1)
-    sys.exit(0)
-sys.stderr.write(f"unexpected brew args: {args}\n")
-sys.exit(1)
-`, pe.brewConfig, pe.brewLog, pe.brewPrefix))
+	pe.writeExec(filepath.Join(pe.brewBin, "brew"), fmt.Sprintf("#!/bin/sh\nexec %s __fake-prov-brew %s %s %s \"$@\"\n",
+		shQuote(testFleetBin), shQuote(pe.brewConfig), shQuote(pe.brewLog), shQuote(pe.brewPrefix)))
 }
 
 func (pe *providerTestEnv) installBrewManagedBin(name string) {
@@ -195,54 +146,14 @@ func (pe *providerTestEnv) installBrewManagedBin(name string) {
 
 func (pe *providerTestEnv) installFakeTmux(st fakeTmuxState) {
 	pe.writeJSON(pe.tmuxState, st)
-	pe.writeExec(filepath.Join(pe.brewBin, "tmux"), fmt.Sprintf(`#!/usr/bin/env python3
-import json, sys
-from pathlib import Path
-
-st = json.loads(Path(%q).read_text())
-args = sys.argv[1:]
-if args == ["list-sessions", "-F", "#{session_name}"]:
-    for s in st.get("sessions", []):
-        print(s)
-    sys.exit(0)
-if args[:2] == ["list-panes", "-s"]:
-    target = args[3].lstrip("=")
-    for p in st.get("panes", {}).get(target, []):
-        dead = "1" if p.get("dead") else "0"
-        print(f"{p['id']}\t{dead}\t{p['pid']}\t{p['cmd']}")
-    sys.exit(0)
-if args[:3] == ["show-options", "-pqv", "-t"]:
-    pane = args[3]
-    opt = args[4]
-    val = st.get("options", {}).get(pane, {}).get(opt, "")
-    if val:
-        print(val)
-        sys.exit(0)
-    sys.exit(2)
-sys.exit(1)
-`, pe.tmuxState))
+	pe.writeExec(filepath.Join(pe.brewBin, "tmux"), fmt.Sprintf("#!/bin/sh\nexec %s __fake-prov-tmux %s \"$@\"\n",
+		shQuote(testFleetBin), shQuote(pe.tmuxState)))
 }
 
 func (pe *providerTestEnv) installFakeRex(dir string, st fakeRexState) {
 	pe.writeJSON(pe.rexState, st)
-	pe.writeExec(filepath.Join(dir, "rex"), fmt.Sprintf(`#!/usr/bin/env python3
-import json, sys
-from pathlib import Path
-
-st = json.loads(Path(%q).read_text())
-args = sys.argv[1:]
-while args:
-    if args[0].startswith("--autostart="):
-        args = args[1:]
-    elif args[0] == "--autostart" and len(args) > 1:
-        args = args[2:]
-    else:
-        break
-if args == ["ls", "--json"]:
-    print(json.dumps({"sessions": st.get("sessions", [])}))
-    sys.exit(0)
-sys.exit(1)
-`, pe.rexState))
+	pe.writeExec(filepath.Join(dir, "rex"), fmt.Sprintf("#!/bin/sh\nexec %s __fake-prov-rex %s \"$@\"\n",
+		shQuote(testFleetBin), shQuote(pe.rexState)))
 }
 
 func (pe *providerTestEnv) installFakeSelfUpdater(dir, name, initialVer, updatedVer string, fail bool) {
@@ -250,37 +161,12 @@ func (pe *providerTestEnv) installFakeSelfUpdater(dir, name, initialVer, updated
 	vers[name] = initialVer
 	pe.writeJSON(pe.selfVersions, vers)
 
-	failStr := "False"
+	failStr := "false"
 	if fail {
-		failStr = "True"
+		failStr = "true"
 	}
-	pe.writeExec(filepath.Join(dir, name), fmt.Sprintf(`#!/usr/bin/env python3
-import json, sys
-from pathlib import Path
-
-vers_path = Path(%q)
-log_path = Path(%q)
-name = %q
-updated_ver = %q
-should_fail = %s
-
-args = sys.argv[1:]
-vers = json.loads(vers_path.read_text())
-if args == ["--version"]:
-    print(vers.get(name, ""))
-    sys.exit(0)
-if args == ["update"]:
-    log = json.loads(log_path.read_text())
-    log.append({"name": name, "args": args})
-    log_path.write_text(json.dumps(log))
-    if should_fail:
-        sys.stderr.write(f"{name} update failed\n")
-        sys.exit(1)
-    vers[name] = updated_ver
-    vers_path.write_text(json.dumps(vers))
-    sys.exit(0)
-sys.exit(1)
-`, pe.selfVersions, pe.selfLog, name, updatedVer, failStr))
+	pe.writeExec(filepath.Join(dir, name), fmt.Sprintf("#!/bin/sh\nexec %s __fake-prov-self %s %s %s %s %s \"$@\"\n",
+		shQuote(testFleetBin), shQuote(pe.selfVersions), shQuote(pe.selfLog), shQuote(name), shQuote(updatedVer), failStr))
 }
 
 func (pe *providerTestEnv) readBrewCalls() [][]string {
