@@ -11,6 +11,10 @@ const briefingRecheckTickInterval = 5 * time.Minute
 
 // GetLiveBriefingBoard returns the durable split Briefing board snapshot.
 func (e *Engine) GetLiveBriefingBoard(now time.Time) (LiveBriefingBoard, error) {
+	return e.getLiveBriefingBoard(context.Background(), now)
+}
+
+func (e *Engine) getLiveBriefingBoard(ctx context.Context, now time.Time) (LiveBriefingBoard, error) {
 	if e == nil || e.store == nil {
 		return LiveBriefingBoard{}, nil
 	}
@@ -30,6 +34,7 @@ func (e *Engine) GetLiveBriefingBoard(now time.Time) (LiveBriefingBoard, error) 
 	workstreams, _ := e.store.ListWorkstreams(false)
 	var counts LiveBriefingCounts
 	counts.Total = len(items)
+	upgraded := 0
 	for i := range items {
 		items[i].ExternalLinks = dedupeBriefingExternalLinks(items[i].ExternalLinks, maxDigestExternalLinks)
 		items[i].WatchCondition = polishBriefingWatchCondition(items[i].WatchCondition)
@@ -37,6 +42,17 @@ func (e *Engine) GetLiveBriefingBoard(now time.Time) (LiveBriefingBoard, error) 
 		items[i].AttentionKind = DeriveAttentionKind(items[i])
 		if items[i].WorkstreamKey == "" {
 			items[i].WorkstreamKey, items[i].WorkstreamLabel = fallbackWorkstreamForCategory(items[i].Category, "")
+		}
+		if !isValidBriefingA2UISurface(items[i].UISurface) {
+			surf := buildDefaultBriefingA2UISurface(items[i])
+			rev := briefingSurfacePrefixAuto + computeBriefingSurfaceRev(surf, items[i].UpdatedAt+"|default")
+			items[i].UISurface = surf
+			items[i].UISurfaceRev = rev
+			_, _ = e.store.SetBriefingUISurface(items[i].ID, surf, rev, false)
+			if upgraded < 3 {
+				e.scheduleBriefingSurfaceUpgrade(ctx, items[i])
+				upgraded++
+			}
 		}
 		switch items[i].AttentionKind {
 		case AttentionNeedsYou:

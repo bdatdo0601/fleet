@@ -1,8 +1,10 @@
 package assistant
 
 import (
+	"context"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -320,7 +322,7 @@ func TestBriefingReworkAssistantToolsAndUntrustedGuard(t *testing.T) {
 	}
 
 	// On-demand list sees the item + workstream.
-	listRes, err := eng.execFleetBriefingListTool(map[string]any{"workstream": "home"})
+	listRes, err := eng.execFleetBriefingListTool(t.Context(), map[string]any{"workstream": "home"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,5 +342,123 @@ func TestBriefingReworkAssistantToolsAndUntrustedGuard(t *testing.T) {
 	}
 	if isPRBatchEligibleEvent(events.Event{Type: "github.pull_request", Severity: "info", Payload: map[string]any{"action": "review_requested"}}, repo) {
 		t.Fatalf("expected review_requested PR to stay standalone")
+	}
+}
+
+func TestBriefingReworkDefaultVisualSurfaceAndHealing(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu          sync.Mutex
+		authHeaders []string
+	)
+	eng := openTriageTestEngineWithLLM(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		writeOpenRouterCompletionJSON(w, `<a2ui>root = Column([Badge("Needs reply", tone="warn"), Text("Peter asked to chat after 4pm EST."), Button("Draft reply", variant="primary")])</a2ui>`, "stop")
+	})
+
+	eng.SetOPReader(func(_ context.Context, ref string) (string, error) {
+		if ref == "op://FleetAgent/OpenRouterAPI/credential" {
+			return "sk-or-surface-op", nil
+		}
+		return "", context.DeadlineExceeded
+	})
+
+	cfg := eng.Config()
+	cfg.APIKey = ""
+	cfg.APIKeyOPRef = "op://FleetAgent/OpenRouterAPI/credential"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	built := buildDefaultBriefingA2UISurface(BriefingItem{
+		ID:              "br-mail-1",
+		Category:        "mail",
+		CardKind:        "message_thread",
+		AttentionKind:   AttentionNeedsYou,
+		Headline:        "Peter O'Neill asks to chat after 4pm EST",
+		Summary:         "Can we chat after 4pm EST today?",
+		SuggestedAction: "Reply with your availability.",
+		LiveStatus:      "Opened thread",
+		CardBlocks: []BriefingBlock{{
+			Kind: BlockKindConversation,
+			Data: map[string]any{
+				"room":          "gsuite:email:dat@example.com:12345",
+				"sender":        "Peter O'Neill",
+				"awaiting_from": "user",
+				"preview":       "Can we chat after 4pm EST today?",
+			},
+		}},
+	})
+	if !isValidBriefingA2UISurface(built) {
+		t.Fatalf("expected valid canonical A2UI v0.9 surface, got %+v", built)
+	}
+	if strings.Contains(marshalDigestJSON(built, "{}"), "gsuite:email:") {
+		t.Fatalf("expected opaque gsuite room ID stripped from surface, got %+v", built)
+	}
+	if !strings.Contains(marshalDigestJSON(built, "{}"), "Draft reply") {
+		t.Fatalf("expected contextual Draft reply quick action, got %+v", built)
+	}
+
+	legacyBroken := map[string]any{
+		"root": "root",
+		"components": []any{
+			map[string]any{"id": "root", "type": "Column", "items": []any{}},
+		},
+		"dataModel": map[string]any{},
+	}
+	if isValidBriefingA2UISurface(legacyBroken) {
+		t.Fatalf("expected legacy type/items empty surface rejected")
+	}
+
+	br, err := eng.store.CreateBriefingItem(BriefingItem{
+		ID:            "br-heal-1",
+		ChannelID:     "general",
+		Category:      "mail",
+		CardKind:      "message_thread",
+		AttentionKind: AttentionNeedsYou,
+		Headline:      "Peter O'Neill asks to chat",
+		Summary:       "Can we chat after 4pm EST today?",
+		State:         BriefingStateActive,
+		Urgency:       "action",
+		UISurface:     legacyBroken,
+		UISurfaceRev:  "broken-old",
+	}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.store.SetBriefingUISurface(br.ID, legacyBroken, "broken-old", false); err != nil {
+		t.Fatal(err)
+	}
+
+	board, err := eng.GetLiveBriefingBoard(time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var healed *BriefingItem
+	for i := range board.Items {
+		if board.Items[i].ID == br.ID {
+			healed = &board.Items[i]
+			break
+		}
+	}
+	if healed == nil || !isValidBriefingA2UISurface(healed.UISurface) {
+		t.Fatalf("expected GetLiveBriefingBoard to heal broken surface, got %+v", healed)
+	}
+
+	generated, err := eng.GenerateBriefingUISurface(t.Context(), br.ID, "Summarize recruiter request")
+	if err != nil {
+		t.Fatalf("GenerateBriefingUISurface: %v", err)
+	}
+	if !strings.HasPrefix(generated.UISurfaceRev, "llm:") || !isValidBriefingA2UISurface(generated.UISurface) {
+		t.Fatalf("expected llm:-prefixed valid A2UI surface after OP key resolution, got rev=%q surf=%+v", generated.UISurfaceRev, generated.UISurface)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(authHeaders) == 0 || !strings.Contains(authHeaders[0], "sk-or-surface-op") {
+		t.Fatalf("expected resolved 1Password key used for LLM call, got headers=%v", authHeaders)
 	}
 }

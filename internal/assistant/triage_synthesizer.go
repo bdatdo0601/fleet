@@ -84,7 +84,7 @@ Rules:
 - workstream_key / workstream_label: pick from the provided active workstreams list whenever one fits; avoid inventing near-duplicate names.
 - card_kind: open string ("meeting", "agent_work", "message_thread", "pr_rollup", "digest_bundle", "billing", "travel", "incident", "custom", etc.).
 - card_blocks: optional composable UI primitives (kind: status_strip | schedule | entity_list | metrics | conversation | vault_notes | checklist | key_values | callout). Use metrics for bills/stats, callout for conflicts/blockers, checklist for tasks.
-- ui_dsl: ONLY emit compact OpenUI DSL for card_kind="custom" or genuinely complex briefings with >=3 heterogeneous tracks.
+- ui_dsl: emit concise OpenUI DSL whenever a custom visual card layout improves scannability (meetings, email asks, agent work, PR rollups, metrics/billing, travel, multi-track updates).
 - summary (1-2 sentences, <=300 chars): what happened, who is involved, why it matters. Do NOT repeat headline.
 - live_status (<=40 chars): 2-5 word status pill.
 - urgency: "action" (70-100, when attention_kind="needs_you"), "fyi" (30-69), "low" (1-29, notify_mode MUST be "silent").

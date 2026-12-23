@@ -85,6 +85,8 @@
   }
 
   async function triggerGenerateSurface() {
+    closeMenu();
+
     if (generatingSurface || busy) {
       return;
     }
@@ -93,7 +95,7 @@
 
     try {
       await generateBriefingSurface(item.digest_id);
-      appStore.toast("Visual view ready", "ok");
+      appStore.toast("Visual view updated", "ok");
       await onRefreshBoard?.();
     } catch (err) {
       appStore.toast(readErrorMessage(err), "error");
@@ -177,17 +179,6 @@
     Full text
   </button>
 
-  {#if !item.ui_surface}
-    <button
-      type="button"
-      class="btn px-2 py-[2px] text-[11px]"
-      disabled={busy || generatingSurface}
-      onclick={() => void triggerGenerateSurface()}
-    >
-      {generatingSurface ? "Building…" : "Visual view"}
-    </button>
-  {/if}
-
   <button type="button" class="btn px-2 py-[2px] text-[11px]" onclick={() => openFullText("trace")}>
     Trace
   </button>
@@ -226,6 +217,7 @@
       onMoveWorkstream={openMoveWorkstreamModal}
       onOpenRank={openRankModal}
       onOpenRule={openRuleModal}
+      onRegenerateVisual={() => void triggerGenerateSurface()}
     />
   {/if}
 </div>
