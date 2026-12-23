@@ -94,6 +94,24 @@ func attachSplitBindingsToPayload(payload map[string]any, allBindings []TopicBin
 	}
 }
 
+func dedupeTriageTitles(titles []string) []string {
+	out := make([]string, 0, len(titles))
+	seen := make(map[string]bool, len(titles))
+	for _, raw := range titles {
+		clean := strings.TrimSpace(raw)
+		if clean == "" {
+			continue
+		}
+		key := strings.ToLower(strings.Join(strings.Fields(clean), " "))
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, clean)
+	}
+	return out
+}
+
 func (e *Engine) emitRolledUpTriageNotifications(ctx context.Context, cfg Config, byChannel map[string]*triageChannelNotifySummary, now time.Time) {
 	if len(byChannel) == 0 {
 		return
@@ -103,21 +121,42 @@ func (e *Engine) emitRolledUpTriageNotifications(ctx context.Context, cfg Config
 		channels = append(channels, chID)
 	}
 	slices.Sort(channels)
+	var immediateBatch []outboxBatchEntry
+	batchNow := effectiveOutboxBatchWindow(cfg.Notifications) == 0
 	for _, chID := range channels {
-		if sum := byChannel[chID]; sum != nil && len(sum.Titles) > 0 {
-			e.emitChannelOutboxRollup(ctx, cfg, chID, sum, now)
+		sum := byChannel[chID]
+		if sum == nil || len(sum.Titles) == 0 {
+			continue
 		}
+		if entry, ok := e.emitChannelOutboxRollup(ctx, cfg, chID, sum, now); ok && batchNow {
+			immediateBatch = append(immediateBatch, entry)
+		}
+	}
+	if len(immediateBatch) > 0 && cfg.Notifications.Enabled {
+		e.spawnBG(ctx, 10*time.Second, func(nCtx context.Context) {
+			e.deliverBatchedOutboxNotifications(nCtx, cfg, immediateBatch, now)
+		})
 	}
 }
 
-func (e *Engine) emitChannelOutboxRollup(ctx context.Context, cfg Config, chID string, sum *triageChannelNotifySummary, now time.Time) {
+func (e *Engine) emitChannelOutboxRollup(ctx context.Context, cfg Config, chID string, sum *triageChannelNotifySummary, _ time.Time) (outboxBatchEntry, bool) {
 	dec := sum.Decision
 	if dec.Action == NotifyActionDrop {
-		return
+		return outboxBatchEntry{}, false
+	}
+	uniqueTitles := dedupeTriageTitles(sum.Titles)
+	if len(uniqueTitles) == 0 {
+		return outboxBatchEntry{}, false
 	}
 	loud := dec.Action == NotifyActionNotify || dec.Action == NotifyActionUrgent
-	summaryTitle := fmt.Sprintf("Triage Briefing in #%s (%d item%s)", chID, len(sum.Titles), pluralS(len(sum.Titles)))
-	body := "- " + strings.Join(sum.Titles[:min(len(sum.Titles), 5)], "\n- ")
+	var summaryTitle, body string
+	if len(uniqueTitles) == 1 {
+		summaryTitle = uniqueTitles[0]
+		body = fmt.Sprintf("Triage update in #%s", chID)
+	} else {
+		summaryTitle = fmt.Sprintf("#%s: %d triage updates", chID, len(uniqueTitles))
+		body = "- " + strings.Join(uniqueTitles[:min(len(uniqueTitles), 5)], "\n- ")
+	}
 	prio := "normal"
 	if dec.Action == NotifyActionUrgent {
 		prio = "urgent"
@@ -141,20 +180,22 @@ func (e *Engine) emitChannelOutboxRollup(ctx context.Context, cfg Config, chID s
 		Delivered:     dec.Action == NotifyActionSilent,
 	})
 	if oErr != nil {
-		return
+		return outboxBatchEntry{}, false
 	}
-	e.publishEvent(StreamEvent{Type: "outbox", ChannelID: chID, Data: item})
-	if loud && cfg.Notifications.Enabled {
-		e.recordLoudPing(now)
+	if loud {
+		e.publishEvent(StreamEvent{Type: "outbox", ChannelID: chID, Data: item})
 	}
 	if item.Delivered || dec.Action == NotifyActionDefer || !priorityMeetsMin(item.Priority, cfg.Notifications.MinPriority) {
-		return
+		return outboxBatchEntry{}, false
 	}
-	if cfg.Notifications.Enabled {
+	entry := outboxBatchEntry{item: item, dec: dec}
+	if dec.Action == NotifyActionUrgent && cfg.Notifications.Enabled {
 		e.spawnBG(ctx, 10*time.Second, func(nCtx context.Context) {
 			e.dispatchPreEvaluatedOutboxNotification(nCtx, cfg, item, dec)
 		})
+		return outboxBatchEntry{}, false
 	}
+	return entry, true
 }
 
 func pluralS(n int) string {

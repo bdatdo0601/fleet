@@ -39,11 +39,23 @@ function handleOutboxSSE(host: SseHostCallbacks, payload: JsonObject) {
     return;
   }
 
+  const notifyAction = getStringProp(it, 'notify_action').toLowerCase();
+  const priority = getStringProp(it, 'priority').toLowerCase();
+
+  if (
+    notifyAction === 'silent' ||
+    notifyAction === 'drop' ||
+    notifyAction === 'defer' ||
+    priority === 'low'
+  ) {
+    return;
+  }
+
   const title = getStringProp(it, 'title') || `Assistant (#${ch})`;
   const body = getStringProp(it, 'body');
 
   if (!document.hidden) {
-    host.toast(`${title}: ${body}`, getStringProp(it, 'priority') === 'urgent' ? 'warn' : 'info');
+    host.toast(`${title}: ${body}`, priority === 'urgent' ? 'warn' : 'info');
 
     const idVal = it.id;
 

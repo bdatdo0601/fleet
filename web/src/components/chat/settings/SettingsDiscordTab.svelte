@@ -140,6 +140,18 @@
           />
         {/snippet}
       </Field>
+      <Field label="Outbox Batch Window (min)">
+        {#snippet children(id)}
+          <input
+            {id}
+            type="number"
+            min="0"
+            max="60"
+            title="Batch non-urgent outbox alerts into one push (0 = immediate; urgent alerts always send immediately)"
+            bind:value={draft.notifications.outbox_batch_minutes}
+          />
+        {/snippet}
+      </Field>
     </div>
     <div class="flex flex-wrap items-center gap-1.5">
       <button

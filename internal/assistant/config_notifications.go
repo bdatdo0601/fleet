@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 )
 
 func normalizeNotificationsConfig(n NotificationsConfig) NotificationsConfig {
@@ -24,7 +25,24 @@ func normalizeNotificationsConfig(n NotificationsConfig) NotificationsConfig {
 	} else {
 		n.AsyncNotifyMinSeconds = min(n.AsyncNotifyMinSeconds, 3600)
 	}
+	if n.OutboxBatchMinutes == nil {
+		d := DefaultOutboxBatchMinutes
+		n.OutboxBatchMinutes = &d
+	} else {
+		v := max(0, min(*n.OutboxBatchMinutes, MaxOutboxBatchMinutes))
+		n.OutboxBatchMinutes = &v
+	}
 	return n
+}
+
+func effectiveOutboxBatchWindow(n NotificationsConfig) time.Duration {
+	if n.OutboxBatchMinutes == nil {
+		return time.Duration(DefaultOutboxBatchMinutes) * time.Minute
+	}
+	if *n.OutboxBatchMinutes <= 0 {
+		return 0
+	}
+	return time.Duration(min(*n.OutboxBatchMinutes, MaxOutboxBatchMinutes)) * time.Minute
 }
 
 func normalizeDiscordConfig(d DiscordConfig) DiscordConfig {

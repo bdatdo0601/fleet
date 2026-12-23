@@ -77,6 +77,7 @@ export interface AssistantConfig {
     notify_approvals?: boolean;
     min_priority?: string;
     async_notify_min_seconds?: number;
+    outbox_batch_minutes?: number;
   };
   discord?: {
     enabled?: boolean;
