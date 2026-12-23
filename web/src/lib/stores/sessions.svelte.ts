@@ -336,6 +336,29 @@ class SessionsStore {
     ]);
   }
 
+  private applyRefreshResult(
+    res: { sessions?: AgentSession[] },
+    nextOwners: Record<string, SessionOwnerSummary>,
+    nextPaths: PathsCatalog,
+    wantPaths: boolean
+  ) {
+    let merged = Array.isArray(res.sessions) ? res.sessions : [];
+
+    for (const snapshot of this.progressDuringLoad.values()) {
+      merged = mergeSessionSnapshot(merged, snapshot);
+    }
+
+    this.sessions = reconcileKeyedArray(this.sessions, merged, (s) => s.session_id);
+    this.owners = reconcileValue(this.owners, nextOwners);
+
+    if (wantPaths) {
+      this.pathsCatalog = reconcileValue(this.pathsCatalog, nextPaths);
+    }
+
+    this.loadedOnce = true;
+    this.loadError = '';
+  }
+
   async refresh(opts?: { silent?: boolean; includePaths?: boolean; signal?: AbortSignal }) {
     this.inFlightScope?.dispose();
     this.progressDuringLoad.clear();
@@ -358,22 +381,7 @@ class SessionsStore {
         return false;
       }
 
-      let merged = Array.isArray(res.sessions) ? res.sessions : [];
-
-      for (const snapshot of this.progressDuringLoad.values()) {
-        merged = mergeSessionSnapshot(merged, snapshot);
-      }
-
-      this.sessions = reconcileKeyedArray(this.sessions, merged, (s) => s.session_id);
-      this.owners = reconcileValue(this.owners, nextOwners);
-
-      if (wantPaths) {
-        this.pathsCatalog = reconcileValue(this.pathsCatalog, nextPaths);
-      }
-
-      this.loadedOnce = true;
-      this.loadError = '';
-      this.loading = false;
+      this.applyRefreshResult(res, nextOwners, nextPaths, wantPaths);
 
       return true;
     } catch (err) {
@@ -381,7 +389,6 @@ class SessionsStore {
 
       if (seq === this.loadSeq && !isAbortLikeError(errVal, scope.signal)) {
         this.loadError = readErrorMessage(err, 'Failed to load sessions');
-        this.loading = false;
       }
 
       return false;
@@ -391,6 +398,10 @@ class SessionsStore {
       if (this.inFlightScope === scope) {
         this.inFlightScope = null;
         this.progressDuringLoad.clear();
+      }
+
+      if (seq === this.loadSeq) {
+        this.loading = false;
       }
     }
   }

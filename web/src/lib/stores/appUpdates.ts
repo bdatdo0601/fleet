@@ -6,6 +6,13 @@ const checkInterval = 15 * 60_000;
 const attemptedKey = 'fleet_reload_target';
 const buildSelector = 'meta[name="fleet-build"]';
 
+const CHUNK_ERROR_RE =
+  /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|Unable to preload CSS|ChunkLoadError/i;
+
+export function isChunkLoadError(message: string) {
+  return CHUNK_ERROR_RE.test(message);
+}
+
 interface UpdateHost {
   editing: boolean;
   modalOpen: boolean;
@@ -279,9 +286,49 @@ export function installAppUpdates(host: UpdateHost, reload = () => window.locati
   window.addEventListener('online', resume);
   const timer = setInterval(() => void check(), checkInterval);
 
+  const canReload = () => !(disposed || reloading) && navigator.onLine;
+
+  async function recoverChunkLoad() {
+    if (!(canReload() && current)) {
+      return false;
+    }
+
+    void checkWorker();
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10_000);
+
+    try {
+      const next = await probeBuild(ctrl.signal);
+
+      if (!canReload() || next === current) {
+        return false;
+      }
+
+      host.updateReady = true;
+
+      if (hasPendingWrites() || sessionStorage.getItem(attemptedKey) === next) {
+        return false;
+      }
+
+      saveReloadPosition(host.activeChatChannel, host.activeChatTopic);
+      sessionStorage.setItem(attemptedKey, next);
+      reloading = true;
+      reload();
+
+      return true;
+    } catch (err) {
+      host.lastNonFatalError = readErrorMessage(err);
+
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   return {
     initial: check(),
     refresh: () => check(true),
+    recoverChunkLoad,
     destroy() {
       disposed = true;
       pending?.abort();

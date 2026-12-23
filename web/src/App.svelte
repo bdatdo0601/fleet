@@ -24,6 +24,7 @@
   import { AUTH_REQUIRED_EVENT } from "./lib/api";
   import { getStringProp, readErrorMessage, readJsonObject } from "./lib/decode";
   import { appStore } from "./lib/stores/app.svelte";
+  import { isChunkLoadError } from "./lib/stores/appUpdates";
 
   const ADMIN_VIEW_LOADERS = {
     overview: () => import("./views/OverviewView.svelte"),
@@ -39,6 +40,8 @@
 
   let loadedChatView = $state<ChatViewComponent | null>(chatViewCache);
   let viewLoadError = $state("");
+  let viewLoadRetryEpoch = $state(0);
+  let viewLoadSeq = 0;
 
   const activeAdminRoute = $derived<AdminRoute | null>(
     appStore.route === "chat"
@@ -55,40 +58,61 @@
     activeAdminRoute ? (loadedAdminViews[activeAdminRoute] ?? null) : null,
   );
 
+  function handleViewLoadFailure(seq: number, message: string) {
+    if (seq !== viewLoadSeq) {
+      return;
+    }
+
+    if (!isChunkLoadError(message)) {
+      viewLoadError = message;
+
+      return;
+    }
+
+    void appStore.recoverChunkLoad().then((reloading) => {
+      if (!reloading && seq === viewLoadSeq) {
+        viewLoadError = message;
+      }
+    });
+  }
+
   $effect(() => {
-    if (appStore.route === "chat") {
+    const _retry = viewLoadRetryEpoch;
+    void _retry;
+    const isChat = appStore.route === "chat";
+    const route = activeAdminRoute;
+    const seq = ++viewLoadSeq;
+    viewLoadError = "";
+
+    if (isChat) {
       if (loadedChatView) {
         return;
       }
 
-      viewLoadError = "";
       void import("./views/ChatView.svelte").then(
         (mod) => {
           chatViewCache = mod.default;
           loadedChatView = mod.default;
         },
         (err) => {
-          viewLoadError = readErrorMessage(err, "Failed to load Chat view");
+          handleViewLoadFailure(seq, readErrorMessage(err, "Failed to load Chat view"));
         },
       );
 
       return;
     }
 
-    const route = activeAdminRoute;
-
     if (!route || loadedAdminViews[route]) {
       return;
     }
 
-    viewLoadError = "";
     void ADMIN_VIEW_LOADERS[route]().then(
       (mod) => {
         adminViewCache[route] = mod.default;
         loadedAdminViews = { ...loadedAdminViews, [route]: mod.default };
       },
       (err) => {
-        viewLoadError = readErrorMessage(err, "Failed to load view");
+        handleViewLoadFailure(seq, readErrorMessage(err, "Failed to load view"));
       },
     );
   });
@@ -164,12 +188,19 @@
       }
     };
 
+    const onPreloadError = (ev: Event) => {
+      ev.preventDefault();
+      void appStore.recoverChunkLoad();
+    };
+
     document.addEventListener("keydown", onKeyDown);
     window.addEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
+    window.addEventListener("vite:preloadError", onPreloadError);
 
     return () => {
       document.removeEventListener("keydown", onKeyDown);
       window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
+      window.removeEventListener("vite:preloadError", onPreloadError);
       destroyStore();
     };
   });
@@ -241,7 +272,27 @@
     {:else if !appStore.overview}
       <EmptyState description="Loading fleet console…" />
     {:else if viewLoadError}
-      <AlertBanner variant="danger" role="alert">{viewLoadError}</AlertBanner>
+      <AlertBanner variant="danger" role="alert">
+        {viewLoadError}
+        {#snippet actions()}
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick={() => {
+              viewLoadRetryEpoch += 1;
+            }}
+          >
+            Retry
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            onclick={() => appStore.refreshApp()}
+          >
+            Reload app
+          </button>
+        {/snippet}
+      </AlertBanner>
     {:else if appStore.route === "chat"}
       {#if loadedChatView}
         {@const ChatView = loadedChatView}

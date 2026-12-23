@@ -86,11 +86,14 @@
     }
   }
 
+  let loadSeq = 0;
+
   async function loadRouting(reqSignal?: AbortSignal, forceFormSync = false) {
     if (!appStore.isAdmin) {
       return;
     }
 
+    const seq = ++loadSeq;
     routingLoading = !routingLoadedOnce;
 
     routingError = "";
@@ -106,7 +109,7 @@
         api<{ devices?: DeviceRecord[] }>("GET", "/v1/devices", undefined, { signal: reqSignal }),
       ]);
 
-      if (reqSignal?.aborted) {
+      if (reqSignal?.aborted || seq !== loadSeq) {
         return;
       }
 
@@ -114,13 +117,13 @@
       routingError = "";
       routingLoadedOnce = true;
     } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || reqSignal?.aborted) {
+      if ((err instanceof Error && err.name === "AbortError") || reqSignal?.aborted || seq !== loadSeq) {
         return;
       }
 
       routingError = err instanceof Error ? err.message : "Failed to load routing configuration";
     } finally {
-      if (!reqSignal?.aborted) {
+      if (seq === loadSeq) {
         routingLoading = false;
       }
     }

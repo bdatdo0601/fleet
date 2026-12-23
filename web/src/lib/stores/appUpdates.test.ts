@@ -2,7 +2,7 @@ import { HttpResponse, http } from 'msw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setupFleetTestServer, testServer } from '../../test-server.test-utils';
 import { api } from '../api';
-import { installAppUpdates } from './appUpdates';
+import { installAppUpdates, isChunkLoadError } from './appUpdates';
 import { restoreChatPosition, savedChatPosition } from './reloadPosition';
 
 setupFleetTestServer();
@@ -191,5 +191,57 @@ describe('Fleet app updates', () => {
     expect(reload).not.toHaveBeenCalled();
     await refresh();
     expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('detects dynamic import chunk errors and reloads once when a newer build is deployed', async () => {
+    expect(
+      isChunkLoadError(
+        'Failed to fetch dynamically imported module: https://fleet.test/assets/AgentsView-old.js'
+      )
+    ).toBe(true);
+    expect(isChunkLoadError('Importing a module script failed.')).toBe(true);
+    expect(isChunkLoadError('Network offline')).toBe(false);
+
+    const app = mountUpdates();
+    await app.initial;
+    expect(await app.recoverChunkLoad()).toBe(false);
+    expect(app.reload).not.toHaveBeenCalled();
+
+    version = 'deployed-next';
+    expect(await app.recoverChunkLoad()).toBe(true);
+    expect(app.host.updateReady).toBe(true);
+    expect(app.reload).toHaveBeenCalledTimes(1);
+
+    app.destroy();
+    const afterReload = mountUpdates();
+    await afterReload.initial;
+    expect(await afterReload.recoverChunkLoad()).toBe(false);
+    expect(afterReload.reload).not.toHaveBeenCalled();
+  });
+
+  it('defers chunk-load reload when an in-flight write is pending', async () => {
+    const { promise: pending, resolve: finish } = Promise.withResolvers<void>();
+
+    testServer.use(
+      http.post('/v1/test/chunk-write', async () => {
+        await pending;
+
+        return HttpResponse.json({});
+      })
+    );
+
+    const app = mountUpdates();
+    await app.initial;
+    const write = api('POST', '/v1/test/chunk-write');
+    version = 'deployed-next';
+
+    expect(await app.recoverChunkLoad()).toBe(false);
+    expect(app.host.updateReady).toBe(true);
+    expect(app.reload).not.toHaveBeenCalled();
+
+    finish();
+    await write;
+    expect(await app.recoverChunkLoad()).toBe(true);
+    expect(app.reload).toHaveBeenCalledTimes(1);
   });
 });

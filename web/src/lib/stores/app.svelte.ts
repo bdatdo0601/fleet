@@ -112,15 +112,12 @@ class AppStore {
   private refreshInFlight = false;
   private lastBadgeCount = -1;
   private routeCleanups: (() => void)[] = [];
-  private routeAbortController: AbortController | null = null;
+  private routeAbortController = new AbortController();
+  private routeSignal = $state.raw<AbortSignal>(this.routeAbortController.signal);
   lastNonFatalError = '';
 
   get currentSignal() {
-    if (!this.routeAbortController) {
-      this.routeAbortController = new AbortController();
-    }
-
-    return this.routeAbortController.signal;
+    return this.routeSignal;
   }
 
   toast(message: string, kind: ToastKind = 'info') {
@@ -378,8 +375,9 @@ class AppStore {
 
   applyHashRoute() {
     this.controlsOpen = false;
-    this.routeAbortController?.abort();
+    this.routeAbortController.abort();
     this.routeAbortController = new AbortController();
+    this.routeSignal = this.routeAbortController.signal;
     this.runRouteCleanups();
 
     const { section, sub, deniedAdmin } = resolveRouteTransition(this.isAdmin);
@@ -513,6 +511,10 @@ class AppStore {
     void this.updates?.refresh();
   }
 
+  recoverChunkLoad() {
+    return this.updates?.recoverChunkLoad() ?? Promise.resolve(false);
+  }
+
   cleanupTimers() {
     this.updates?.destroy();
     this.updates = null;
@@ -538,8 +540,9 @@ class AppStore {
     }
 
     this.toastTimers.clear();
-    this.routeAbortController?.abort();
-    this.routeAbortController = null;
+    this.routeAbortController.abort();
+    this.routeAbortController = new AbortController();
+    this.routeSignal = this.routeAbortController.signal;
     this.runRouteCleanups();
   }
 
