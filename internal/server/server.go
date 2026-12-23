@@ -484,6 +484,9 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	watchdog := cfg.watchdog
 	tlsMgr := cfg.tlsMgr
 	bridge := cfg.bridge
+	if bridge != nil && fleet.Reflector != nil {
+		fleet.Reflector.SetChat(bridge.reflectorChat)
+	}
 	bundleFn := cfg.bundleFn
 	wsWG := cfg.wsWG
 	logW := cfg.logW

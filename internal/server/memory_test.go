@@ -19,7 +19,7 @@ import (
 
 func TestMemoryV3HTTPEndpointsFluidAllScopes(t *testing.T) {
 	t.Parallel()
-	f, srv, tmp := setupTestServer(t)
+	f, eng, _, srv, tmp := setupTestAssistantServer(t)
 
 	offPubFile := filepath.Join(tmp, "off.pub")
 	_ = pki.Keygen(filepath.Join(tmp, "off.key"), offPubFile)
@@ -38,19 +38,21 @@ func TestMemoryV3HTTPEndpointsFluidAllScopes(t *testing.T) {
 	}))
 	defer llmSrv.Close()
 
-	// Admin configures Reflector -> key is masked in response.
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL
+	cfg.APIKey = "sk-or-v1-adminsecret9999"
+	cfg.Models.Reflector = "example/reflect"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
 	var st memory.ReflectorStatus
 	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/reflector", map[string]any{
-		"enabled":  true,
-		"provider": "openrouter",
-		"base_url": llmSrv.URL,
-		"model":    memory.DefaultOpenRouterModel,
-		"api_key":  "sk-or-v1-adminsecret9999",
-		"test":     true,
+		"enabled": true,
+		"test":    true,
 	}, 5*time.Second, nil, &st); err != nil {
 		t.Fatalf("admin reflector configure failed: %v", err)
 	}
-	if st.APIKeyHint != "sk-or-v1...9999" || !st.Enabled {
+	if st.APIKeyHint != "sk-or-v1...9999" || !st.Enabled || st.Model != "example/reflect" {
 		t.Fatalf("unexpected reflector status: %+v", st)
 	}
 

@@ -274,6 +274,9 @@ func (e *Engine) updateConfigLocked(next Config, clearAPIKey bool) (ConfigView, 
 	if err := ValidateHostAccessConfig(next.HostAccess, e.stateRoot); err != nil {
 		return ConfigView{}, err
 	}
+	if _, err := resolveModelSlotInput(next.Models.Reflector, next.Models.Aliases, false); err != nil {
+		return ConfigView{}, newErr("models.reflector: "+err.Error(), http.StatusBadRequest)
+	}
 	if err := ValidateLocalLLMConfig(next.LocalLLM); err != nil {
 		return ConfigView{}, err
 	}

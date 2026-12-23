@@ -69,13 +69,7 @@
     onReportsChange,
   }: Props = $props();
 
-  let provider = $state("openrouter");
-  let model = $state("");
-  let observerModel = $state("");
-  let baseUrl = $state("");
-  let apiKey = $state("");
   let reflectThreshold = $state(6000);
-  let zdr = $state(false);
   let busy = $state(false);
   let formSynced = $state(false);
 
@@ -84,12 +78,7 @@
       return;
     }
 
-    provider = reflectorStatus.provider || "openrouter";
-    model = reflectorStatus.model || "";
-    observerModel = reflectorStatus.observer_model || "";
-    baseUrl = reflectorStatus.base_url || "";
     reflectThreshold = reflectorStatus.reflect_token_threshold || 6000;
-    zdr = Boolean(reflectorStatus.zdr);
     formSynced = true;
   });
 
@@ -133,16 +122,9 @@
     try {
       await api("POST", "/v1/memory/reflector", {
         enabled: true,
-        provider,
-        model: model.trim(),
-        observer_model: observerModel.trim(),
-        base_url: baseUrl.trim(),
-        api_key: apiKey.trim(),
         reflect_token_threshold: Number(reflectThreshold) || 6000,
-        zdr,
         test: true,
       });
-      apiKey = "";
       appStore.toast("Reflector configuration saved and verified", "ok");
       await onRefresh();
     } catch (err) {
@@ -320,43 +302,12 @@
 
         {#if appStore.isAdmin}
           <form class="grid gap-2.5 border-t border-border-subtle pt-3" onsubmit={handleSaveReflector}>
-            <div class="grid grid-cols-3 gap-2.5 max-md:grid-cols-1">
-              <label class="grid gap-1 text-xs">
-                <span class="text-text-soft">Provider</span>
-                <select bind:value={provider}>
-                  <option value="openrouter">OpenRouter</option>
-                  <option value="openai">OpenAI Compatible</option>
-                  <option value="ollama">Ollama (Local)</option>
-                </select>
-              </label>
-              <label class="grid gap-1 text-xs">
-                <span class="text-text-soft">Reflector Model</span>
-                <input type="text" placeholder="anthropic/claude-sonnet-4" bind:value={model} />
-              </label>
-              <label class="grid gap-1 text-xs">
-                <span class="text-text-soft">Observer Model (optional)</span>
-                <input type="text" placeholder="defaults to reflector model" bind:value={observerModel} />
-              </label>
-            </div>
-            <div class="grid grid-cols-3 gap-2.5 max-md:grid-cols-1">
-              <label class="grid gap-1 text-xs">
-                <span class="text-text-soft">Base URL (optional)</span>
-                <input type="text" placeholder="https://openrouter.ai/api/v1" bind:value={baseUrl} />
-              </label>
-              <label class="grid gap-1 text-xs">
-                <span class="text-text-soft">API Key {reflectorStatus?.api_key_hint ? `(${reflectorStatus.api_key_hint})` : ""}</span>
-                <input type="password" placeholder="leave blank to keep existing" bind:value={apiKey} />
-              </label>
-              <label class="grid gap-1 text-xs">
-                <span class="text-text-soft">Reflect Token Threshold</span>
-                <input type="number" min="500" max="100000" step="500" bind:value={reflectThreshold} />
-              </label>
-            </div>
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <label class="inline-flex items-center gap-1.5 text-xs cursor-pointer">
-                <input type="checkbox" bind:checked={zdr} />
-                <span>Require Zero Data Retention (OpenRouter ZDR)</span>
-              </label>
+            <p class="m-0 text-xs text-text-soft">Configure the OpenRouter models and privacy settings in Assistant Settings.</p>
+            <label class="grid gap-1 text-xs">
+              <span class="text-text-soft">Reflect Token Threshold</span>
+              <input type="number" min="500" max="100000" step="500" bind:value={reflectThreshold} />
+            </label>
+            <div class="flex flex-wrap items-center justify-end gap-2">
               <div class="flex items-center gap-1.5">
                 {#if reflectorStatus?.enabled}
                   <button type="button" class="btn btn-sm btn-danger" disabled={busy} onclick={() => void handleDisableReflector()}>

@@ -50,6 +50,7 @@ export interface AssistantConfig {
     decision?: string;
     extraction?: string;
     observer?: string;
+    reflector?: string;
     ui?: string;
   };
   routing?: {

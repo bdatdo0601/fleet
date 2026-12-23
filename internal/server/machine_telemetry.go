@@ -205,7 +205,7 @@ func sampleOpsHealthOnce(ctx context.Context, fleet *core.Fleet, bridge *Assista
 		ops.DailySpendUSD = vlSpend
 	}
 	if fleet.Reflector != nil {
-		st := fleet.Reflector.Status()
+		st := fleet.Reflector.Status(ctx)
 		ops.CuratorEnabled = st.Enabled
 		ops.CuratorConfigured = st.Configured
 		ops.CuratorModel = st.Model

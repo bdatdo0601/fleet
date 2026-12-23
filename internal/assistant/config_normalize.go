@@ -150,6 +150,7 @@ func NormalizeConfig(cfg Config) Config {
 	}
 	cfg.Models.Extraction = upgradeLegacyModel(cfg.Models.Extraction, def.Models.Extraction)
 	cfg.Models.Observer = upgradeLegacyModel(cfg.Models.Observer, def.Models.Observer)
+	cfg.Models.Reflector = upgradeLegacyModel(cfg.Models.Reflector, def.Models.Reflector)
 	if strings.TrimSpace(cfg.Models.UI) != "" {
 		cfg.Models.UI = upgradeLegacyModel(cfg.Models.UI, "")
 	} else {

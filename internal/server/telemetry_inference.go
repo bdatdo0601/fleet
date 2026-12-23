@@ -113,10 +113,11 @@ func collectOperationalHealth(
 	} else {
 		assistantErr = "assistant bridge not configured"
 	}
-	return buildOperationalHealth(fleet, dash, assistantReachable, assistantErr, asstSummary, vlTodaySpend)
+	return buildOperationalHealth(ctx, fleet, dash, assistantReachable, assistantErr, asstSummary, vlTodaySpend)
 }
 
 func buildOperationalHealth(
+	ctx context.Context,
 	fleet *core.Fleet,
 	dash telemetry.Dashboard,
 	assistantReachable bool,
@@ -133,7 +134,7 @@ func buildOperationalHealth(
 		assistantDaemonHealth(assistantReachable, assistantErr, activeRuns, dailySpend, dailyCap),
 		inferenceReliabilityHealth(dash.Totals),
 		foregroundLatencyHealth(dash.Lanes),
-		curatorSubsystemHealth(fleet),
+		curatorSubsystemHealth(ctx, fleet),
 		embedderSubsystemHealth(fleet),
 		localLLMSubsystemHealth(localLLMEnabled, dash.Models),
 	}
@@ -261,11 +262,11 @@ func foregroundLatencyHealth(lanes []telemetry.LaneProfile) telemetry.SubsystemH
 	}
 }
 
-func curatorSubsystemHealth(fleet *core.Fleet) telemetry.SubsystemHealth {
+func curatorSubsystemHealth(ctx context.Context, fleet *core.Fleet) telemetry.SubsystemHealth {
 	if fleet == nil || fleet.Reflector == nil {
 		return telemetry.SubsystemHealth{Name: "Memory Reflector", Status: "off", Detail: "Not initialized", Metric: "off"}
 	}
-	st := fleet.Reflector.Status()
+	st := fleet.Reflector.Status(ctx)
 	if !st.Enabled {
 		detail := "Disabled"
 		if st.Configured {

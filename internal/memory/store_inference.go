@@ -58,31 +58,3 @@ func (s *Store) RecordInferenceCall(rec telemetry.InferenceCall) error {
 	})
 	return nil
 }
-
-type curatorUsage struct {
-	PromptTokens     int     `json:"prompt_tokens"`
-	CompletionTokens int     `json:"completion_tokens"`
-	Cost             float64 `json:"cost"`
-	CostDetails      *struct {
-		UpstreamInferenceCost float64 `json:"upstream_inference_cost"`
-	} `json:"cost_details"`
-	PromptTokensDetails *struct {
-		CachedTokens int `json:"cached_tokens"`
-	} `json:"prompt_tokens_details"`
-	CompletionTokensDetails *struct {
-		ReasoningTokens int `json:"reasoning_tokens"`
-	} `json:"completion_tokens_details"`
-}
-
-func (u *curatorUsage) effectiveCost() float64 {
-	if u == nil {
-		return 0
-	}
-	if u.Cost > 0 {
-		return u.Cost
-	}
-	if u.CostDetails != nil && u.CostDetails.UpstreamInferenceCost > 0 {
-		return u.CostDetails.UpstreamInferenceCost
-	}
-	return 0
-}

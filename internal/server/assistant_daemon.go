@@ -138,6 +138,9 @@ func registerAssistantInternalRoutes(
 	eng *assistant.Engine,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
+	if eng != nil {
+		mux.HandleFunc("POST "+reflectorChatPath, route(true, internalReflectorHandler(eng)))
+	}
 	mux.HandleFunc("GET /internal/v1/summary", route(true, internalSummaryHandler(eng)))
 	mux.HandleFunc("GET /internal/v1/node-bundle", route(true, internalNodeBundleHandler(eng)))
 	mux.HandleFunc("GET /internal/v1/agent-notify-states", route(true, internalAgentNotifyStatesHandler(eng)))

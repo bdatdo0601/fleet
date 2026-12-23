@@ -20,11 +20,12 @@ func configToolSpecs() []ToolSpec {
 			schemaObj(map[string]any{
 				"models": map[string]any{
 					"type":        "object",
-					"description": "Model slots (default_chat, fast, frontier, observer, decision) and/or aliases map (set alias to null or \"\" to remove)",
+					"description": "Model slots (default_chat, fast, frontier, observer, reflector, decision) and/or aliases map (set alias to null or \"\" to remove)",
 					"properties": map[string]any{
 						"default_chat": strProp("Default balanced chat model (alias or provider/model slug)"),
 						"fast":         strProp("Fast utility model (alias or provider/model slug)"),
 						"frontier":     strProp("Frontier escalation model (alias or provider/model slug)"),
+						"reflector":    strProp("OpenRouter model for memory consolidation (alias or provider/model slug)"),
 						"observer":     strProp("Background memory extraction and compaction model (alias or provider/model slug)"),
 						"ui":           strProp("Optional UI subagent model for render_ui (alias, provider/model, or local/<model>; empty = Fast model)"),
 						"decision":     strProp("OpenRouter Decisions API routing model slug"),
@@ -150,6 +151,7 @@ func (e *Engine) execAssistantConfigGetTool(tctx *toolExecContext) map[string]an
 			"decision":     defModels.Decision,
 			"extraction":   defModels.Extraction,
 			"observer":     defModels.Observer,
+			"reflector":    defModels.Reflector,
 		},
 	}
 	if tctx != nil && tctx.ChannelID != "" {

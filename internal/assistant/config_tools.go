@@ -23,6 +23,7 @@ type ModelUpdate struct {
 	Fast        *string
 	Frontier    *string
 	Observer    *string
+	Reflector   *string
 	UI          *string
 	Decision    *string
 	Extraction  *string
@@ -297,7 +298,7 @@ func normalizeModelsPatch(cur Config, patch map[string]any, localEnabled bool) (
 	var probeModels []string
 	var probeDecision string
 	var probeExtraction string
-	chatSlots := []string{"default_chat", "fast", "frontier", "observer"}
+	chatSlots := []string{"default_chat", "fast", "frontier", "observer", "reflector"}
 	for _, slot := range chatSlots {
 		rawVal, exists := mp[slot]
 		if !exists {
@@ -307,7 +308,7 @@ func normalizeModelsPatch(cur Config, patch map[string]any, localEnabled bool) (
 		if !ok {
 			return nil, nil, "", "", newErr(fmt.Sprintf("models.%s must be a string", slot), http.StatusBadRequest)
 		}
-		slug, rErr := resolveModelSlotInput(sv, aliases, localEnabled)
+		slug, rErr := resolveModelSlotInput(sv, aliases, localEnabled && slot != "reflector")
 		if rErr != nil {
 			return nil, nil, "", "", newErr(fmt.Sprintf("models.%s: %v", slot, rErr), http.StatusBadRequest)
 		}
@@ -754,6 +755,9 @@ func (e *Engine) UpdateModels(ctx context.Context, upd ModelUpdate, verify bool)
 	}
 	if upd.Observer != nil {
 		models["observer"] = *upd.Observer
+	}
+	if upd.Reflector != nil {
+		models["reflector"] = *upd.Reflector
 	}
 	if upd.UI != nil {
 		models["ui"] = *upd.UI

@@ -4,8 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,46 +15,35 @@ import (
 )
 
 const (
-	DefaultOpenRouterURL   = "https://openrouter.ai/api/v1"
-	DefaultOpenRouterModel = "openai/gpt-6-luna"
-	DefaultOpenAIURL       = "https://api.openai.com/v1"
-	DefaultOpenAIModel     = "gpt-5-nano"
-	DefaultOllamaURL       = "http://127.0.0.1:11434/v1"
-	DefaultOllamaModel     = "qwen3:8b"
+	DefaultOpenAIURL = "https://api.openai.com/v1"
 
 	DefaultReflectTokenThreshold = 12000
 	DefaultDecayInterval         = time.Hour
 )
 
-// ReflectorConfig configures the unified Observer/Reflector LLM engine (zero approval gates).
+// ReflectorConfig holds worker settings. The assistant owns models and credentials.
 type ReflectorConfig struct {
 	Enabled               bool   `json:"enabled"`
-	Provider              string `json:"provider"`
-	BaseURL               string `json:"base_url"`
-	Model                 string `json:"model"`
-	ObserverModel         string `json:"observer_model,omitempty"`
-	APIKey                string `json:"api_key,omitempty"`
-	ZDR                   bool   `json:"zdr,omitempty"`
-	DataCollection        string `json:"data_collection,omitempty"`
-	KeepAlive             string `json:"keep_alive,omitempty"`
-	NumCtx                int    `json:"num_ctx,omitempty"`
 	ReflectTokenThreshold int    `json:"reflect_token_threshold,omitempty"`
 	UpdatedAt             string `json:"updated_at,omitempty"`
 }
 
-// ReflectorStatus reports non-secret configuration, observation backlog, and worker health.
+// ReflectorModels is the non-secret view of the assistant's memory roles.
+type ReflectorModels struct {
+	Configured     bool   `json:"configured"`
+	Provider       string `json:"provider"`
+	BaseURL        string `json:"base_url"`
+	Model          string `json:"model"`
+	ObserverModel  string `json:"observer_model,omitempty"`
+	APIKeyHint     string `json:"api_key_hint"`
+	ZDR            bool   `json:"zdr"`
+	DataCollection string `json:"data_collection,omitempty"`
+}
+
+// ReflectorStatus reports non-secret configuration, backlog counts, and health metrics.
 type ReflectorStatus struct {
+	ReflectorModels
 	Enabled                 bool   `json:"enabled"`
-	Configured              bool   `json:"configured"`
-	Provider                string `json:"provider"`
-	BaseURL                 string `json:"base_url"`
-	Model                   string `json:"model"`
-	ObserverModel           string `json:"observer_model,omitempty"`
-	APIKeyHint              string `json:"api_key_hint"`
-	ZDR                     bool   `json:"zdr"`
-	DataCollection          string `json:"data_collection,omitempty"`
-	KeepAlive               string `json:"keep_alive,omitempty"`
-	NumCtx                  int    `json:"num_ctx,omitempty"`
 	ReflectTokenThreshold   int    `json:"reflect_token_threshold"`
 	PendingJobs             int    `json:"pending_jobs"`
 	FailedJobs              int    `json:"failed_jobs"`
@@ -110,83 +97,11 @@ func MaskAPIKey(key string) string {
 	return "***"
 }
 
-func inferProvider(baseURL, provider string) string {
-	p := strings.ToLower(strings.TrimSpace(provider))
-	if p != "" {
-		return p
-	}
-	u := strings.ToLower(strings.TrimSpace(baseURL))
-	switch {
-	case strings.Contains(u, "openrouter.ai"):
-		return "openrouter"
-	case strings.Contains(u, "api.openai.com"):
-		return "openai"
-	case strings.Contains(u, ":11434"):
-		return "ollama"
-	case u != "":
-		return "custom"
-	default:
-		return "openrouter"
-	}
-}
-
-func normalizeReflectorConfig(cfg, prev ReflectorConfig) (ReflectorConfig, error) {
-	cfg.Provider = inferProvider(cfg.BaseURL, cfg.Provider)
-	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
-	cfg.Model = strings.TrimSpace(cfg.Model)
-	cfg.ObserverModel = strings.TrimSpace(cfg.ObserverModel)
-	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
-	cfg.DataCollection = strings.ToLower(strings.TrimSpace(cfg.DataCollection))
-	cfg.KeepAlive = strings.TrimSpace(cfg.KeepAlive)
-
-	switch cfg.Provider {
-	case "openrouter":
-		cfg.BaseURL = cmp.Or(cfg.BaseURL, DefaultOpenRouterURL)
-		cfg.Model = cmp.Or(cfg.Model, DefaultOpenRouterModel)
-		if cfg.DataCollection == "" {
-			cfg.DataCollection = "deny"
-		}
-		if cfg.DataCollection != "deny" && cfg.DataCollection != "allow" {
-			return cfg, newMemoryErr("data_collection must be deny or allow", 400)
-		}
-	case "openai":
-		cfg.BaseURL = cmp.Or(cfg.BaseURL, DefaultOpenAIURL)
-		cfg.Model = cmp.Or(cfg.Model, DefaultOpenAIModel)
-	case "ollama":
-		cfg.BaseURL = cmp.Or(cfg.BaseURL, DefaultOllamaURL)
-		cfg.Model = cmp.Or(cfg.Model, DefaultOllamaModel)
-		cfg.KeepAlive = cmp.Or(cfg.KeepAlive, "5m")
-	case "custom":
-		if cfg.BaseURL == "" {
-			return cfg, newMemoryErr("base_url is required for custom provider", 400)
-		}
-		if cfg.Model == "" {
-			return cfg, newMemoryErr("model is required for custom provider", 400)
-		}
-	default:
-		return cfg, newMemoryErr(fmt.Sprintf("unknown reflector provider %q", cfg.Provider), 400)
-	}
-	if !strings.HasPrefix(cfg.BaseURL, "http://") && !strings.HasPrefix(cfg.BaseURL, "https://") {
-		return cfg, newMemoryErr("base_url must start with http:// or https://", 400)
-	}
-	if cfg.APIKey == "" && prev.APIKey != "" && (prev.Provider == cfg.Provider || prev.BaseURL == cfg.BaseURL) {
-		cfg.APIKey = prev.APIKey
-	}
-	if cfg.Enabled && (cfg.Provider == "openrouter" || cfg.Provider == "openai") && cfg.APIKey == "" {
-		return cfg, newMemoryErr("api_key is required for "+cfg.Provider, 400)
-	}
-	if cfg.ReflectTokenThreshold <= 0 {
-		cfg.ReflectTokenThreshold = cmp.Or(prev.ReflectTokenThreshold, DefaultReflectTokenThreshold)
-	}
-	cfg.UpdatedAt = registry.NowISO()
-	return cfg, nil
-}
-
 // Reflector manages the unified background Observer, Reflector, and hourly Decay sweep.
 type Reflector struct {
 	store      *Store
 	configPath string
-	httpClient *http.Client
+	chat       ReflectorChat
 
 	mu          sync.Mutex
 	drainMu     sync.Mutex
@@ -210,11 +125,10 @@ func NewReflector(store *Store, configPath string) *Reflector {
 	r := &Reflector{
 		store:      store,
 		configPath: configPath,
-		httpClient: &http.Client{Timeout: 90 * time.Second},
 		notifyCh:   make(chan struct{}, 1),
 	}
 	loadJSONConfigFile(configPath, &r.cfg)
-	if r.cfg.Model == "" && configPath != "" {
+	if _, err := os.Stat(configPath); configPath != "" && os.IsNotExist(err) {
 		legacyPath := filepath.Join(filepath.Dir(configPath), "curator.json")
 		if _, err := os.Stat(legacyPath); err == nil {
 			loadJSONConfigFile(legacyPath, &r.cfg)
@@ -228,6 +142,13 @@ func NewReflector(store *Store, configPath string) *Reflector {
 		r.cfg.ReflectTokenThreshold = DefaultReflectTokenThreshold
 	}
 	return r
+}
+
+// SetChat connects the worker to the assistant daemon.
+func (r *Reflector) SetChat(chat ReflectorChat) {
+	r.mu.Lock()
+	r.chat = chat
+	r.mu.Unlock()
 }
 
 // SetOnEvent registers an optional callback for memory lifecycle events.
@@ -274,34 +195,30 @@ func (r *Reflector) Config() ReflectorConfig {
 
 // Configure validates, optionally tests, and saves ReflectorConfig.
 func (r *Reflector) Configure(ctx context.Context, cfg ReflectorConfig, testFirst bool) (ReflectorStatus, error) {
-	r.mu.Lock()
-	prev := r.cfg
-	r.mu.Unlock()
-
-	norm, err := normalizeReflectorConfig(cfg, prev)
-	if err != nil {
-		return ReflectorStatus{}, err
-	}
-	if norm.Enabled && testFirst {
-		if err := r.probeLLM(ctx, norm); err != nil {
+	if cfg.Enabled && testFirst {
+		if _, err := r.callChatJSON(ctx, ReflectorRequest{Action: ReflectorProbe, System: `Return JSON {"ok": true}.`, User: "Health check."}); err != nil {
 			return ReflectorStatus{}, newMemoryErr("reflector preflight failed: "+err.Error(), 400)
 		}
 	}
 	r.mu.Lock()
-	r.cfg = norm
+	if cfg.ReflectTokenThreshold <= 0 {
+		cfg.ReflectTokenThreshold = r.cfg.ReflectTokenThreshold
+	}
+	cfg.UpdatedAt = registry.NowISO()
+	r.cfg = cfg
 	r.lastError = ""
 	saveErr := r.saveConfigLocked()
 	r.mu.Unlock()
 	if saveErr != nil {
 		return ReflectorStatus{}, saveErr
 	}
-	if norm.Enabled {
+	if cfg.Enabled {
 		r.Notify()
 	}
-	return r.Status(), nil
+	return r.Status(ctx), nil
 }
 
-// Disable turns off background reflection while preserving saved endpoint credentials.
+// Disable turns off background reflection while preserving the worker threshold.
 func (r *Reflector) Disable() (ReflectorStatus, error) {
 	r.mu.Lock()
 	r.cfg.Enabled = false
@@ -311,11 +228,11 @@ func (r *Reflector) Disable() (ReflectorStatus, error) {
 	if saveErr != nil {
 		return ReflectorStatus{}, saveErr
 	}
-	return r.Status(), nil
+	return r.Status(context.Background()), nil
 }
 
 // Status returns non-secret configuration, backlog counts, and health metrics.
-func (r *Reflector) Status() ReflectorStatus {
+func (r *Reflector) Status(ctx context.Context) ReflectorStatus {
 	r.mu.Lock()
 	cfg := r.cfg
 	lastRun := r.lastRunAt
@@ -333,18 +250,15 @@ func (r *Reflector) Status() ReflectorStatus {
 			unrefTok = st.UnreflectedTokens
 		}
 	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	info, err := r.request(ctx, ReflectorRequest{Action: ReflectorInfo})
+	if err != nil && cfg.Enabled {
+		lastErr = cmp.Or(lastErr, err.Error())
+	}
 	return ReflectorStatus{
+		ReflectorModels:         info.ReflectorModels,
 		Enabled:                 cfg.Enabled,
-		Configured:              cfg.BaseURL != "" && cfg.Model != "",
-		Provider:                cfg.Provider,
-		BaseURL:                 cfg.BaseURL,
-		Model:                   cfg.Model,
-		ObserverModel:           cfg.ObserverModel,
-		APIKeyHint:              MaskAPIKey(cfg.APIKey),
-		ZDR:                     cfg.ZDR,
-		DataCollection:          cfg.DataCollection,
-		KeepAlive:               cfg.KeepAlive,
-		NumCtx:                  cfg.NumCtx,
 		ReflectTokenThreshold:   cmp.Or(cfg.ReflectTokenThreshold, DefaultReflectTokenThreshold),
 		PendingJobs:             pendingJobs,
 		FailedJobs:              failedJobs,
@@ -446,8 +360,8 @@ func (r *Reflector) ObserveTranscript(ctx context.Context, in ObserveInput) ([]O
 	cfg := r.Config()
 
 	var items []observedBullet
-	if cfg.Enabled && cfg.BaseURL != "" && cfg.Model != "" {
-		parsed, err := r.callObserverLLM(ctx, cfg, scope, raw)
+	if cfg.Enabled {
+		parsed, err := r.callObserverLLM(ctx, scope, raw)
 		if err == nil && len(parsed) > 0 {
 			items = parsed
 		}
@@ -511,12 +425,6 @@ func (r *Reflector) ReflectPending(ctx context.Context, targetScope string, forc
 	if !cfg.Enabled && !force {
 		return nil, nil
 	}
-	if cfg.BaseURL == "" || cfg.Model == "" {
-		if force {
-			return nil, newMemoryErr("reflector LLM is not configured", 400)
-		}
-		return nil, nil
-	}
 	pol, err := r.store.GetPolicy()
 	if err != nil || !pol.Enabled {
 		return nil, err
@@ -539,7 +447,7 @@ func (r *Reflector) ReflectPending(ctx context.Context, targetScope string, forc
 				continue
 			}
 		}
-		rep := r.reflectScope(ctx, cfg, sc.Scope)
+		rep := r.reflectScope(ctx, sc.Scope)
 		reports = append(reports, rep)
 		if rep.Error != "" {
 			r.recordError(rep.Error)
@@ -562,7 +470,7 @@ func (r *Reflector) ReflectPending(ctx context.Context, targetScope string, forc
 	return reports, nil
 }
 
-func (r *Reflector) reflectScope(ctx context.Context, cfg ReflectorConfig, scope string) ReflectReport {
+func (r *Reflector) reflectScope(ctx context.Context, scope string) ReflectReport {
 	rep := ReflectReport{Scope: scope}
 	unref := true
 	obs, err := r.store.ListObservations(ObservationFilter{
@@ -589,7 +497,7 @@ func (r *Reflector) reflectScope(ctx context.Context, cfg ReflectorConfig, scope
 		return rep
 	}
 
-	plan, err := r.callReflectorLLM(ctx, cfg, scope, obs, existing)
+	plan, err := r.callReflectorLLM(ctx, scope, obs, existing)
 	if err != nil {
 		rep.Error = err.Error()
 		return rep

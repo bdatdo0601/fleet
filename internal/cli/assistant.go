@@ -299,7 +299,7 @@ func cmdAssistantStatus(args []string, cio *IO) error {
 	cio.printf("enabled:           %v (configured=%v, zdr=%v, auto_approve=%v, discord_auto_approve=%v)\n", res.Config.Enabled, res.Config.Configured, res.Config.ZDR, res.Config.AutoApprove, res.Config.Discord.AutoApprove)
 	cio.printf("vault:             %s\n", res.Config.EffectiveVaultPath)
 	cio.printf("default model:     %s (fast=%s)\n", res.Config.Models.DefaultChat, res.Config.Models.Fast)
-	cio.printf("routing/memory:    %s (frontier=%s, decision=%s, observer=%s, grant=%d turns / $%.2f)\n", res.Config.Routing.Mode, res.Config.Models.Frontier, res.Config.Models.Decision, res.Config.Models.Observer, res.Config.Routing.GrantMaxTurns, res.Config.Routing.GrantMaxCostUSD)
+	cio.printf("routing/memory:    %s (frontier=%s, decision=%s, observer=%s, reflector=%s, grant=%d turns / $%.2f)\n", res.Config.Routing.Mode, res.Config.Models.Frontier, res.Config.Models.Decision, res.Config.Models.Observer, res.Config.Models.Reflector, res.Config.Routing.GrantMaxTurns, res.Config.Routing.GrantMaxCostUSD)
 	cio.printf("sandbox:           enabled=%v untrusted_allow_network=%v max_timeout=%ds max_file=%dMB\n", res.Config.Sandbox.Enabled, res.Config.Sandbox.UntrustedAllowNetwork, res.Config.Sandbox.MaxTimeoutSec, res.Config.Sandbox.MaxFileMB)
 	if res.Config.LocalLLM.Enabled {
 		cio.printf("local llm:         enabled=true model=%s (%s, num_ctx=%d)\n", res.Config.LocalLLM.Model, res.Config.LocalLLM.BaseURL, res.Config.LocalLLM.NumCtx)

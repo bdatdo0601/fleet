@@ -470,6 +470,11 @@ func (c *Client) CompleteTextStrict(ctx context.Context, cfg Config, model, sysP
 	return c.completeText(ctx, cfg, model, sysPrompt, userPrompt, maxTokens, true, nil)
 }
 
+// CompleteTextJSON requests a JSON object and rejects truncated output.
+func (c *Client) CompleteTextJSON(ctx context.Context, cfg Config, model, sysPrompt, userPrompt string, maxTokens int) (string, error) {
+	return c.completeText(ctx, cfg, model, sysPrompt, userPrompt, maxTokens, true, map[string]any{"type": "json_object"})
+}
+
 // CompleteTextJSONSchema performs a non-streaming strict completion using OpenAI/OpenRouter json_schema response_format, stripping and retrying on 400 rejection.
 func (c *Client) CompleteTextJSONSchema(ctx context.Context, cfg Config, model, sysPrompt, userPrompt string, maxTokens int, schemaName string, jsonSchema map[string]any) (string, error) {
 	var rf map[string]any

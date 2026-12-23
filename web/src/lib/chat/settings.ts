@@ -76,6 +76,7 @@ function draftModelsAndLocal(cfg: AssistantConfig) {
       decision: str(m.decision),
       extraction: str(m.extraction),
       observer: str(m.observer),
+      reflector: str(m.reflector),
       ui: str(m.ui),
     },
     routing: {
@@ -326,6 +327,7 @@ export function buildSettingsPayload(d: SettingsDraft) {
         decision: d.models.decision.trim(),
         extraction: d.models.extraction.trim(),
         observer: d.models.observer.trim(),
+        reflector: d.models.reflector.trim(),
         ui: d.models.ui.trim(),
       },
       routing: {
