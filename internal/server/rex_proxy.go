@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
@@ -129,6 +130,10 @@ func (h *RexHub) touchActivity(a *activeRexLease) {
 }
 
 func (h *RexHub) openTargetStream(r *http.Request, a *activeRexLease) (net.Conn, error) {
+	return h.openTargetStreamContext(r.Context(), a)
+}
+
+func (h *RexHub) openTargetStreamContext(ctx context.Context, a *activeRexLease) (net.Conn, error) {
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
@@ -161,9 +166,9 @@ func (h *RexHub) openTargetStream(r *http.Request, a *activeRexLease) (net.Conn,
 		t.Stop()
 	case <-t.C:
 		return nil, errors.New("target rex tunnel not ready")
-	case <-r.Context().Done():
+	case <-ctx.Done():
 		t.Stop()
-		return nil, r.Context().Err()
+		return nil, ctx.Err()
 	}
 	a.mu.Lock()
 	sess := a.session

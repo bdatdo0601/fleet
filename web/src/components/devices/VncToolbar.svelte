@@ -21,9 +21,11 @@
     locking: boolean;
     remoteClipboard: string;
     rfb: VncRfbClient | null;
+    vncUrl?: string;
     onSetViewMode: (mode: ViewMode) => void;
     onToggleViewOnly: () => void;
     onToggleFullscreen: () => void;
+    onShowAppLink?: () => void;
     onReconnect: () => void;
     onLockAndClose: () => void;
   }
@@ -39,9 +41,11 @@
     locking,
     remoteClipboard,
     rfb,
+    vncUrl = '',
     onSetViewMode,
     onToggleViewOnly,
     onToggleFullscreen,
+    onShowAppLink,
     onReconnect,
     onLockAndClose,
   }: Props = $props();
@@ -383,6 +387,12 @@
           onclick={onToggleViewOnly}
         >
           View
+        </button>
+      {/if}
+
+      {#if vncUrl && onShowAppLink}
+        <button type="button" class="btn btn-sm max-md:min-h-[38px]" onclick={onShowAppLink}>
+          App Link
         </button>
       {/if}
 

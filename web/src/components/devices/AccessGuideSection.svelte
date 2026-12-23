@@ -138,6 +138,11 @@
           `fleet vnc connect ${targetName}`,
           'Starts a loopback yamux tunnel and opens macOS Screen Sharing (works after reboot before login; Ctrl+C revokes lease).'
         )}
+        {@render commandRow(
+          'Tablet / VNC App link (unlocked via Web UI)',
+          `vnc://vnc-${targetName}.<domain>:<port>`,
+          'Click VNC on the Mac row above → Unlock for VNC App to open a caller-IP-bound temporary port (default 30 min).'
+        )}
         {@render commandRow('List VNC agents & active leases', 'fleet vnc ls')}
         {@render commandRow('Lock target VNC lease', `fleet vnc lock ${targetName}`)}
         {@render commandRow(
@@ -190,6 +195,7 @@
             <li>Click <strong>i</strong> next to <strong>Screen Sharing</strong> and allow your user (or <strong>All users</strong>).</li>
             <li>If you keep <strong>Remote Management</strong> on, run the ARD grant command below over Rex or locally.</li>
             <li>Run <code>fleet vnc ls</code> to confirm the boot-level agent is online. If offline, run <code>fleet sync</code> and check <code>/Library/Logs/fleet-vnc.log</code> or <code>~/Library/Caches/fleet/vnc-agent.log</code>.</li>
+            <li>For tablet VNC apps over Mobile Nebula, ensure outbound TCP <code>5901-5999</code> to <code>group: lighthouse</code> is allowed in your Mobile Nebula firewall rules.</li>
           </ol>
           {@render commandRow(
             'Optional: grant ARD Observe/Control access',

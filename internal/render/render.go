@@ -86,6 +86,12 @@ func OutboundRulesYAML(group string, apiPort int, opts ...bool) string {
     - port: any
       proto: icmp
       group: lighthouse`)
+	if g == "admin" || g == "workstation" || g == "mobile-admin" {
+		b.WriteString(`
+    - port: 5901-5999
+      proto: tcp
+      group: lighthouse`)
+	}
 	if !sshVNCDisabled && (g == "admin" || g == "workstation" || g == "mobile-admin") {
 		b.WriteString(`
     - port: 22
@@ -152,7 +158,16 @@ func InboundRulesYAML(kind string, apiPort int, tlsEnforced, sshVNCDisabled bool
       host: any
     - port: 53 # fleet private mesh DNS over TCP
       proto: tcp
-      host: any`)
+      host: any
+    - port: 5901-5999 # leased VNC TCP proxy (caller-IP bound; only listens while Passkey lease active)
+      proto: tcp
+      group: admin
+    - port: 5901-5999
+      proto: tcp
+      group: workstation
+    - port: 5901-5999
+      proto: tcp
+      group: mobile-admin`)
 	}
 	return b.String()
 }

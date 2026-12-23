@@ -112,6 +112,11 @@ func ReserveRexPrefix(name string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(name)), "rex-")
 }
 
+// ReserveVNCPrefix reports whether name collides with the reserved vnc- subdomain namespace.
+func ReserveVNCPrefix(name string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(name)), "vnc-")
+}
+
 func envPort(key string, def int) int {
 	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n >= 1 && n <= 65535 {

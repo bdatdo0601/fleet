@@ -7,22 +7,32 @@
     createVncRfbClient,
     type VncCredentials,
     type VncCredentialType,
+    type VncEndpointInfo,
     type VncRfbClient,
   } from '../../lib/vncClient';
   import Badge from '../Badge.svelte';
   import AlertBanner from '../ui/AlertBanner.svelte';
   import Card from '../ui/Card.svelte';
   import EmptyState from '../ui/EmptyState.svelte';
+  import VncAppLinkPanel from './VncAppLinkPanel.svelte';
+  import VncCredentialsOverlay from './VncCredentialsOverlay.svelte';
   import VncToolbar from './VncToolbar.svelte';
 
   interface Props {
     dev: DeviceRecord;
     initialLease?: RexLeaseRecord | null;
+    initialVncEndpoint?: VncEndpointInfo | null;
     vncOnline?: boolean;
     onChanged?: () => void;
   }
 
-  let { dev, initialLease = null, vncOnline = true, onChanged }: Props = $props();
+  let {
+    dev,
+    initialLease = null,
+    initialVncEndpoint = null,
+    vncOnline = true,
+    onChanged,
+  }: Props = $props();
 
   let trust = $state<RexTrustResult | null>(null);
   let trustLoading = $state(true);
@@ -31,6 +41,8 @@
   let unlocking = $state(false);
   let locking = $state(false);
   let activeLease = $state<RexLeaseRecord | null>(null);
+  let vncEndpoint = $state<VncEndpointInfo | null>(null);
+  let launchMode = $state<'browser' | 'app'>('browser');
   let wsPath = $state('');
   let containerEl = $state<HTMLDivElement | null>(null);
   let screenEl = $state<HTMLDivElement | null>(null);
@@ -41,10 +53,6 @@
   let viewMode = $state<'fit' | 'pan' | 'mouse'>('fit');
   let viewOnly = $state(false);
   let requiredCreds = $state<VncCredentialType[]>([]);
-  let vncUsername = $state('');
-  let vncPassword = $state('');
-  let vncTarget = $state('');
-  let credError = $state('');
   let connectNonce = $state(0);
   let fullscreenActive = $state(false);
   let rfb = $state.raw<VncRfbClient | null>(null);
@@ -54,11 +62,7 @@
     typeof document !== 'undefined' && Boolean(document.fullscreenEnabled)
   );
 
-  const needsUsername = $derived(requiredCreds.includes('username'));
-  const needsPassword = $derived(requiredCreds.includes('password'));
-  const needsTarget = $derived(requiredCreds.includes('target'));
-
-  const maxAllowedTTL = $derived(Math.min(Math.max(trust?.max_ttl_minutes ?? 60, 15), 60));
+  const maxAllowedTTL = $derived(Math.min(Math.max(trust?.max_ttl_minutes ?? 60, 30), 60));
 
   const passkeyLoginHref = $derived(
     `/_fleet/auth/login?prompt=login&return_to=${encodeURIComponent(window.location.pathname + window.location.hash)}`
@@ -67,6 +71,7 @@
   $effect(() => {
     if (initialLease && !activeLease && initialLease.auth_mode === 'oidc_session') {
       activeLease = initialLease;
+      vncEndpoint = initialVncEndpoint;
       wsPath = `/v1/vnc/ws?lease_id=${encodeURIComponent(initialLease.id)}`;
     }
   });
@@ -146,17 +151,17 @@
     const lease = activeLease;
     const host = screenEl;
     const nonce = connectNonce;
+    const mode = launchMode;
     const path = wsPath || (lease ? `/v1/vnc/ws?lease_id=${encodeURIComponent(lease.id)}` : '');
     const key = lease ? `${lease.id}:${nonce}` : '';
 
-    if (!(lease && host && path) || connectedKey === key) {
+    if (mode !== 'browser' || !(lease && host && path) || connectedKey === key) {
       return;
     }
 
     connectedKey = key;
     connState = 'connecting';
     statusMsg = '';
-    credError = '';
     requiredCreds = [];
 
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -182,7 +187,6 @@
 
         connState = 'connected';
         requiredCreds = [];
-        credError = '';
         statusMsg = '';
       });
 
@@ -208,7 +212,6 @@
         }
 
         requiredCreds = ev.detail.types.length > 0 ? ev.detail.types : ['password'];
-        credError = '';
         connState = 'connecting';
         statusMsg = '';
       });
@@ -246,7 +249,7 @@
 
   onDestroy(teardownRfb);
 
-  async function handleUnlock() {
+  async function handleUnlock(mode: 'browser' | 'app' = 'browser') {
     if (unlocking) {
       return;
     }
@@ -257,12 +260,23 @@
     try {
       const requested = Math.min(Math.max(Number(ttlMinutes) || 30, 5), maxAllowedTTL);
 
-      const res = await api<{ lease: RexLeaseRecord; ws_path: string }>('POST', '/v1/vnc/leases', {
+      const res = await api<{
+        lease: RexLeaseRecord;
+        ws_path: string;
+        vnc_url?: string;
+        vnc_addr?: string;
+        vnc_port?: number;
+      }>('POST', '/v1/vnc/leases', {
         target_device: dev.name,
         ttl_minutes: requested,
         auth_mode: 'oidc_session',
       });
 
+      launchMode = mode;
+      vncEndpoint =
+        res.vnc_url && res.vnc_addr && res.vnc_port
+          ? { vnc_url: res.vnc_url, vnc_addr: res.vnc_addr, vnc_port: res.vnc_port }
+          : null;
       activeLease = res.lease;
       wsPath = res.ws_path;
       onChanged?.();
@@ -274,52 +288,12 @@
     }
   }
 
-  function handleSubmitCredentials(ev: SubmitEvent) {
-    ev.preventDefault();
-
+  function handleSubmitCredentials(creds: VncCredentials) {
     if (!rfb) {
       return;
     }
 
-    const creds: VncCredentials = {};
-
-    if (needsUsername) {
-      const user = vncUsername.trim();
-
-      if (!user) {
-        credError = 'Enter your macOS username.';
-
-        return;
-      }
-
-      creds.username = user;
-    }
-
-    if (needsPassword) {
-      if (!vncPassword) {
-        credError = 'Enter your password.';
-
-        return;
-      }
-
-      creds.password = vncPassword;
-    }
-
-    if (needsTarget) {
-      const target = vncTarget.trim();
-
-      if (!target) {
-        credError = 'Enter the target session.';
-
-        return;
-      }
-
-      creds.target = target;
-    }
-
-    credError = '';
     rfb.sendCredentials(creds);
-    vncPassword = '';
     requiredCreds = [];
     rfb.focus();
   }
@@ -327,7 +301,6 @@
   function handleReconnect() {
     teardownRfb();
     statusMsg = '';
-    credError = '';
     requiredCreds = [];
     connectNonce += 1;
   }
@@ -415,16 +388,37 @@
             type="button"
             class="btn btn-primary max-md:min-h-[42px]"
             disabled={!(trust.allowed && vncOnline) || unlocking}
-            onclick={() => void handleUnlock()}
+            onclick={() => void handleUnlock('browser')}
           >
             {unlocking ? 'Unlocking…' : 'Unlock & Open VNC'}
           </button>
+          <button
+            type="button"
+            class="btn max-md:min-h-[42px]"
+            disabled={!(trust.allowed && vncOnline) || unlocking}
+            onclick={() => void handleUnlock('app')}
+          >
+            Unlock for VNC App
+          </button>
         </div>
         <p class="m-0 text-[12px] text-text-soft">
-          Browser login supports macOS username and password (ARD) or a VNC password. Native macOS Screen Sharing is also available via <code>fleet vnc connect {dev.name}</code>.
+          Browser login supports macOS username and password (ARD) or a VNC password.
+          Use <strong>Unlock for VNC App</strong> for a tablet <code>vnc://</code> link, or run <code>fleet vnc connect {dev.name}</code> on a Mac.
         </p>
       {/if}
     </div>
+  {:else if launchMode === 'app'}
+    <VncAppLinkPanel
+      devName={dev.name}
+      vncUrl={vncEndpoint?.vnc_url ?? ''}
+      vncAddr={vncEndpoint?.vnc_addr ?? ''}
+      expiresAt={activeLease.expires_at}
+      {locking}
+      onOpenBrowser={() => {
+        launchMode = 'browser';
+      }}
+      onLockAndClose={() => void handleLockAndClose()}
+    />
   {:else}
     <VncToolbar
       {connState}
@@ -437,6 +431,7 @@
       {locking}
       {remoteClipboard}
       {rfb}
+      vncUrl={vncEndpoint?.vnc_url ?? ''}
       onSetViewMode={(mode) => {
         viewMode = mode;
       }}
@@ -444,6 +439,10 @@
         viewOnly = !viewOnly;
       }}
       onToggleFullscreen={() => void handleToggleFullscreen()}
+      onShowAppLink={() => {
+        teardownRfb();
+        launchMode = 'app';
+      }}
       onReconnect={handleReconnect}
       onLockAndClose={() => void handleLockAndClose()}
     />
@@ -456,77 +455,12 @@
       ></div>
 
       {#if requiredCreds.length > 0}
-        <div class="absolute inset-0 z-10 flex items-center justify-center overflow-y-auto bg-[rgba(8,14,19,0.78)] p-4">
-          <Card className="w-full max-w-[380px] shadow-overlay">
-            <form class="flex flex-col gap-3" onsubmit={handleSubmitCredentials}>
-              <h3 class="m-0 text-[16px] font-bold text-text">
-                {needsUsername ? `Sign in to ${dev.name}` : `VNC Password for ${dev.name}`}
-              </h3>
-              <p class="m-0 text-[12px] text-text-soft">
-                {needsUsername
-                  ? 'Enter your macOS account username and password.'
-                  : 'Enter the Screen Sharing VNC password.'}
-              </p>
-
-              {#if credError}
-                <AlertBanner variant="danger" role="alert">{credError}</AlertBanner>
-              {/if}
-
-              {#if needsUsername}
-                <label class="flex flex-col gap-1 text-[12px] font-semibold text-text-muted" for="vnc-username-input">
-                  Username
-                  <input
-                    id="vnc-username-input"
-                    type="text"
-                    autocomplete="username"
-                    autocapitalize="none"
-                    autocorrect="off"
-                    spellcheck={false}
-                    bind:value={vncUsername}
-                    placeholder="macOS short username"
-                    class="min-h-[42px] text-[16px]"
-                  />
-                </label>
-              {/if}
-
-              {#if needsPassword}
-                <label class="flex flex-col gap-1 text-[12px] font-semibold text-text-muted" for="vnc-password-input">
-                  Password
-                  <input
-                    id="vnc-password-input"
-                    type="password"
-                    autocomplete="current-password"
-                    bind:value={vncPassword}
-                    placeholder={needsUsername ? 'macOS password' : 'Screen Sharing VNC password'}
-                    class="min-h-[42px] text-[16px]"
-                  />
-                </label>
-              {/if}
-
-              {#if needsTarget}
-                <label class="flex flex-col gap-1 text-[12px] font-semibold text-text-muted" for="vnc-target-input">
-                  Target
-                  <input
-                    id="vnc-target-input"
-                    type="text"
-                    bind:value={vncTarget}
-                    placeholder="Target session"
-                    class="min-h-[42px] text-[16px]"
-                  />
-                </label>
-              {/if}
-
-              <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
-                <button type="button" class="btn max-md:min-h-[42px]" onclick={() => void handleLockAndClose()}>
-                  Cancel
-                </button>
-                <button type="submit" class="btn btn-primary max-md:min-h-[42px]">
-                  {needsUsername ? 'Sign In' : 'Send Password'}
-                </button>
-              </div>
-            </form>
-          </Card>
-        </div>
+        <VncCredentialsOverlay
+          devName={dev.name}
+          {requiredCreds}
+          onSubmit={handleSubmitCredentials}
+          onCancel={() => void handleLockAndClose()}
+        />
       {:else if connState === 'error' || (connState === 'disconnected' && statusMsg)}
         <div class="absolute inset-0 z-10 flex items-center justify-center overflow-y-auto bg-[rgba(8,14,19,0.78)] p-4">
           <Card className="w-full max-w-[420px] shadow-overlay">
