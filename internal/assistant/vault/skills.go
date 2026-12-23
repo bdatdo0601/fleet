@@ -76,6 +76,7 @@ type Skill struct {
 	LocalMCPServers []string         `json:"local_mcp_servers,omitempty"`
 	Tags            []string         `json:"tags,omitempty"`
 	MCPServers      []string         `json:"mcp_servers,omitempty"`
+	ToolPacks       []string         `json:"tool_packs,omitempty"`
 	Path            string           `json:"path"`
 	Content         string           `json:"content,omitempty"`
 	Files           []string         `json:"files,omitempty"`
@@ -142,6 +143,10 @@ func appendFrontmatterListItem(sk *Skill, field, item string) {
 		}
 	case "mcp_servers":
 		sk.MCPServers = AppendUniqueString(sk.MCPServers, strings.ToLower(item))
+	case "tool_packs":
+		low := strings.ToLower(item)
+		sk.ToolPacks = AppendUniqueString(sk.ToolPacks, low)
+		sk.MCPServers = AppendUniqueString(sk.MCPServers, low)
 	case "local_mcp_servers":
 		sk.LocalMCPServers = AppendUniqueString(sk.LocalMCPServers, strings.ToLower(item))
 	case "fleet_tags":
@@ -236,6 +241,14 @@ func applyFrontmatterListField(sk *Skill, k, val string) string {
 		}
 		for _, srv := range parseFrontmatterList(val, true) {
 			sk.MCPServers = AppendUniqueString(sk.MCPServers, srv)
+		}
+	case "tool_packs":
+		if val == "" {
+			return "tool_packs"
+		}
+		for _, pk := range parseFrontmatterList(val, true) {
+			sk.ToolPacks = AppendUniqueString(sk.ToolPacks, pk)
+			sk.MCPServers = AppendUniqueString(sk.MCPServers, pk)
 		}
 	}
 	return ""

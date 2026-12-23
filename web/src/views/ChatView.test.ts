@@ -721,7 +721,6 @@ describe('ChatView integration', () => {
   });
 
   it('operates ChatSettingsModal, ChatPermissionsModal, ChatWorkspaceModal, and ChatLocationModal', async () => {
-    let configPosts = 0;
     let statusLoadCount = 0;
 
     testServer.use(
@@ -754,11 +753,7 @@ describe('ChatView integration', () => {
       ),
       http.get('/v1/assistant/mcp', () => HttpResponse.json({ servers: [], statuses: [] })),
       http.get('/v1/assistant/timers', () => HttpResponse.json({ timers: [] })),
-      http.post('/v1/assistant/config', () => {
-        configPosts += 1;
-
-        return HttpResponse.json({ ok: true });
-      }),
+      http.post('/v1/assistant/config', () => HttpResponse.json({ ok: true })),
       http.get('/v1/assistant/permissions', () =>
         HttpResponse.json({
           assistant_user: 'fleet-assistant',
@@ -797,25 +792,15 @@ describe('ChatView integration', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'More chat options' }));
     await fireEvent.click(screen.getByRole('menuitem', { name: 'Assistant Settings' }));
     await screen.findByText('Core Assistant');
-
-    await fireEvent.click(screen.getByRole('tab', { name: 'Integrations' }));
-    const mcpField = screen.getByLabelText('External stdio / HTTP MCP Servers (JSON)');
-    await fireEvent.input(mcpField, { target: { value: '{bad json' } });
-    await fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
-
-    await screen.findByText('Invalid MCP servers JSON');
-    expect(configPosts).toBe(0);
+    expect(screen.queryByRole('tab', { name: 'Integrations' })).toBeNull();
+    expect(screen.queryByRole('tab', { name: 'Sandbox & Host' })).toBeNull();
+    await screen.findByText('Tool Plane Runtime');
 
     const saveConfigPromise = mockPostJson('/v1/assistant/config', { ok: true });
-    await fireEvent.input(mcpField, {
-      target: { value: '[{"name":"linear","transport":"stdio","enabled":true}]' },
-    });
     await fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
 
     const savedCfgReq = await saveConfigPromise;
-    expect(savedCfgReq.mcp_servers).toEqual([
-      { name: 'linear', transport: 'stdio', enabled: true },
-    ]);
+    expect(savedCfgReq.mcp_servers).toEqual([]);
     await screen.findByText('Assistant configuration saved');
 
     await waitFor(() => {

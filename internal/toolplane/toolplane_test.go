@@ -200,7 +200,7 @@ func TestStandaloneApprovalFlowAndJevFailClosed(t *testing.T) {
 	if !errors.As(err, &aprErr) {
 		t.Fatalf("expected ApprovalRequiredError, got %v", err)
 	}
-	if !strings.Contains(aprErr.Approval.ApprovalURL, "#tools/approvals/") {
+	if !strings.Contains(aprErr.Approval.ApprovalURL, "#agent/tools/approvals/") {
 		t.Fatalf("missing approval URL: %+v", aprErr.Approval)
 	}
 	if _, err := svc.Approvals().Decide(aprErr.Approval.ID, "approved", "ok", "owner", ""); err != nil {

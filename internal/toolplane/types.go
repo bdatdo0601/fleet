@@ -123,6 +123,7 @@ type Pack struct {
 	Description   string              `json:"description,omitempty"`
 	Runtime       PackRuntime         `json:"runtime"`
 	PluginName    string              `json:"plugin_name,omitempty"`
+	SkillName     string              `json:"skill_name,omitempty"`
 	ActiveVersion string              `json:"active_version,omitempty"`
 	SHA256        string              `json:"sha256,omitempty"`
 	TrustStatus   string              `json:"trust_status,omitempty"` // trusted | unapproved | modified
@@ -148,6 +149,7 @@ type PackSummary struct {
 	Description string   `json:"description,omitempty"`
 	Runtime     string   `json:"runtime"`
 	PluginName  string   `json:"plugin_name,omitempty"`
+	SkillName   string   `json:"skill_name,omitempty"`
 	ToolCount   int      `json:"tool_count"`
 	ReadOnly    bool     `json:"read_only,omitempty"`
 	Repos       []string `json:"repos,omitempty"`

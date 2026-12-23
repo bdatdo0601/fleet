@@ -1,13 +1,10 @@
 <script lang="ts">
-  import { onDestroy, onMount, tick } from "svelte";
+  import { onMount, tick } from "svelte";
   import { api } from "../../lib/api";
-  import { subscribeMCPOAuthDone } from "../../lib/chat/oauth";
   import {
     type AssistantConfig,
     buildSettingsPayload,
     createSettingsDraft,
-    type MCPServerConfig,
-    type MCPServerStatus,
     SETTINGS_TABS,
     type SettingsDraft,
     type SettingsTabId,
@@ -18,11 +15,8 @@
   import ModalSidebarNav from "./ModalSidebarNav.svelte";
   import SettingsDiscordTab from "./settings/SettingsDiscordTab.svelte";
   import SettingsGeneralTab from "./settings/SettingsGeneralTab.svelte";
-  import SettingsMcpTab from "./settings/SettingsMcpTab.svelte";
   import SettingsModelsTab from "./settings/SettingsModelsTab.svelte";
-  import SettingsSandboxTab from "./settings/SettingsSandboxTab.svelte";
   import SettingsTimersTab from "./settings/SettingsTimersTab.svelte";
-  import { loadMCPStatusData } from "./settings/settingsActions";
 
   interface Props {
     initialTab?: SettingsTabId;
@@ -51,14 +45,8 @@
   let draft = $state<SettingsDraft>(createSettingsDraft({}));
   let activeTab = $state<SettingsTabId>("general");
   let rootEl = $state<HTMLDivElement | null>(null);
-
-  let mcpServers = $state<MCPServerConfig[]>([]);
-  let mcpStatusByName = $state<Map<string, MCPServerStatus>>(new Map());
-  let mcpLoadError = $state("");
-
   let timers = $state<TimerRecord[]>([]);
   let saving = $state(false);
-  let unsubOAuth: (() => void) | null = null;
 
   $effect(() => {
     if (SETTINGS_TABS.some((t) => t.id === initialTab)) {
@@ -71,18 +59,6 @@
     timers = Array.isArray(loadedTimers) ? loadedTimers : [];
   }
 
-  async function loadMCPStatus() {
-    mcpLoadError = "";
-
-    try {
-      const res = await loadMCPStatusData();
-      mcpServers = res.servers;
-      mcpStatusByName = res.statusByName;
-    } catch (err) {
-      mcpLoadError = readErrorMessage(err, "Failed to load MCP status");
-    }
-  }
-
   async function reloadTimers() {
     try {
       const next = await api<{ timers?: TimerRecord[] }>("GET", "/v1/assistant/timers");
@@ -93,17 +69,9 @@
   }
 
   onMount(() => {
-    unsubOAuth = subscribeMCPOAuthDone(
-      () => {
-        void loadMCPStatus();
-      },
-      { toastFn: (msg, kind) => appStore.toast(msg, kind) },
-    );
-
     if (initialConfig !== undefined) {
       applyLoadedConfig(initialConfig, initialTimers || []);
       loading = false;
-      void loadMCPStatus();
 
       return;
     }
@@ -116,18 +84,12 @@
         ]);
 
         applyLoadedConfig(cfgData.config || {}, timersData.timers || []);
-        void loadMCPStatus();
       } catch (err) {
         loadError = readErrorMessage(err, "Failed loading settings");
       } finally {
         loading = false;
       }
     })();
-  });
-
-  onDestroy(() => {
-    unsubOAuth?.();
-    unsubOAuth = null;
   });
 
   function navigateTo(hash: string) {
@@ -148,6 +110,12 @@
     const res = buildSettingsPayload(draft);
 
     if (!res.ok) {
+      if (res.tab === "integrations" || res.tab === "sandbox") {
+        appStore.toast(`${res.message} — edit under Agent → Tools`, "error");
+
+        return;
+      }
+
       activeTab = res.tab;
       appStore.toast(res.message, "error");
       await tick();
@@ -196,21 +164,6 @@
 >
   <SettingsGeneralTab active={activeTab === "general"} bind:draft onNavigateTo={navigateTo} />
   <SettingsModelsTab active={activeTab === "models"} bind:draft />
-  <SettingsMcpTab
-    active={activeTab === "integrations"}
-    bind:draft
-    {mcpServers}
-    {mcpStatusByName}
-    {mcpLoadError}
-    onReloadMCPStatus={loadMCPStatus}
-    onSubmit={() => void handleSave()}
-  />
-  <SettingsSandboxTab
-    active={activeTab === "sandbox"}
-    bind:draft
-    {onSaved}
-    onSubmit={() => void handleSave()}
-  />
   <SettingsDiscordTab
     active={activeTab === "alerts"}
     bind:draft

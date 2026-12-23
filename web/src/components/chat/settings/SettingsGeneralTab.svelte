@@ -54,6 +54,24 @@
   </section>
 
   <section class={`${CARD_CLS} flex flex-col gap-3`}>
+    <h4 class="m-0 text-[14px] font-semibold text-text">Tool Plane Runtime</h4>
+    <div class="text-xs text-text-soft">
+      MCP servers, 1Password credentials, Sandbox &amp; Host ACLs, and Cedar approvals live under Agent → Tools.
+    </div>
+    <div class="flex flex-wrap items-center gap-1.5">
+      <button type="button" class="btn btn-sm" onclick={() => onNavigateTo("#agent/tools/integrations")}>
+        MCP Integrations
+      </button>
+      <button type="button" class="btn btn-sm" onclick={() => onNavigateTo("#agent/tools/sandbox")}>
+        Sandbox &amp; Host
+      </button>
+      <button type="button" class="btn btn-sm" onclick={() => onNavigateTo("#agent/tools/policy")}>
+        Policy &amp; Approvals
+      </button>
+    </div>
+  </section>
+
+  <section class={`${CARD_CLS} flex flex-col gap-3`}>
     <h4 class="m-0 text-[14px] font-semibold text-text">Assistant Vault</h4>
     <Field
       label="Vault Directory Path on Lighthouse"

@@ -106,15 +106,6 @@ export const NAV_ITEMS: NavItem[] = [
     ],
   },
   {
-    id: 'tools',
-    label: 'Tools',
-    href: '#tools',
-    adminOnly: true,
-    icon: [
-      'M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z',
-    ],
-  },
-  {
     id: 'plugins',
     label: 'Plugins',
     href: '#plugins',
@@ -199,9 +190,13 @@ function normalizeAgentRoute(section: string, sub: string) {
 
   const adminOnly =
     section === 'skills' ||
+    section === 'tools' ||
     section === 'actions' ||
     (section === 'agent' &&
-      (isSubPrefix(sub, 'skills') || isSubPrefix(sub, 'actions') || isSubPrefix(sub, 'triage')));
+      (isSubPrefix(sub, 'skills') ||
+        isSubPrefix(sub, 'tools') ||
+        isSubPrefix(sub, 'actions') ||
+        isSubPrefix(sub, 'triage')));
 
   return { section: 'agent', sub: mappedSub, adminOnly };
 }
@@ -231,6 +226,7 @@ export function normalizeRoute(rawSection: string, rawSub = '') {
 
   if (
     section === 'skills' ||
+    section === 'tools' ||
     section === 'memory' ||
     section === 'actions' ||
     section === 'agent'
