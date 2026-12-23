@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/assistant/openrouter"
@@ -138,8 +139,14 @@ func (c *openRouterClient) CompleteTextStrict(ctx context.Context, cfg Config, m
 	return c.client().CompleteTextStrict(ctx, toOpenRouterConfig(cfg), model, sysPrompt, userPrompt, maxTokens)
 }
 
-func (c *openRouterClient) CompleteTextJSONSchema(ctx context.Context, cfg Config, model, sysPrompt, userPrompt string, maxTokens int, schemaName string, jsonSchema map[string]any) (string, error) {
-	return c.client().CompleteTextJSONSchema(ctx, toOpenRouterConfig(cfg), model, sysPrompt, userPrompt, maxTokens, schemaName, jsonSchema)
+func (c *openRouterClient) completeTriageJSON(ctx context.Context, cfg Config, model, sysPrompt, userPrompt string, maxTokens int, schemaName string, jsonSchema map[string]any) (string, error) {
+	target := toOpenRouterConfig(cfg)
+	// DeepSeek Flash can use the entire completion for reasoning even at
+	// low effort. Reserve the full response for routes and briefing cards.
+	if strings.HasPrefix(strings.ToLower(model), "deepseek/deepseek-v4.1-flash") {
+		target.ReasoningEffort = "none"
+	}
+	return c.client().CompleteTextJSONSchema(ctx, target, model, sysPrompt, userPrompt, maxTokens, schemaName, jsonSchema)
 }
 
 func (c *openRouterClient) Decide(ctx context.Context, cfg Config, input string, questions []DecisionQuestion) (map[string]DecisionAnswer, error) {

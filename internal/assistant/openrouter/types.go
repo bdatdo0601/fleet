@@ -50,6 +50,7 @@ type Config struct {
 	APIKey            string
 	BaseURL           string
 	DefaultChatModel  string
+	ReasoningEffort   string // Optional override for non-streaming completions.
 	DecisionModel     string
 	DecisionTimeout   time.Duration
 	ExtractionModel   string

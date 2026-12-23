@@ -73,6 +73,11 @@ func (r *Reflector) callChatJSON(ctx context.Context, cfg ReflectorConfig, model
 		}
 	}
 	if cfg.Provider == "ollama" {
+		// Ollama's OpenAI-compatible endpoint uses reasoning_effort for Qwen3.
+		family, _, _ := strings.Cut(model, ":")
+		if stream == "memory_reflector.observe" && strings.EqualFold(family, "qwen3") {
+			payload["reasoning_effort"] = "none"
+		}
 		if cfg.KeepAlive != "" {
 			payload["keep_alive"] = cfg.KeepAlive
 		}

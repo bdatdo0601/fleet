@@ -117,6 +117,10 @@ func (f *Fleet) ObserveCodingSession(ctx context.Context, sess agents.Session) (
 
 // ObserveRecentCodingSessions scans active and recently closed coding sessions and records new observations.
 func (f *Fleet) ObserveRecentCodingSessions(ctx context.Context, limit int) (int, error) {
+	return f.observeRecentCodingSessions(ctx, limit, time.Time{})
+}
+
+func (f *Fleet) observeRecentCodingSessions(ctx context.Context, limit int, startBefore time.Time) (int, error) {
 	if f == nil || f.Agents == nil || f.Memory == nil || f.Reflector == nil {
 		return 0, nil
 	}
@@ -127,10 +131,14 @@ func (f *Fleet) ObserveRecentCodingSessions(ctx context.Context, limit int) (int
 	if err != nil {
 		return 0, err
 	}
+	return observeSessionBatch(ctx, sessions, limit, startBefore, f.ObserveCodingSession)
+}
+
+func observeSessionBatch(ctx context.Context, sessions []agents.Session, limit int, startBefore time.Time, observe func(context.Context, agents.Session) (int, error)) (int, error) {
 	total := 0
 	count := 0
 	for _, s := range sessions {
-		if count >= limit {
+		if count >= limit || (!startBefore.IsZero() && !time.Now().Before(startBefore)) {
 			break
 		}
 		if ctx.Err() != nil {
@@ -141,7 +149,7 @@ func (f *Fleet) ObserveRecentCodingSessions(ctx context.Context, limit int) (int
 		default:
 			continue
 		}
-		n, oErr := f.ObserveCodingSession(ctx, s)
+		n, oErr := observe(ctx, s)
 		if oErr == nil && n > 0 {
 			total += n
 		}
@@ -156,16 +164,18 @@ func (f *Fleet) StartCodingSessionObserver(ctx context.Context) {
 		return
 	}
 	go func() {
-		ticker := time.NewTicker(4 * time.Minute)
+		const interval = 4 * time.Minute
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				obsCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-				_, _ = f.ObserveRecentCodingSessions(obsCtx, 12)
-				cancel()
+				// Stop starting sessions halfway through the interval. Each in-flight
+				// session keeps its own artifact (20s) and reflector HTTP (90s)
+				// timeouts, even when earlier sessions took most of the window.
+				_, _ = f.observeRecentCodingSessions(ctx, 12, time.Now().Add(interval/2))
 			}
 		}
 	}()
