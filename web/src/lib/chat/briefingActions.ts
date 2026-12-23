@@ -17,6 +17,7 @@ export interface BriefingActionOptions {
   itemText?: string;
   itemUrl?: string;
   itemTitle?: string;
+  prompt?: string;
   messageId?: number;
   silentToast?: boolean;
 }
@@ -68,6 +69,7 @@ export async function runBriefingDigestAction(
       itemText: opts.itemText,
       itemUrl: opts.itemUrl,
       itemTitle: opts.itemTitle,
+      prompt: opts.prompt,
     });
 
     callbacks.onSuccess?.(res);

@@ -19,6 +19,8 @@ const (
 	DefaultTriageMaxDefers           = 4
 	DefaultTriageBoardMaxItems       = 15
 	DefaultTriageWatchMaxChecks      = 6
+	DefaultTriageWorkerMaxToolRounds = 16
+	DefaultTriageWorkerBatchSize     = 6
 	DefaultTriageDigestRetentionDays = 30
 	DefaultTriageBriefingRetainDays  = 30
 
@@ -46,34 +48,37 @@ type SettleTierConfig struct {
 
 // EventTriageConfig holds the visible Policy & Prompt configuration for single-path Digest -> Triage -> Briefing.
 type EventTriageConfig struct {
-	Enabled               *bool                   `json:"enabled,omitempty"`
-	IngestAuditEvents     *bool                   `json:"ingest_audit_events,omitempty"`
-	SettleTiers           []SettleTierConfig      `json:"settle_tiers,omitempty"`
-	MaxPendingPackets     int                     `json:"max_pending_packets,omitempty"`
-	CompactionMode        string                  `json:"compaction_mode,omitempty"` // auto | always | off
-	CompactMinEvents      int                     `json:"compact_min_events,omitempty"`
-	CompactMaxChars       int                     `json:"compact_max_chars,omitempty"`
-	CompactionModel       string                  `json:"compaction_model,omitempty"`
-	Model                 string                  `json:"model,omitempty"`
-	ResearchModel         string                  `json:"research_model,omitempty"`
-	PriorContextDays      int                     `json:"prior_context_days,omitempty"`
-	MaxDefers             int                     `json:"max_defers,omitempty"`
-	RespectQuietHours     *bool                   `json:"respect_quiet_hours,omitempty"`
-	TriageInstructions    string                  `json:"triage_instructions,omitempty"`
-	SuggestRules          *bool                   `json:"suggest_rules,omitempty"`
-	StructuredOutput      *bool                   `json:"structured_output,omitempty"`
-	DistillPolicyEnabled  *bool                   `json:"distill_policy_enabled,omitempty"`
-	StreamProfiles        []events.StreamProfile  `json:"stream_profiles,omitempty"`
-	FYIttlHoursByCategory map[string]int          `json:"fyi_ttl_hours_by_category,omitempty"`
-	BoardMaxItems         int                     `json:"board_max_items,omitempty"`
-	OverflowMode          string                  `json:"overflow_mode,omitempty"` // collapse_fyi | drop_oldest_fyi
-	ScheduledFlushEnabled *bool                   `json:"scheduled_flush_enabled,omitempty"`
-	ScheduledFlushTimes   []string                `json:"scheduled_flush_times,omitempty"`
-	WatchBackoffMinutes   []int                   `json:"watch_backoff_minutes,omitempty"`
-	WatchMaxChecks        int                     `json:"watch_max_checks,omitempty"`
-	DigestRetentionDays   int                     `json:"digest_retention_days,omitempty"`
-	BriefingRetentionDays int                     `json:"briefing_retention_days,omitempty"`
-	Grouping              *BriefingGroupingConfig `json:"grouping,omitempty"`
+	Enabled                     *bool                   `json:"enabled,omitempty"`
+	IngestAuditEvents           *bool                   `json:"ingest_audit_events,omitempty"`
+	SettleTiers                 []SettleTierConfig      `json:"settle_tiers,omitempty"`
+	MaxPendingPackets           int                     `json:"max_pending_packets,omitempty"`
+	CompactionMode              string                  `json:"compaction_mode,omitempty"` // auto | always | off
+	CompactMinEvents            int                     `json:"compact_min_events,omitempty"`
+	CompactMaxChars             int                     `json:"compact_max_chars,omitempty"`
+	CompactionModel             string                  `json:"compaction_model,omitempty"`
+	Model                       string                  `json:"model,omitempty"`
+	ResearchModel               string                  `json:"research_model,omitempty"`
+	PriorContextDays            int                     `json:"prior_context_days,omitempty"`
+	MaxDefers                   int                     `json:"max_defers,omitempty"`
+	RespectQuietHours           *bool                   `json:"respect_quiet_hours,omitempty"`
+	TriageInstructions          string                  `json:"triage_instructions,omitempty"`
+	SuggestRules                *bool                   `json:"suggest_rules,omitempty"`
+	StructuredOutput            *bool                   `json:"structured_output,omitempty"`
+	DistillPolicyEnabled        *bool                   `json:"distill_policy_enabled,omitempty"`
+	StreamProfiles              []events.StreamProfile  `json:"stream_profiles,omitempty"`
+	FYIttlHoursByCategory       map[string]int          `json:"fyi_ttl_hours_by_category,omitempty"`
+	BoardMaxItems               int                     `json:"board_max_items,omitempty"`
+	OverflowMode                string                  `json:"overflow_mode,omitempty"` // collapse_fyi | drop_oldest_fyi
+	ScheduledFlushEnabled       *bool                   `json:"scheduled_flush_enabled,omitempty"`
+	ScheduledFlushTimes         []string                `json:"scheduled_flush_times,omitempty"`
+	WatchBackoffMinutes         []int                   `json:"watch_backoff_minutes,omitempty"`
+	WatchMaxChecks              int                     `json:"watch_max_checks,omitempty"`
+	WorkerMaxToolRounds         int                     `json:"worker_max_tool_rounds,omitempty"`
+	WorkerBatchSize             int                     `json:"worker_batch_size,omitempty"`
+	ProactiveAutoActionsEnabled *bool                   `json:"proactive_auto_actions_enabled,omitempty"`
+	DigestRetentionDays         int                     `json:"digest_retention_days,omitempty"`
+	BriefingRetentionDays       int                     `json:"briefing_retention_days,omitempty"`
+	Grouping                    *BriefingGroupingConfig `json:"grouping,omitempty"`
 }
 
 // DefaultBriefingGroupingConfig returns default Multi-Track Briefing correlation settings.
@@ -180,32 +185,35 @@ func DefaultEventTriageConfig() EventTriageConfig {
 	off := false
 	defGrp := DefaultBriefingGroupingConfig()
 	return EventTriageConfig{
-		Enabled:               &on,
-		IngestAuditEvents:     &off,
-		SettleTiers:           DefaultSettleTiers(),
-		MaxPendingPackets:     DefaultTriageMaxPendingPackets,
-		CompactionMode:        CompactionModeAuto,
-		CompactMinEvents:      DefaultTriageCompactMinEvents,
-		CompactMaxChars:       DefaultTriageCompactMaxChars,
-		CompactionModel:       DefaultTriageCompactionModel,
-		Model:                 DefaultTriageModel,
-		ResearchModel:         DefaultTriageResearchModel,
-		PriorContextDays:      DefaultTriagePriorContextDays,
-		MaxDefers:             DefaultTriageMaxDefers,
-		RespectQuietHours:     &on,
-		SuggestRules:          &off,
-		StructuredOutput:      &on,
-		DistillPolicyEnabled:  &on,
-		FYIttlHoursByCategory: DefaultFYIttlHoursByCategory(),
-		BoardMaxItems:         DefaultTriageBoardMaxItems,
-		OverflowMode:          BoardOverflowCollapseFYI,
-		ScheduledFlushEnabled: &on,
-		ScheduledFlushTimes:   []string{"08:30", "17:30"},
-		WatchBackoffMinutes:   []int{5, 15, 60},
-		WatchMaxChecks:        DefaultTriageWatchMaxChecks,
-		DigestRetentionDays:   DefaultTriageDigestRetentionDays,
-		BriefingRetentionDays: DefaultTriageBriefingRetainDays,
-		Grouping:              &defGrp,
+		Enabled:                     &on,
+		IngestAuditEvents:           &off,
+		SettleTiers:                 DefaultSettleTiers(),
+		MaxPendingPackets:           DefaultTriageMaxPendingPackets,
+		CompactionMode:              CompactionModeAuto,
+		CompactMinEvents:            DefaultTriageCompactMinEvents,
+		CompactMaxChars:             DefaultTriageCompactMaxChars,
+		CompactionModel:             DefaultTriageCompactionModel,
+		Model:                       DefaultTriageModel,
+		ResearchModel:               DefaultTriageResearchModel,
+		PriorContextDays:            DefaultTriagePriorContextDays,
+		MaxDefers:                   DefaultTriageMaxDefers,
+		RespectQuietHours:           &on,
+		SuggestRules:                &off,
+		StructuredOutput:            &on,
+		DistillPolicyEnabled:        &on,
+		FYIttlHoursByCategory:       DefaultFYIttlHoursByCategory(),
+		BoardMaxItems:               DefaultTriageBoardMaxItems,
+		OverflowMode:                BoardOverflowCollapseFYI,
+		ScheduledFlushEnabled:       &on,
+		ScheduledFlushTimes:         []string{"08:30", "17:30"},
+		WatchBackoffMinutes:         []int{5, 15, 60},
+		WatchMaxChecks:              DefaultTriageWatchMaxChecks,
+		WorkerMaxToolRounds:         DefaultTriageWorkerMaxToolRounds,
+		WorkerBatchSize:             DefaultTriageWorkerBatchSize,
+		ProactiveAutoActionsEnabled: &on,
+		DigestRetentionDays:         DefaultTriageDigestRetentionDays,
+		BriefingRetentionDays:       DefaultTriageBriefingRetainDays,
+		Grouping:                    &defGrp,
 	}
 }
 
@@ -272,6 +280,7 @@ func normalizeEventTriageConfig(t EventTriageConfig) EventTriageConfig {
 	t.StructuredOutput = cloneBoolPtr(t.StructuredOutput, def.StructuredOutput)
 	t.DistillPolicyEnabled = cloneBoolPtr(t.DistillPolicyEnabled, def.DistillPolicyEnabled)
 	t.ScheduledFlushEnabled = cloneBoolPtr(t.ScheduledFlushEnabled, def.ScheduledFlushEnabled)
+	t.ProactiveAutoActionsEnabled = cloneBoolPtr(t.ProactiveAutoActionsEnabled, def.ProactiveAutoActionsEnabled)
 	t.StreamProfiles = normalizeStreamProfilesConfig(t.StreamProfiles)
 
 	t.SettleTiers = normalizeSettleTiers(t.SettleTiers)
@@ -325,6 +334,12 @@ func normalizeEventTriageConfig(t EventTriageConfig) EventTriageConfig {
 	}
 	if t.WatchMaxChecks <= 0 {
 		t.WatchMaxChecks = def.WatchMaxChecks
+	}
+	if t.WorkerMaxToolRounds <= 0 {
+		t.WorkerMaxToolRounds = def.WorkerMaxToolRounds
+	}
+	if t.WorkerBatchSize <= 0 {
+		t.WorkerBatchSize = def.WorkerBatchSize
 	}
 	if t.DigestRetentionDays <= 0 {
 		t.DigestRetentionDays = def.DigestRetentionDays
@@ -383,6 +398,8 @@ func validateEventTriageConfig(t EventTriageConfig) error {
 		{"events.triage.max_defers", t.MaxDefers, 1, 24},
 		{"events.triage.board_max_items", t.BoardMaxItems, 1, 100},
 		{"events.triage.watch_max_checks", t.WatchMaxChecks, 1, 50},
+		{"events.triage.worker_max_tool_rounds", t.WorkerMaxToolRounds, 4, 30},
+		{"events.triage.worker_batch_size", t.WorkerBatchSize, 1, 12},
 		{"events.triage.digest_retention_days", t.DigestRetentionDays, 1, 365},
 		{"events.triage.briefing_retention_days", t.BriefingRetentionDays, 1, 365},
 	} {

@@ -13,13 +13,20 @@
   import Badge from "../Badge.svelte";
   import BriefingLinkGroups from "./BriefingLinkGroups.svelte";
   import BriefingTimeline from "./BriefingTimeline.svelte";
+  import ItemTracePanel from "./ItemTracePanel.svelte";
 
   interface Props {
     item: BriefingItem;
     timestamp?: string;
+    initialTab?: "details" | "trace";
   }
 
-  let { item, timestamp = "" }: Props = $props();
+  let { item, timestamp = "", initialTab = "details" }: Props = $props();
+  let activeTab = $state<"details" | "trace">("details");
+
+  $effect(() => {
+    activeTab = initialTab;
+  });
 
   const line = $derived(briefLineForItem(item));
   const showSummary = $derived(briefingSummaryAddsDetail(item.summary, line));
@@ -55,6 +62,30 @@
     {/if}
   </div>
 
+  <div class="flex items-center gap-1 border-b border-border-subtle pb-1.5">
+    <button
+      type="button"
+      class={`btn btn-sm ${activeTab === "details" ? "btn-primary" : ""}`}
+      onclick={() => {
+        activeTab = "details";
+      }}
+    >
+      Details
+    </button>
+    <button
+      type="button"
+      class={`btn btn-sm ${activeTab === "trace" ? "btn-primary" : ""}`}
+      onclick={() => {
+        activeTab = "trace";
+      }}
+    >
+      Trace
+    </button>
+  </div>
+
+  {#if activeTab === "trace"}
+    <ItemTracePanel targetType="briefing" targetId={item.digest_id} />
+  {:else}
   {#if showSummary}
     <p class="m-0 text-text-muted whitespace-pre-wrap wrap-anywhere break-words">{item.summary}</p>
   {/if}
@@ -106,6 +137,7 @@
       <h4 class={headingCls}>Source digests ({item.digest_count})</h4>
       <BriefingTimeline briefingId={item.digest_id} count={item.digest_count ?? 0} showAll={true} />
     </section>
+  {/if}
   {/if}
 
   <div class="flex justify-end gap-2 pt-1">

@@ -4,19 +4,8 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
-	"slices"
 	"strings"
 )
-
-func briefingJobKey(kind string, items []BriefingItem) string {
-	keys := make([]string, 0, len(items))
-	for _, it := range items {
-		keys = append(keys, fmt.Sprintf("%s:%d:%s", it.ID, it.CheckCount, it.NextCheckAt))
-	}
-	slices.Sort(keys)
-	return "briefing:" + kind + ":" + strings.Join(keys, ",")
-}
 
 func (s *Store) busyBriefingTargets() (map[string]bool, bool, error) {
 	s.mu.Lock()
@@ -28,7 +17,7 @@ func (s *Store) busyBriefingTargets() (map[string]bool, bool, error) {
 		`SELECT i.source, t.value
 		 FROM assistant_inbox i, json_each(i.payload_json, '$.target_digest_ids') t
 		 WHERE i.status IN ('queued','running') AND i.source IN (?, ?)`,
-		briefingRecheckSource, briefingSynthesizeSource,
+		briefingRecheckSource, briefingEnrichSource,
 	)
 	if err != nil {
 		return nil, false, err
@@ -47,25 +36,108 @@ func (s *Store) busyBriefingTargets() (map[string]bool, bool, error) {
 	return busy, rechecking, rows.Err()
 }
 
-// EnqueueBriefingWorkerJob queues a read-only Triage Evidence Worker job for the given Briefing items.
+// EnqueueBriefingWorkerJob batches trusted and untrusted Briefing items into separate silent background worker jobs.
 func (e *Engine) EnqueueBriefingWorkerJob(ctx context.Context, items []BriefingItem, jobKind, reason string) (int64, error) {
+	return e.EnqueueBriefingWorkerJobWithGoals(ctx, items, jobKind, reason, nil)
+}
+
+// EnqueueBriefingWorkerJobWithGoals queues trust-isolated batched Briefing worker jobs with per-item goals.
+func (e *Engine) EnqueueBriefingWorkerJobWithGoals(ctx context.Context, items []BriefingItem, jobKind, reason string, goals map[string]string) (int64, error) {
 	if e == nil || e.store == nil || len(items) == 0 {
 		return 0, nil
 	}
 	kind := cmp.Or(strings.TrimSpace(jobKind), briefingRecheckSource)
+	batchSize := normalizeEventTriageConfig(e.Config().Events.Triage).WorkerBatchSize
+	if batchSize <= 0 {
+		batchSize = DefaultTriageWorkerBatchSize
+	}
+
 	e.briefingQueueMu.Lock()
 	defer e.briefingQueueMu.Unlock()
-	busy, rechecking, err := e.store.busyBriefingTargets()
-	if err != nil || (kind == briefingRecheckSource && rechecking) {
+	busy, _, err := e.store.busyBriefingTargets()
+	if err != nil {
 		return 0, err
 	}
-	var available []BriefingItem
+	var trusted, untrusted []BriefingItem
 	for _, it := range items {
-		if !busy[it.ID] {
-			available = append(available, it)
+		if busy[it.ID] {
+			continue
+		}
+		if it.Trusted {
+			trusted = append(trusted, it)
+		} else {
+			untrusted = append(untrusted, it)
 		}
 	}
-	return e.queueBriefingJob(ctx, available, kind, reason)
+	var lastID int64
+	for _, group := range []struct {
+		list    []BriefingItem
+		trusted bool
+	}{
+		{trusted, true},
+		{untrusted, false},
+	} {
+		for start := 0; start < len(group.list); start += batchSize {
+			end := min(start+batchSize, len(group.list))
+			id, qErr := e.queueWorkerBatchJob(ctx, group.list[start:end], nil, kind, group.trusted, reason, goals)
+			if qErr != nil {
+				return lastID, qErr
+			}
+			if id > 0 {
+				lastID = id
+			}
+		}
+	}
+	return lastID, nil
+}
+
+// EnqueueDigestEnrichJobs batches trust-isolated Digest packets for pre-surface enrichment via silent background workers.
+func (e *Engine) EnqueueDigestEnrichJobs(ctx context.Context, packets []DigestPacket, goals map[string]string, reason string) (int64, error) {
+	if e == nil || e.store == nil || len(packets) == 0 {
+		return 0, nil
+	}
+	batchSize := normalizeEventTriageConfig(e.Config().Events.Triage).WorkerBatchSize
+	if batchSize <= 0 {
+		batchSize = DefaultTriageWorkerBatchSize
+	}
+
+	e.briefingQueueMu.Lock()
+	defer e.briefingQueueMu.Unlock()
+	busy, _, err := e.store.busyBriefingTargets()
+	if err != nil {
+		return 0, err
+	}
+	var trusted, untrusted []DigestPacket
+	for _, pkt := range packets {
+		if busy[pkt.ID] {
+			continue
+		}
+		if pkt.Trusted {
+			trusted = append(trusted, pkt)
+		} else {
+			untrusted = append(untrusted, pkt)
+		}
+	}
+	var lastID int64
+	for _, group := range []struct {
+		list    []DigestPacket
+		trusted bool
+	}{
+		{trusted, true},
+		{untrusted, false},
+	} {
+		for start := 0; start < len(group.list); start += batchSize {
+			end := min(start+batchSize, len(group.list))
+			id, qErr := e.queueWorkerBatchJob(ctx, nil, group.list[start:end], briefingEnrichSource, group.trusted, reason, goals)
+			if qErr != nil {
+				return lastID, qErr
+			}
+			if id > 0 {
+				lastID = id
+			}
+		}
+	}
+	return lastID, nil
 }
 
 func (e *Engine) enqueueDueBriefingRechecks(ctx context.Context, nowISO string) {
@@ -91,7 +163,8 @@ func (e *Engine) enqueueDueBriefingRechecks(ctx context.Context, nowISO string) 
 		return
 	}
 	tCfg := normalizeEventTriageConfig(cfg.Events.Triage)
-	var batch []BriefingItem
+	batchSize := max(tCfg.WorkerBatchSize, 1)
+	var trusted, untrusted []BriefingItem
 	for _, it := range due {
 		if busy[it.ID] {
 			continue
@@ -111,13 +184,23 @@ func (e *Engine) enqueueDueBriefingRechecks(ctx context.Context, nowISO string) 
 		}
 		nextAt := formatTimerUTC(now.UTC().Add(parseMinutesDuration(backoffMins)))
 		_ = e.store.AdvanceBriefingWatchCheck(it.ID, nextAt, nowISO, false)
-		batch = append(batch, it)
-		if len(batch) == 8 {
-			break
+		if it.Trusted {
+			trusted = append(trusted, it)
+		} else {
+			untrusted = append(untrusted, it)
 		}
 	}
-	if len(batch) > 0 {
-		_, err = e.queueBriefingJob(ctx, batch, briefingRecheckSource, "scheduled watch verification")
-		e.warnErr("queue briefing recheck", err)
+	for _, group := range []struct {
+		list    []BriefingItem
+		trusted bool
+	}{
+		{trusted, true},
+		{untrusted, false},
+	} {
+		for start := 0; start < len(group.list); start += batchSize {
+			end := min(start+batchSize, len(group.list))
+			_, err = e.queueWorkerBatchJob(ctx, group.list[start:end], nil, briefingRecheckSource, group.trusted, "scheduled watch verification", nil)
+			e.warnErr("queue briefing recheck", err)
+		}
 	}
 }

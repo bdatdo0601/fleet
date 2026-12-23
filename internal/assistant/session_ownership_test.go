@@ -114,7 +114,7 @@ func TestPolicy1DemoteTopicSessionsOnClose(t *testing.T) {
 	topWithBrief, _ := eng.store.CreateTopic(Topic{ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Demote To Linked", Status: TopicStatusOngoing})
 	linkedBrief, _ := eng.store.CreateBriefingItem(BriefingItem{
 		ID: "br-demote-target", Category: "agent", ChannelID: ch.ID, Subject: "mac:claude:live-1",
-		Headline: "Active Card", Severity: "info", State: BriefingStateInvestigating, Urgency: "action",
+		Headline: "Active Card", Severity: "info", State: BriefingStateActive, Urgency: "action",
 		CreatedAt: nowISO, UpdatedAt: nowISO,
 	}, "", "")
 	_ = eng.store.LinkBriefingTopic(linkedBrief.ID, topWithBrief.ID)
@@ -166,7 +166,7 @@ func TestPolicy1DemoteTopicSessionsOnClose(t *testing.T) {
 	topFromDone, _ := eng.store.CreateTopic(Topic{ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Briefing Linked Close", Status: TopicStatusOngoing})
 	bClose, _ := eng.store.CreateBriefingItem(BriefingItem{
 		ID: "br-close-no-create", Category: "agent", ChannelID: ch.ID, Subject: "mac:claude:live-2",
-		Headline: "Close test", Severity: "info", State: BriefingStateInvestigating, Urgency: "action",
+		Headline: "Close test", Severity: "info", State: BriefingStateActive, Urgency: "action",
 		CreatedAt: nowISO, UpdatedAt: nowISO,
 	}, "", "")
 	_ = eng.store.LinkBriefingTopic(bClose.ID, topFromDone.ID)
@@ -187,7 +187,7 @@ func TestBriefing1ToNTopicsAndSessionPromotion(t *testing.T) {
 
 	brief, _ := eng.store.CreateBriefingItem(BriefingItem{
 		ID: "br-1n-1", Category: "agent", ChannelID: ch.ID, Subject: "mac:claude:direct-1",
-		Headline: "Multi-topic investigation", Severity: "warn", State: BriefingStateInvestigating, Urgency: "action",
+		Headline: "Multi-topic investigation", Severity: "warn", State: BriefingStateActive, Urgency: "action",
 		CreatedAt: nowISO, UpdatedAt: nowISO,
 	}, "", "")
 	t1, _ := eng.store.CreateTopic(Topic{ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Title: "Thread Alpha", Slug: "thread-alpha", Status: TopicStatusOngoing, NeedsUser: true})

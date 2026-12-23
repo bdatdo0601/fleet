@@ -13,10 +13,13 @@
   import { getStringProp, readErrorMessage, readJsonObject } from "../../lib/decode";
   import type { DigestActionKind } from "../../lib/inboxDigestHelpers";
   import { appStore } from "../../lib/stores/app.svelte";
+  import { forceTriageDigest, promoteDigestToBriefing } from "../../lib/triageRulesApi";
   import type { LiveBriefingBoard } from "../../lib/triageTypes";
+  import Badge from "../Badge.svelte";
   import AlertBanner from "../ui/AlertBanner.svelte";
   import BriefingGroupCard from "./BriefingGroupCard.svelte";
   import BriefingItemRow from "./BriefingItemRow.svelte";
+  import ItemTracePanel from "./ItemTracePanel.svelte";
 
   interface Props {
     active?: boolean;
@@ -42,6 +45,8 @@
   let expandedGroups = $state<Record<string, boolean>>({});
   let showLowPriority = $state(false);
   let showCleared = $state(false);
+  let showDeferred = $state(false);
+  let showAutoHandled = $state(false);
   let nowMs = $state(Date.now());
 
   let activeCtrl: AbortController | null = null;
@@ -79,6 +84,9 @@
       items,
       morning: next?.morning,
       recently_cleared: Array.isArray(next?.recently_cleared) ? next.recently_cleared : [],
+      active_workers: Array.isArray(next?.active_workers) ? next.active_workers : [],
+      deferred_digests: Array.isArray(next?.deferred_digests) ? next.deferred_digests : [],
+      auto_handled: Array.isArray(next?.auto_handled) ? next.auto_handled : [],
       counts,
       max_items: next?.max_items || 24,
       fyi_ttl_hours: next?.fyi_ttl_hours,
@@ -121,11 +129,48 @@
     }
   }
 
+  function openTraceModal(targetType: "briefing" | "digest", targetId: string, label: string) {
+    appStore.openModal(`Trace · ${label}`, ItemTracePanel, { targetType, targetId }, { wide: true });
+  }
+
+  async function triageDeferredNow(digestId: string) {
+    busyIds = { ...busyIds, [digestId]: true };
+
+    try {
+      await forceTriageDigest(digestId);
+      appStore.toast("Digest triaged", "ok");
+      await refresh();
+    } catch (err) {
+      appStore.toast(readErrorMessage(err), "error");
+    } finally {
+      const copy = { ...busyIds };
+      delete copy[digestId];
+      busyIds = copy;
+    }
+  }
+
+  async function promoteAutoHandled(digestId: string) {
+    busyIds = { ...busyIds, [digestId]: true };
+
+    try {
+      await promoteDigestToBriefing(digestId);
+      appStore.toast("Promoted to briefing", "ok");
+      await refresh();
+    } catch (err) {
+      appStore.toast(readErrorMessage(err), "error");
+    } finally {
+      const copy = { ...busyIds };
+      delete copy[digestId];
+      busyIds = copy;
+    }
+  }
+
   export function handleSSE(type: string) {
     if (
       destroyed ||
       (type !== "digest_updated" &&
         type !== "briefing_updated" &&
+        type !== "worker_activity" &&
         type !== "session_owners_updated" &&
         type !== "attention_updated" &&
         type !== "topics_updated" &&
@@ -316,6 +361,28 @@
       <AlertBanner variant="danger" className="shrink-0">{loadError}</AlertBanner>
     {/if}
 
+    {#if (board.active_workers?.length ?? 0) > 0}
+      {@const workers = board.active_workers ?? []}
+      <section class="shrink-0 min-w-0 rounded-[8px] border border-border-subtle bg-surface-alt/60 px-2.5 py-1.5 flex flex-col gap-1 text-[11px]">
+        <div class="flex items-center gap-1.5 font-medium text-text">
+          <Badge text={`Working (${workers.length})`} variant="info" />
+          <span class="text-text-soft">Background enrichment running</span>
+        </div>
+        {#each workers as wk (`${wk.target_type}:${wk.target_id}`)}
+          <div class="flex items-center justify-between gap-2 text-text-muted min-w-0">
+            <span class="truncate">{wk.title || wk.target_id}{wk.step ? ` · ${wk.step}` : ""}</span>
+            <button
+              type="button"
+              class="btn px-1.5 py-[1px] text-[10px] shrink-0"
+              onclick={() => openTraceModal(wk.target_type === "briefing" ? "briefing" : "digest", wk.target_id, wk.title || wk.target_id)}
+            >
+              Trace
+            </button>
+          </div>
+        {/each}
+      </section>
+    {/if}
+
     {#if morningItems.length > 0}
       <section class="shrink-0 min-w-0 rounded-[10px] border border-border-subtle bg-surface-alt px-3 py-2 text-xs">
         <h3 class="font-semibold text-text">Morning catch-up · {morningItems.length} overnight</h3>
@@ -404,6 +471,77 @@
               {@render standaloneRow(item, false)}
             {/each}
           </div>
+        {/if}
+      </section>
+    {/if}
+
+    {#if (board.deferred_digests?.length ?? 0) > 0}
+      {@const defList = board.deferred_digests ?? []}
+      <section class="pt-1 border-t border-border-subtle/70 shrink-0 min-w-0">
+        <button
+          type="button"
+          class="w-full flex items-center justify-between gap-2 py-1 text-left bg-transparent border-0 text-[11px] font-medium text-text-soft hover:text-text cursor-pointer"
+          aria-expanded={showDeferred ? "true" : "false"}
+          onclick={() => {
+            showDeferred = !showDeferred;
+          }}
+        >
+          <span>{showDeferred ? "▾" : "▸"} Deferred ({defList.length})</span>
+        </button>
+        {#if showDeferred}
+          <ul class="mt-1 flex flex-col gap-1 text-[11px] text-text-soft min-w-0">
+            {#each defList as def (def.id)}
+              <li class="rounded-[6px] bg-surface-alt/40 px-2 py-1 flex items-start justify-between gap-2 min-w-0">
+                <div class="min-w-0 flex-1">
+                  <div class="text-text-muted truncate" title={def.title}>{def.title || def.id}</div>
+                  <div class="text-[10.5px] text-text-soft truncate">
+                    {def.wait_for || def.reason || "waiting"}{def.defer_until ? ` · ${relTime(def.defer_until)}` : ""}
+                  </div>
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  <button type="button" class="btn px-1.5 py-[1px] text-[10px]" disabled={busyIds[def.id]} onclick={() => void triageDeferredNow(def.id)}>Now</button>
+                  <button type="button" class="btn px-1.5 py-[1px] text-[10px]" onclick={() => openTraceModal("digest", def.id, def.title || def.id)}>Trace</button>
+                </div>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
+    {/if}
+
+    {#if (board.auto_handled?.length ?? 0) > 0}
+      {@const autoList = board.auto_handled ?? []}
+      <section class="pt-1 border-t border-border-subtle/70 shrink-0 min-w-0">
+        <button
+          type="button"
+          class="w-full flex items-center justify-between gap-2 py-1 text-left bg-transparent border-0 text-[11px] font-medium text-text-soft hover:text-text cursor-pointer"
+          aria-expanded={showAutoHandled ? "true" : "false"}
+          onclick={() => {
+            showAutoHandled = !showAutoHandled;
+          }}
+        >
+          <span>{showAutoHandled ? "▾" : "▸"} Auto-handled ({autoList.length})</span>
+        </button>
+        {#if showAutoHandled}
+          <ul class="mt-1 flex flex-col gap-1 text-[11px] text-text-soft min-w-0">
+            {#each autoList as ah (ah.id)}
+              <li class="rounded-[6px] bg-surface-alt/40 px-2 py-1 flex items-start justify-between gap-2 min-w-0">
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center gap-1 min-w-0">
+                    <Badge text={ah.outcome} variant="neutral" />
+                    <span class="text-text-muted truncate" title={ah.title}>{ah.title || ah.id}</span>
+                  </div>
+                  {#if ah.reason}
+                    <div class="text-[10.5px] text-text-soft truncate" title={ah.reason}>{ah.reason}</div>
+                  {/if}
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  <button type="button" class="btn px-1.5 py-[1px] text-[10px]" disabled={busyIds[ah.id]} onclick={() => void promoteAutoHandled(ah.id)}>Promote</button>
+                  <button type="button" class="btn px-1.5 py-[1px] text-[10px]" onclick={() => openTraceModal("digest", ah.id, ah.title || ah.id)}>Trace</button>
+                </div>
+              </li>
+            {/each}
+          </ul>
         {/if}
       </section>
     {/if}

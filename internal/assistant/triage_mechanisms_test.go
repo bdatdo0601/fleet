@@ -167,7 +167,7 @@ func TestSourcePrecisionStatsAndLookup(t *testing.T) {
 			t.Fatal(err)
 		}
 		if i == 3 {
-			if err := eng.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeNoise, "", "llm:test", "marketing noise", now.Format(time.RFC3339)); err != nil {
+			if err := eng.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeDigestOnly, "", "llm:test", "marketing digest only", now.Format(time.RFC3339)); err != nil {
 				t.Fatal(err)
 			}
 			continue
@@ -256,7 +256,7 @@ func TestSourcePrecisionStatsAndLookup(t *testing.T) {
 		t.Fatalf("unexpected high_signal stats: %+v", goodSig)
 	}
 	noiseSig := lookupPacketSourceSignal(DigestPacket{Category: "rss", TraceKey: "rss:noisefeed.io:item-9"}, stats)
-	if noiseSig == nil || noiseSig.Surfaced != 3 || noiseSig.DigestsDropped != 1 || noiseSig.Snoozed != 1 || noiseSig.Done != 2 || noiseSig.SignalLabel != "low_signal" {
+	if noiseSig == nil || noiseSig.Surfaced != 3 || noiseSig.DigestsWithheld != 1 || noiseSig.Snoozed != 1 || noiseSig.Done != 2 || noiseSig.SignalLabel != "low_signal" {
 		t.Fatalf("unexpected low_signal stats: %+v", noiseSig)
 	}
 	wantNoiseDismiss := 1.0 / 3.0
@@ -490,7 +490,7 @@ func TestCompleteTextJSONSchemaStripsRejectedResponseFormat(t *testing.T) {
 		"user",
 		1024,
 		"fleet_triage_decisions",
-		Stage2TriageJSONSchema(false),
+		Stage1RouterJSONSchema(false),
 	)
 	if err != nil {
 		t.Fatalf("expected 400 response_format fallback to succeed, got %v", err)
@@ -531,31 +531,51 @@ func TestRollingDigestSkipsJevAndConsolidatesByRollingKey(t *testing.T) {
 				Archetype  string `json:"archetype"`
 				RollingKey string `json:"rolling_key"`
 			} `json:"packets"`
+			Items []struct {
+				DigestID   string `json:"digest_id"`
+				Archetype  string `json:"archetype"`
+				RollingKey string `json:"rolling_key"`
+			} `json:"items"`
 		}
 		_ = json.Unmarshal([]byte(userMsg), &reqPayload)
 
-		decisions := make([]map[string]any, 0, len(reqPayload.Packets))
-		for i, pkt := range reqPayload.Packets {
-			if pkt.Archetype == events.ArchetypeRollingDigest && pkt.RollingKey != "" {
-				mu.Lock()
-				sawStage2RollingKey = true
-				mu.Unlock()
+		var outBytes []byte
+		if len(reqPayload.Packets) > 0 {
+			routes := make([]map[string]any, 0, len(reqPayload.Packets))
+			for _, pkt := range reqPayload.Packets {
+				if pkt.Archetype == events.ArchetypeRollingDigest && pkt.RollingKey != "" {
+					mu.Lock()
+					sawStage2RollingKey = true
+					mu.Unlock()
+				}
+				routes = append(routes, map[string]any{
+					"digest_id": pkt.DigestID,
+					"route":     triageRouteSynthesize,
+					"channel":   "general",
+				})
 			}
-			// Simulate LLM emitting separate create_briefing decisions with NO bundle_key/target_briefing_id;
-			// backend rolling_key consolidation must merge them into ONE live Briefing.
-			decisions = append(decisions, map[string]any{
-				"digest_id":       pkt.DigestID,
-				"action":          "create_briefing",
-				"notify_mode":     "silent",
-				"urgency":         "fyi",
-				"priority_score":  55,
-				"priority_reason": "Daily reading digest consolidation",
-				"headline":        "Today's Systems Reading (" + string(rune('A'+i)) + ")",
-				"summary":         "Synthesized reading highlights across systems engineering feeds.",
-				"facts":           []string{"LSM compaction tuning walkthrough"},
-			})
+			outBytes, _ = json.Marshal(map[string]any{"routes": routes})
+		} else {
+			cards := make([]map[string]any, 0, len(reqPayload.Items))
+			for i, pkt := range reqPayload.Items {
+				if pkt.Archetype == events.ArchetypeRollingDigest && pkt.RollingKey != "" {
+					mu.Lock()
+					sawStage2RollingKey = true
+					mu.Unlock()
+				}
+				cards = append(cards, map[string]any{
+					"digest_id":       pkt.DigestID,
+					"notify_mode":     "silent",
+					"urgency":         "fyi",
+					"priority_score":  55,
+					"priority_reason": "Daily reading digest consolidation",
+					"headline":        "Today's Systems Reading (" + string(rune('A'+i)) + ")",
+					"summary":         "Synthesized reading highlights across systems engineering feeds.",
+					"facts":           []string{"LSM compaction tuning walkthrough"},
+				})
+			}
+			outBytes, _ = json.Marshal(map[string]any{"cards": cards})
 		}
-		outBytes, _ := json.Marshal(map[string]any{"decisions": decisions})
 		w.Header().Set("Content-Type", "application/json")
 		writeOpenRouterCompletionJSON(w, string(outBytes), "stop")
 	})

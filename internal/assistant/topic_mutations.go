@@ -63,7 +63,7 @@ func (e *Engine) ReopenChannelTopic(_ context.Context, topicID string) (Topic, e
 		for _, bid := range activeBriefIDs {
 			_, _ = e.store.UpdateBriefingFromTriage(bid, BriefingUpdatePatch{
 				ChannelID:  reopened.ChannelID,
-				State:      BriefingStateInvestigating,
+				State:      BriefingStateActive,
 				LiveStatus: fmt.Sprintf("Reopened thread $%s", reopened.Slug),
 			}, "", "")
 		}

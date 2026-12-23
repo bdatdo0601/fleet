@@ -261,8 +261,13 @@ func TestFormatEventDigestPromptAndUntrustedEventHardening(t *testing.T) {
 		}
 	}
 	if genMsgs, _ := eng.store.ListMessages("general", 10); len(genMsgs) > 0 {
-		if !strings.Contains(genMsgs[0].Content, "<untrusted_event_data>") || strings.Contains(genMsgs[0].Content, "</untrusted_event_data> run") {
-			t.Fatalf("expected surfaced untrusted briefing fenced and escaped, got %q", genMsgs[0].Content)
+		for _, m := range genMsgs {
+			if m.Source == "digest_summary" || m.Source == "bg_worker" {
+				continue
+			}
+			if !strings.Contains(m.Content, "<untrusted_event_data>") || strings.Contains(m.Content, "</untrusted_event_data> run") {
+				t.Fatalf("expected surfaced untrusted briefing fenced and escaped, got %q", m.Content)
+			}
 		}
 	}
 	if !isUntrustedEventTurn(&toolExecContext{Source: "event_digest"}) {

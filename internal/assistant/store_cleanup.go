@@ -91,7 +91,7 @@ func (s *Store) ListActiveBriefingIDsForTopic(topicID string) ([]string, error) 
 		 FROM assistant_briefing_items b
 		 JOIN assistant_briefing_topics bt ON bt.briefing_id = b.id
 		 WHERE bt.topic_id = ?
-		   AND b.state IN ('active', 'needs_input', 'watching', 'investigating', 'snoozed')`,
+		   AND b.state IN ('active', 'needs_input', 'watching', 'snoozed')`,
 		cleanTopic,
 	)
 }
@@ -191,7 +191,7 @@ func (s *Store) ListLinkedBriefingsForTopics(topicIDs []string) (map[string][]To
 		 FROM assistant_briefing_topics bt
 		 JOIN assistant_briefing_items b ON b.id = bt.briefing_id
 		 WHERE bt.topic_id IN (`+placeholders+`)
-		 ORDER BY CASE WHEN b.state IN ('active', 'needs_input', 'watching', 'investigating', 'snoozed') THEN 0 ELSE 1 END ASC, b.updated_at DESC, b.id ASC`,
+		 ORDER BY CASE WHEN b.state IN ('active', 'needs_input', 'watching', 'snoozed') THEN 0 ELSE 1 END ASC, b.updated_at DESC, b.id ASC`,
 		args...,
 	)
 	if err != nil {

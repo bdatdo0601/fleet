@@ -12,31 +12,39 @@ type rowScanner interface {
 const (
 	PacketStateCollecting = "collecting"
 	PacketStateTriaging   = "triaging"
+	PacketStateEnriching  = "enriching"
 	PacketStateDeferred   = "deferred"
 	PacketStateTriaged    = "triaged"
+)
+
+// Worker overlay states for assistant_digests and assistant_briefing_items.
+const (
+	WorkerStatusIdle    = "idle"
+	WorkerStatusQueued  = "queued"
+	WorkerStatusRunning = "running"
+	WorkerStatusFailed  = "failed"
 )
 
 // Triage outcome values stamped on sealed assistant_digests.
 const (
 	TriageOutcomeDigestOnly       = "digest_only"
-	TriageOutcomeNoise            = "noise" // legacy historical read compatibility; never emitted
 	TriageOutcomeSurfaced         = "surfaced"
 	TriageOutcomeUpdatedBriefing  = "updated_briefing"
 	TriageOutcomeResolvedBriefing = "resolved_briefing"
 	TriageOutcomeEscalated        = "escalated"
 	TriageOutcomeDeferred         = "deferred"
+	TriageOutcomeEnriching        = "enriching"
 )
 
 // Briefing item states in assistant_briefing_items.
 const (
-	BriefingStateActive        = "active"
-	BriefingStateNeedsInput    = "needs_input"
-	BriefingStateWatching      = "watching"
-	BriefingStateInvestigating = "investigating"
-	BriefingStateSnoozed       = "snoozed"
-	BriefingStateResolved      = "resolved"
-	BriefingStateDismissed     = "dismissed"
-	BriefingStateExpired       = "expired"
+	BriefingStateActive     = "active"
+	BriefingStateNeedsInput = "needs_input"
+	BriefingStateWatching   = "watching"
+	BriefingStateSnoozed    = "snoozed"
+	BriefingStateResolved   = "resolved"
+	BriefingStateDismissed  = "dismissed"
+	BriefingStateExpired    = "expired"
 )
 
 // Briefing-digest link roles in assistant_briefing_digests.
@@ -59,15 +67,67 @@ const (
 	TriageRuleActionPassToLLM       = "pass_to_llm"
 )
 
-// BriefingCardDraft holds the standardized structured card JSON emitted by Stage 2 Triage.
-type BriefingCardDraft struct {
-	Headline       string           `json:"headline,omitempty"`
-	Summary        string           `json:"summary,omitempty"`
-	StatusPill     string           `json:"status_pill,omitempty"`
-	NextStep       string           `json:"next_step,omitempty"`
-	KeyPoints      []string         `json:"key_points,omitempty"`
-	OpenLoops      []PacketOpenLoop `json:"open_loops,omitempty"`
-	WatchCondition string           `json:"watch_condition,omitempty"`
+// BriefingActionTaken records one autonomous action executed (or skipped) by a trusted background worker.
+type BriefingActionTaken struct {
+	ActionID   string `json:"action_id,omitempty"`
+	ToolID     string `json:"tool_id,omitempty"`
+	Label      string `json:"label"`
+	Summary    string `json:"summary,omitempty"`
+	Status     string `json:"status"` // ok | skipped | error
+	RunID      string `json:"run_id,omitempty"`
+	ExecutedAt string `json:"executed_at,omitempty"`
+}
+
+// BriefingSuggestedAction represents one structured 1-click next step rendered on a Briefing card.
+type BriefingSuggestedAction struct {
+	ID              string         `json:"id"`
+	Kind            string         `json:"kind"` // action | investigate | recheck
+	Label           string         `json:"label"`
+	Description     string         `json:"description,omitempty"`
+	ActionID        string         `json:"action_id,omitempty"`
+	Args            map[string]any `json:"args,omitempty"`
+	Prompt          string         `json:"prompt,omitempty"`
+	Reason          string         `json:"reason,omitempty"`
+	RequiresConfirm bool           `json:"requires_confirm,omitempty"`
+	Confidence      float64        `json:"confidence,omitempty"`
+	Source          string         `json:"source,omitempty"` // worker | jev | synthesizer
+}
+
+// ActiveWorkerBrief summarizes an in-flight background worker or enriching Digest for the Briefing drawer.
+type ActiveWorkerBrief struct {
+	Kind       string `json:"kind"` // enrich | recheck
+	TargetID   string `json:"target_id"`
+	TargetType string `json:"target_type"` // digest | briefing
+	Title      string `json:"title"`
+	Status     string `json:"status"`
+	Step       string `json:"step,omitempty"`
+	RunID      string `json:"run_id,omitempty"`
+	UpdatedAt  string `json:"updated_at,omitempty"`
+}
+
+// DeferredDigestSummary summarizes a deferred Digest awaiting re-evaluation.
+type DeferredDigestSummary struct {
+	ID         string `json:"id"`
+	Category   string `json:"category"`
+	Title      string `json:"title"`
+	WaitFor    string `json:"wait_for,omitempty"`
+	DeferUntil string `json:"defer_until,omitempty"`
+	DeferCount int    `json:"defer_count"`
+	Reason     string `json:"reason,omitempty"`
+	UpdatedAt  string `json:"updated_at"`
+}
+
+// AutoHandledSummary summarizes a recent rule-applied, worker-acted, or digest_only item.
+type AutoHandledSummary struct {
+	ID         string `json:"id"`
+	TargetType string `json:"target_type"` // digest | briefing
+	Category   string `json:"category"`
+	Title      string `json:"title"`
+	Outcome    string `json:"outcome"`
+	Actor      string `json:"actor,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	BriefingID string `json:"briefing_id,omitempty"`
+	UpdatedAt  string `json:"updated_at"`
 }
 
 // PacketOpenLoop represents one unresolved ask or commitment extracted during compaction or triage.
@@ -123,6 +183,9 @@ type DigestPacket struct {
 	DeferWaitFor     string              `json:"defer_wait_for,omitempty"`
 	DeferOnTimeout   string              `json:"defer_on_timeout,omitempty"`
 	TriagedAt        string              `json:"triaged_at,omitempty"`
+	WorkerStatus     string              `json:"worker_status,omitempty"`
+	WorkerRunID      string              `json:"worker_run_id,omitempty"`
+	WorkerStep       string              `json:"worker_step,omitempty"`
 	CreatedAt        string              `json:"created_at"`
 	UpdatedAt        string              `json:"updated_at"`
 
@@ -158,6 +221,7 @@ type DigestPage struct {
 	HasMore         bool           `json:"has_more"`
 	CollectingCount int            `json:"collecting_count"`
 	TriagingCount   int            `json:"triaging_count"`
+	EnrichingCount  int            `json:"enriching_count"`
 	DeferredCount   int            `json:"deferred_count"`
 	TriagedCount    int            `json:"triaged_count"`
 	DigestOnlyCount int            `json:"digest_only_count"`
@@ -176,43 +240,49 @@ type DigestListOptions struct {
 
 // BriefingItem represents a durable status record in assistant_briefing_items fed by 1..N Digests.
 type BriefingItem struct {
-	ID                string              `json:"id"`
-	ChannelID         string              `json:"channel_id"`
-	TraceKey          string              `json:"trace_key,omitempty"`
-	Category          string              `json:"category"`
-	Archetype         string              `json:"archetype,omitempty"`
-	RollingKey        string              `json:"rolling_key,omitempty"`
-	Subject           string              `json:"subject,omitempty"`
-	Severity          string              `json:"severity"`
-	Trusted           bool                `json:"trusted"`
-	GroupKey          string              `json:"group_key"`
-	GroupLabel        string              `json:"group_label"`
-	State             string              `json:"state"`
-	Urgency           string              `json:"urgency"`
-	PriorityScore     int                 `json:"priority_score"`
-	PriorityReason    string              `json:"priority_reason,omitempty"`
-	Headline          string              `json:"headline"`
-	Summary           string              `json:"summary,omitempty"`
-	LiveStatus        string              `json:"live_status,omitempty"`
-	SuggestedAction   string              `json:"suggested_action,omitempty"`
-	Facts             []string            `json:"facts,omitempty"`
-	OpenLoops         []PacketOpenLoop    `json:"open_loops,omitempty"`
-	ExternalLinks     []events.EventLink  `json:"external_links,omitempty"`
-	Bindings          []TopicBinding      `json:"bindings,omitempty"`
-	UntrustedEvents   []UntrustedEventRef `json:"untrusted_events,omitempty"`
-	WatchCondition    string              `json:"watch_condition,omitempty"`
-	NextCheckAt       string              `json:"next_check_at,omitempty"`
-	CheckCount        int                 `json:"check_count,omitempty"`
-	WatchMaxChecks    int                 `json:"watch_max_checks,omitempty"`
-	SnoozedUntil      string              `json:"snoozed_until,omitempty"`
-	ExpiresAt         string              `json:"expires_at,omitempty"`
-	ExpiryReason      string              `json:"expiry_reason,omitempty"`
-	ResolvedBy        string              `json:"resolved_by,omitempty"`
-	ResolutionReason  string              `json:"resolution_reason,omitempty"`
-	ResolvedAt        string              `json:"resolved_at,omitempty"`
-	BriefingMessageID int64               `json:"briefing_message_id,omitempty"`
-	CreatedAt         string              `json:"created_at"`
-	UpdatedAt         string              `json:"updated_at"`
+	ID                string                    `json:"id"`
+	ChannelID         string                    `json:"channel_id"`
+	TraceKey          string                    `json:"trace_key,omitempty"`
+	Category          string                    `json:"category"`
+	Archetype         string                    `json:"archetype,omitempty"`
+	RollingKey        string                    `json:"rolling_key,omitempty"`
+	Subject           string                    `json:"subject,omitempty"`
+	Severity          string                    `json:"severity"`
+	Trusted           bool                      `json:"trusted"`
+	GroupKey          string                    `json:"group_key"`
+	GroupLabel        string                    `json:"group_label"`
+	State             string                    `json:"state"`
+	Urgency           string                    `json:"urgency"`
+	PriorityScore     int                       `json:"priority_score"`
+	PriorityReason    string                    `json:"priority_reason,omitempty"`
+	Headline          string                    `json:"headline"`
+	Summary           string                    `json:"summary,omitempty"`
+	LiveStatus        string                    `json:"live_status,omitempty"`
+	SuggestedAction   string                    `json:"suggested_action,omitempty"`
+	Facts             []string                  `json:"facts,omitempty"`
+	OpenLoops         []PacketOpenLoop          `json:"open_loops,omitempty"`
+	ExternalLinks     []events.EventLink        `json:"external_links,omitempty"`
+	Bindings          []TopicBinding            `json:"bindings,omitempty"`
+	UntrustedEvents   []UntrustedEventRef       `json:"untrusted_events,omitempty"`
+	WatchCondition    string                    `json:"watch_condition,omitempty"`
+	NextCheckAt       string                    `json:"next_check_at,omitempty"`
+	CheckCount        int                       `json:"check_count,omitempty"`
+	WatchMaxChecks    int                       `json:"watch_max_checks,omitempty"`
+	SnoozedUntil      string                    `json:"snoozed_until,omitempty"`
+	ExpiresAt         string                    `json:"expires_at,omitempty"`
+	ExpiryReason      string                    `json:"expiry_reason,omitempty"`
+	ResolvedBy        string                    `json:"resolved_by,omitempty"`
+	ResolutionReason  string                    `json:"resolution_reason,omitempty"`
+	ResolvedAt        string                    `json:"resolved_at,omitempty"`
+	BriefingMessageID int64                     `json:"briefing_message_id,omitempty"`
+	WorkerStatus      string                    `json:"worker_status,omitempty"`
+	WorkerStep        string                    `json:"worker_step,omitempty"`
+	WorkerRunID       string                    `json:"worker_run_id,omitempty"`
+	WorkerUpdatedAt   string                    `json:"worker_updated_at,omitempty"`
+	ActionsTaken      []BriefingActionTaken     `json:"actions_taken,omitempty"`
+	SuggestedActions  []BriefingSuggestedAction `json:"suggested_actions,omitempty"`
+	CreatedAt         string                    `json:"created_at"`
+	UpdatedAt         string                    `json:"updated_at"`
 
 	DigestCount      int                      `json:"digest_count,omitempty"`
 	LinkedTopics     []BriefingLinkedTopic    `json:"linked_topics,omitempty"`
@@ -282,6 +352,9 @@ type LiveBriefingBoard struct {
 	Morning         []string                  `json:"morning,omitempty"`
 	Items           []BriefingItem            `json:"items"`
 	RecentlyCleared []LiveBriefingClearedItem `json:"recently_cleared,omitempty"`
+	ActiveWorkers   []ActiveWorkerBrief       `json:"active_workers,omitempty"`
+	DeferredDigests []DeferredDigestSummary   `json:"deferred_digests,omitempty"`
+	AutoHandled     []AutoHandledSummary      `json:"auto_handled,omitempty"`
 	Counts          LiveBriefingCounts        `json:"counts"`
 	MaxItems        int                       `json:"max_items"`
 	LastSweepAt     string                    `json:"last_sweep_at,omitempty"`

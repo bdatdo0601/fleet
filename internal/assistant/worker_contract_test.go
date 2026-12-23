@@ -96,10 +96,10 @@ func TestWorkerContractLaneSchedulingAndSilentExecution(t *testing.T) {
 	}
 	_ = eng.store.FinishInbox(claimedBG.ID, "done", "")
 
-	// 2. Verify zero Chat messages and zero Chat topics created, while run output is stored.
+	// 2. Verify only 1 collapsed bg_worker summary message and zero Chat topics created, while run output is stored.
 	msgs, _ := eng.store.ListMessages("general", 20)
-	if len(msgs) != 0 {
-		t.Fatalf("expected 0 Chat messages for silent worker, got %+v", msgs)
+	if len(msgs) != 1 || msgs[0].Source != "bg_worker" {
+		t.Fatalf("expected 1 collapsed bg_worker Chat message for silent worker, got %+v", msgs)
 	}
 	topics, _ := eng.store.ListTopics("general", 1, true)
 	if len(topics) != 0 {
@@ -290,9 +290,10 @@ func TestWorkerContractRepairNudgePartialRetryAndEvidenceEmission(t *testing.T) 
 		t.Fatalf("expected 1-round repair nudge to emit br-w2 evidence and succeed, got %v", err)
 	}
 
-	digests, dErr := eng.store.ListDigestPacketsPage(DigestListOptions{Limit: 10})
-	if dErr != nil || len(digests.Items) < 2 {
-		t.Fatalf("expected worker to emit triage.research_finding digest packets, got %+v err=%v", digests, dErr)
+	// Worker hands finding directly to Stage 3 -> br-w2 updated on Briefing board (no synthetic Digest bounce).
+	brW2, gErr := eng.store.GetBriefingItem("br-w2")
+	if gErr != nil || brW2 == nil || brW2.Headline == "" || brW2.WorkerStatus != WorkerStatusIdle {
+		t.Fatalf("expected worker to update br-w2 directly via Stage 3, got %+v err=%v", brW2, gErr)
 	}
 }
 
@@ -622,8 +623,8 @@ func TestBriefingRecheckAutoPolicyNarrowingAndIntentSummary(t *testing.T) {
 	var payload map[string]any
 	_ = json.Unmarshal([]byte(claimed.PayloadJSON), &payload)
 	spec := ParseInboxWorkerSpec(*claimed, payload)
-	if spec.ApprovalPolicy != ApprovalPolicyAuto {
-		t.Fatalf("expected approval_policy=%q, got %q", ApprovalPolicyAuto, spec.ApprovalPolicy)
+	if spec.ApprovalPolicy != ApprovalPolicyReadOnly {
+		t.Fatalf("expected untrusted recheck approval_policy=%q, got %q", ApprovalPolicyReadOnly, spec.ApprovalPolicy)
 	}
 	if spec.Visibility != WorkerVisibilitySilent || spec.RequiredTool != reportTriageEvidenceToolName {
 		t.Fatalf("unexpected silent contract spec: %+v", spec)
@@ -874,15 +875,9 @@ func TestWorkerTruncatedToolCallSanitizedOnRetry(t *testing.T) {
 		t.Fatalf("expected retry after truncation to succeed, got %v", err)
 	}
 
-	digests, err := eng.store.ListDigestPacketsPage(DigestListOptions{Limit: 10})
-	if err != nil || len(digests.Items) == 0 {
-		t.Fatalf("expected triage.research_finding packet, got %+v err=%v", digests, err)
-	}
-	if digests.Items[0].TraceKey != canonicalTrace {
-		t.Fatalf("expected canonical trace_key %q, got %q", canonicalTrace, digests.Items[0].TraceKey)
-	}
-	if len(digests.Items[0].RawEvents) == 0 || digests.Items[0].RawEvents[0].EventType != "triage.research_finding" {
-		t.Fatalf("expected triage.research_finding raw event, got %+v", digests.Items[0].RawEvents)
+	brRetry, err := eng.store.GetBriefingItem("br-trunc")
+	if err != nil || brRetry == nil || brRetry.TraceKey != canonicalTrace || brRetry.WorkerStatus != WorkerStatusIdle {
+		t.Fatalf("expected direct Stage 3 update for %q after truncation retry, got %+v err=%v", canonicalTrace, brRetry, err)
 	}
 }
 
@@ -950,7 +945,7 @@ func TestSilentTriageWorkerSuppressesChatStreamEventsAndMismatchedRunID(t *testi
 		Subject:   "acme/app",
 		Headline:  "PR #42 needs check",
 		Severity:  "info",
-		State:     BriefingStateInvestigating,
+		State:     BriefingStateActive,
 		Urgency:   "action",
 		Trusted:   true,
 		CreatedAt: nowISO,
@@ -963,7 +958,7 @@ func TestSilentTriageWorkerSuppressesChatStreamEventsAndMismatchedRunID(t *testi
 	if err != nil || len(items) != 1 {
 		t.Fatalf("expected 1 live item, got %+v err=%v", items, err)
 	}
-	jobID, err := eng.EnqueueBriefingWorkerJob(t.Context(), items, briefingSynthesizeSource, "triage_research")
+	jobID, err := eng.EnqueueBriefingWorkerJob(t.Context(), items, briefingRecheckSource, "triage_research")
 	if err != nil || jobID <= 0 {
 		t.Fatalf("EnqueueBriefingWorkerJob failed: id=%d err=%v", jobID, err)
 	}
@@ -1016,7 +1011,7 @@ func TestSilentTriageWorkerSuppressesChatStreamEventsAndMismatchedRunID(t *testi
 		t.Fatalf("expected start/end RunID=%q, got start=%q end=%q", wantRunID, gotStart.RunID, gotEnd.RunID)
 	}
 	startRun, ok := gotStart.Data.(ActiveRun)
-	if !ok || startRun.Visibility != WorkerVisibilitySilent || startRun.TriggerSource != briefingSynthesizeSource {
+	if !ok || startRun.Visibility != WorkerVisibilitySilent || startRun.TriggerSource != briefingRecheckSource {
 		t.Fatalf("unexpected run.started data: %#v", gotStart.Data)
 	}
 	endData, _ := gotEnd.Data.(map[string]any)

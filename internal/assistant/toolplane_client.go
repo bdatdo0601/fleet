@@ -122,6 +122,15 @@ func (c *ToolPlaneClient) SearchTools(ctx context.Context, channelID, trustTier,
 
 // CallTool invokes a Tool Plane tool through Cedar + Jev + unified approvals.
 func (c *ToolPlaneClient) CallTool(ctx context.Context, channelID, topicID, runID, trustTier, tool string, args map[string]any) (any, error) {
+	return c.callToolWithMode(ctx, channelID, topicID, runID, trustTier, tool, args, false)
+}
+
+// CallToolAutonomous invokes a Tool Plane tool with no_ask=true so DecisionAsk fails closed without creating an approval.
+func (c *ToolPlaneClient) CallToolAutonomous(ctx context.Context, channelID, topicID, runID, trustTier, tool string, args map[string]any) (any, error) {
+	return c.callToolWithMode(ctx, channelID, topicID, runID, trustTier, tool, args, true)
+}
+
+func (c *ToolPlaneClient) callToolWithMode(ctx context.Context, channelID, topicID, runID, trustTier, tool string, args map[string]any, noAsk bool) (any, error) {
 	var resp struct {
 		Result any `json:"result"`
 	}
@@ -136,6 +145,7 @@ func (c *ToolPlaneClient) CallTool(ctx context.Context, channelID, topicID, runI
 		},
 		"tool":      tool,
 		"arguments": args,
+		"no_ask":    noAsk,
 	}, &resp)
 	return resp.Result, err
 }

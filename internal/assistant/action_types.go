@@ -18,6 +18,7 @@ const (
 	ActionTargetMCP        = "mcp"
 	ActionTargetCustomTool = "custom_tool"
 	ActionTargetHTTP       = "http"
+	ActionTargetToolPlane  = "toolplane"
 
 	ActionPolicyAuto    = "auto"
 	ActionPolicyConfirm = "confirm"
@@ -76,6 +77,8 @@ type ActionPrepareRequest struct {
 	Content        string         `json:"content"`
 	Args           map[string]any `json:"args,omitempty"`
 	Timezone       string         `json:"timezone,omitempty"`
+	BriefingID     string         `json:"briefing_id,omitempty"`
+	ForceConfirm   bool           `json:"force_confirm,omitempty"`
 }
 
 // ActionPrepareResponse returns extracted parameters, missing fields, and the hydrated A2UI form.
@@ -106,6 +109,9 @@ type ActionExecuteRequest struct {
 	SkipExtract    bool           `json:"skip_extract,omitempty"`
 	Confirmed      bool           `json:"confirmed,omitempty"`
 	Timezone       string         `json:"timezone,omitempty"`
+	BriefingID     string         `json:"briefing_id,omitempty"`
+	ForceConfirm   bool           `json:"force_confirm,omitempty"`
+	Autonomous     bool           `json:"-"`
 }
 
 // ActionExecuteResponse reports execution status or missing/confirmation UI fallback.

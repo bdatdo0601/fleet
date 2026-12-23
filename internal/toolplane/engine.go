@@ -543,7 +543,17 @@ func (svc *Service) Simulate(p Principal, toolID string, args, targetDev map[str
 }
 
 // CallTool enforces Cedar + Jev, handles HITL approvals, executes the tool, and records audit logs.
+// CallToolOptions configures non-interactive execution behavior on CallToolWithOptions.
+type CallToolOptions struct {
+	NoAsk bool
+}
+
 func (svc *Service) CallTool(ctx context.Context, p Principal, toolID string, args map[string]any) (any, error) {
+	return svc.CallToolWithOptions(ctx, p, toolID, args, CallToolOptions{})
+}
+
+// CallToolWithOptions evaluates Cedar/Jev gates and executes toolID, rejecting DecisionAsk without creating an Approval when opts.NoAsk is true.
+func (svc *Service) CallToolWithOptions(ctx context.Context, p Principal, toolID string, args map[string]any, opts CallToolOptions) (any, error) {
 	started := time.Now()
 	svc.mu.RLock()
 	t, ok := svc.tools[strings.TrimSpace(toolID)]
@@ -564,6 +574,10 @@ func (svc *Service) CallTool(ctx context.Context, p Principal, toolID string, ar
 		return nil, newErr(403, "denied", dec.Reason)
 	}
 	if dec.Decision == DecisionAsk {
+		if opts.NoAsk {
+			_ = svc.store.RecordAudit(AuditEntry{PrincipalKind: p.Kind, PrincipalID: p.ID, Device: p.Device, SessionID: p.SessionID, Grant: p.Grant, ToolID: t.ID, Pack: pk.Slug, Decision: DecisionAsk, JevLabel: dec.JevLabel, JevProb: dec.JevProb, DurationMs: time.Since(started).Milliseconds(), Error: "not_auto_allowed"})
+			return nil, newErr(403, "not_auto_allowed", dec.Reason)
+		}
 		argsBytes, _ := json.Marshal(args)
 		apr, err := svc.approvals.Create(Approval{
 			PrincipalKind: p.Kind,

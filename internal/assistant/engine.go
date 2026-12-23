@@ -17,7 +17,7 @@ import (
 
 const (
 	maxToolRounds                  = 1000
-	defaultBackgroundMaxToolRounds = 6
+	defaultBackgroundMaxToolRounds = 12
 	defaultQuietPrepMaxToolRounds  = 4
 	defaultDelegatedMaxToolRounds  = 20
 	maxConcurrentWorkers           = 8

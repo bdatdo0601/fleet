@@ -484,6 +484,9 @@ func (e *Engine) dispatchTool(ctx context.Context, name string, args map[string]
 	if name == reportTriageEvidenceToolName {
 		return e.execReportTriageEvidence(ctx, args, tctx)
 	}
+	if name == executeBriefingActionToolName {
+		return e.execExecuteBriefingActionTool(ctx, args, tctx)
+	}
 	if res, handled, err := e.dispatchRuntimeV2Tool(ctx, name, args, rawArgs, tctx); handled {
 		return res, err
 	}

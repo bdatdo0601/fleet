@@ -73,7 +73,7 @@ func (s *Store) ListPendingSuggestionsForBriefings(briefingIDs []string) (map[st
 		 JOIN assistant_briefing_items b ON b.id = s.target_briefing_id
 		 WHERE s.source_briefing_id IN (`+sqlPlaceholders(len(briefingIDs))+`)
 		   AND s.status = 'pending'
-		   AND b.state IN ('active', 'needs_input', 'watching', 'investigating', 'snoozed')
+		   AND b.state IN ('active', 'needs_input', 'watching', 'snoozed')
 		 ORDER BY s.confidence DESC, s.created_at DESC`,
 		args...,
 	)
@@ -188,19 +188,27 @@ func (s *Store) ListRecentBriefingLinkEvents(limit int) ([]BriefingLinkEvent, er
 	defer func() { _ = rows.Close() }()
 	var out []BriefingLinkEvent
 	for rows.Next() {
-		var ev BriefingLinkEvent
-		var peersJSON, keysJSON string
-		if sErr := rows.Scan(
-			&ev.ID, &ev.EventKind, &ev.BriefingID, &ev.TargetBriefingID, &ev.TrackID, &ev.DigestID,
-			&ev.TrackKind, &peersJSON, &ev.LinkSource, &ev.JevProb, &ev.JevMargin,
-			&keysJSON, &ev.Repo, &ev.ChannelID, &ev.Reason, &ev.CreatedAt,
-		); sErr == nil {
-			_ = json.Unmarshal([]byte(peersJSON), &ev.PeerTrackKinds)
-			_ = json.Unmarshal([]byte(keysJSON), &ev.MatchedKeys)
+		ev, sErr := scanBriefingLinkEvent(rows)
+		if sErr == nil {
 			out = append(out, ev)
 		}
 	}
 	return out, rows.Err()
+}
+
+func scanBriefingLinkEvent(rows rowScanner) (BriefingLinkEvent, error) {
+	var ev BriefingLinkEvent
+	var peersJSON, keysJSON string
+	if sErr := rows.Scan(
+		&ev.ID, &ev.EventKind, &ev.BriefingID, &ev.TargetBriefingID, &ev.TrackID, &ev.DigestID,
+		&ev.TrackKind, &peersJSON, &ev.LinkSource, &ev.JevProb, &ev.JevMargin,
+		&keysJSON, &ev.Repo, &ev.ChannelID, &ev.Reason, &ev.CreatedAt,
+	); sErr != nil {
+		return BriefingLinkEvent{}, sErr
+	}
+	_ = json.Unmarshal([]byte(peersJSON), &ev.PeerTrackKinds)
+	_ = json.Unmarshal([]byte(keysJSON), &ev.MatchedKeys)
+	return ev, nil
 }
 
 // ListRecentGroupingLessons formats bounded user split/merge feedback lessons for prompt visibility.

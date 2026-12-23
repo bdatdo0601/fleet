@@ -103,6 +103,10 @@ func TestSinglePassTriagePrioritizesAllPackets(t *testing.T) {
 				DigestID string `json:"digest_id"`
 				Subject  string `json:"subject"`
 			} `json:"packets"`
+			Items []struct {
+				DigestID string `json:"digest_id"`
+				Subject  string `json:"subject"`
+			} `json:"items"`
 		}
 		for _, m := range req.Messages {
 			if m.Role == "user" {
@@ -111,32 +115,42 @@ func TestSinglePassTriagePrioritizesAllPackets(t *testing.T) {
 		}
 		mu.Lock()
 		chatUsedModels = append(chatUsedModels, req.Model)
-		decs := make([]map[string]any, 0, len(payload.Packets))
-		for _, p := range payload.Packets {
-			chatSeenCards = append(chatSeenCards, p.DigestID)
-			if strings.Contains(p.Subject, "noise") {
-				decs = append(decs, map[string]any{"digest_id": p.DigestID, "action": "noise"})
-				continue
+		var raw []byte
+		if len(payload.Packets) > 0 {
+			routes := make([]map[string]any, 0, len(payload.Packets))
+			for _, p := range payload.Packets {
+				chatSeenCards = append(chatSeenCards, p.DigestID)
+				routes = append(routes, map[string]any{
+					"digest_id": p.DigestID,
+					"route":     triageRouteSynthesize,
+					"channel":   "work",
+				})
 			}
-			score := 55
-			if strings.Contains(p.Subject, "#9") {
-				score = 90
+			raw, _ = json.Marshal(map[string]any{"routes": routes})
+		} else {
+			cards := make([]map[string]any, 0, len(payload.Items))
+			for _, p := range payload.Items {
+				score := 55
+				if strings.Contains(p.Subject, "#9") {
+					score = 90
+				}
+				urg, notify := "action", "notify"
+				if strings.Contains(p.Subject, "noise") {
+					urg, score, notify = "low", 10, "silent"
+				}
+				cards = append(cards, map[string]any{
+					"digest_id":      p.DigestID,
+					"notify_mode":    notify,
+					"priority_score": score,
+					"urgency":        urg,
+					"headline":       "Action needed for " + p.Subject,
+					"summary":        "Concrete summary for " + p.Subject,
+					"live_status":    "Needs decision",
+				})
 			}
-			decs = append(decs, map[string]any{
-				"digest_id":        p.DigestID,
-				"action":           "create_briefing",
-				"notify_mode":      "notify",
-				"priority_score":   score,
-				"channel":          "work",
-				"urgency":          "action",
-				"headline":         "Action needed for " + p.Subject,
-				"summary":          "Concrete summary for " + p.Subject,
-				"suggested_action": "Respond to " + p.Subject,
-				"live_status":      "Needs decision",
-			})
+			raw, _ = json.Marshal(map[string]any{"cards": cards})
 		}
 		mu.Unlock()
-		raw, _ := json.Marshal(map[string]any{"decisions": decs})
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": string(raw)}}},
 		})
@@ -174,7 +188,7 @@ func TestSinglePassTriagePrioritizesAllPackets(t *testing.T) {
 	gotSeen := append([]string(nil), chatSeenCards...)
 	gotModels := append([]string(nil), chatUsedModels...)
 	mu.Unlock()
-	if len(gotSeen) != 4 || len(gotModels) != 1 || gotModels[0] != DefaultTriageModel {
+	if len(gotSeen) != 4 || len(gotModels) < 1 || gotModels[0] != DefaultTriageModel {
 		t.Fatalf("expected single-pass triage over 4 packets using %q, seen=%v models=%v", DefaultTriageModel, gotSeen, gotModels)
 	}
 
@@ -224,42 +238,56 @@ func TestTriageUpdateIntoActiveBriefingAndSemanticAutoClear(t *testing.T) {
 				DigestID string `json:"digest_id"`
 				Subject  string `json:"subject"`
 			} `json:"packets"`
+			Items []struct {
+				DigestID string `json:"digest_id"`
+				Subject  string `json:"subject"`
+			} `json:"items"`
 		}
 		for _, m := range req.Messages {
 			if m.Role == "user" {
 				_ = json.Unmarshal([]byte(m.Content), &payload)
 			}
 		}
-		decs := make([]map[string]any, 0, len(payload.Packets))
-		for _, p := range payload.Packets {
-			if p.Subject == "github:org/repo#42" {
-				decs = append(decs, map[string]any{
+		var raw []byte
+		if len(payload.Packets) > 0 {
+			routes := make([]map[string]any, 0, len(payload.Packets))
+			for _, p := range payload.Packets {
+				if p.Subject == "github:org/repo#42" {
+					routes = append(routes, map[string]any{
+						"digest_id":          p.DigestID,
+						"route":              triageRouteSynthesize,
+						"target_briefing_id": "br-act-merge",
+						"channel":            "work",
+					})
+				} else {
+					routes = append(routes, map[string]any{
+						"digest_id":          p.DigestID,
+						"route":              triageRouteResolve,
+						"target_briefing_id": "br-act-clear",
+						"resolution_reason":  "Staging deploy finished and smoke suite passed",
+						"channel":            "work",
+					})
+				}
+			}
+			raw, _ = json.Marshal(map[string]any{"routes": routes})
+		} else {
+			cards := make([]map[string]any, 0, len(payload.Items))
+			for _, p := range payload.Items {
+				cards = append(cards, map[string]any{
 					"digest_id":          p.DigestID,
-					"action":             "update_briefing",
 					"notify_mode":        "notify",
-					"target_briefing_id": "br-act-merge",
-					"channel":            "work",
 					"urgency":            "action",
 					"headline":           "PR #42 CI failed on web-lint after rebase",
 					"summary":            "Latest commit pushed fixes but Biome flagged formatting.",
-					"suggested_action":   "Run make fmt and push",
 					"live_status":        "CI failed",
 					"priority_score":     82,
 					"facts":              []string{"Biome check failed after rebase"},
 					"watch_condition":    "PR #42 CI passes",
 					"next_check_minutes": 20,
 				})
-			} else {
-				decs = append(decs, map[string]any{
-					"digest_id":          p.DigestID,
-					"action":             "resolve_briefing",
-					"target_briefing_id": "br-act-clear",
-					"resolution_reason":  "Staging deploy finished and smoke suite passed",
-					"channel":            "work",
-				})
 			}
+			raw, _ = json.Marshal(map[string]any{"cards": cards})
 		}
-		raw, _ := json.Marshal(map[string]any{"decisions": decs})
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": string(raw)}}},
 		})
@@ -310,7 +338,6 @@ func TestTriageUpdateIntoActiveBriefingAndSemanticAutoClear(t *testing.T) {
 	if merged.Headline != "PR #42 CI failed on web-lint after rebase" ||
 		merged.LiveStatus != "CI failed" ||
 		merged.WatchCondition != "PR #42 CI passes" ||
-		merged.SuggestedAction != "Run make fmt and push" ||
 		merged.PriorityScore != 82 ||
 		merged.DigestCount != 1 {
 		t.Fatalf("expected in-place merged briefing update + linked digest, got %+v", merged)
@@ -348,34 +375,44 @@ func TestResearchBriefingActionAndSchedulerDrivenRecurringWatch(t *testing.T) {
 			Packets []struct {
 				DigestID string `json:"digest_id"`
 			} `json:"packets"`
+			Items []struct {
+				DigestID string `json:"digest_id"`
+			} `json:"items"`
 		}
 		for _, m := range req.Messages {
 			if m.Role == "user" {
 				_ = json.Unmarshal([]byte(m.Content), &payload)
 			}
 		}
-		if len(payload.Packets) == 0 {
+		if len(payload.Packets) == 0 && len(payload.Items) == 0 {
 			http.Error(w, "missing packets", http.StatusBadRequest)
 			return
 		}
-		raw, _ := json.Marshal(map[string]any{
-			"decisions": []map[string]any{
-				{
-					"digest_id":          payload.Packets[0].DigestID,
-					"action":             "research_briefing",
+		var raw []byte
+		if len(payload.Packets) > 0 {
+			raw, _ = json.Marshal(map[string]any{
+				"routes": []map[string]any{{
+					"digest_id":   payload.Packets[0].DigestID,
+					"route":       triageRouteEnrichDigest,
+					"channel":     "work",
+					"worker_goal": "Check PR #55 checks and approvals in Slack & CI",
+				}},
+			})
+		} else {
+			raw, _ = json.Marshal(map[string]any{
+				"cards": []map[string]any{{
+					"digest_id":          payload.Items[0].DigestID,
 					"notify_mode":        "silent",
-					"channel":            "work",
 					"urgency":            "action",
 					"headline":           "Checking deploy PR status in Slack & CI",
 					"summary":            "Gathering recent replies before interrupting.",
-					"suggested_action":   "Review findings once research finishes",
 					"live_status":        "Researching…",
 					"priority_score":     58,
 					"watch_condition":    "PR #55 checks green and approved",
 					"next_check_minutes": 30,
-				},
-			},
-		})
+				}},
+			})
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": string(raw)}}},
 		})
@@ -399,15 +436,15 @@ func TestResearchBriefingActionAndSchedulerDrivenRecurringWatch(t *testing.T) {
 	}
 
 	t0 := time.Now().UTC().Truncate(time.Second)
-	_ = seedCollectingDigestPacket(t, eng, "slack:C9:t1", "work", "slack", "warn", "Deploy question in #ops", "Wait for CI + Alice", 31, t0.Add(-10*time.Second))
+	_ = seedCollectingDigestPacket(t, eng, "slack:C9:t1", "work", "slack", "error", "Deploy question in #ops", "Wait for CI + Alice", 31, t0.Add(-10*time.Second))
 
 	st := eng.RunTriageSweep(t.Context(), t0, TriageSweepOptions{Mode: "sweep", Force: true})
 	if st.DirectNotifiedCount != 1 {
-		t.Fatalf("expected research_briefing to surface 1 investigating briefing, got %+v", st)
+		t.Fatalf("expected urgent enrich_digest to surface 1 briefing + worker overlay, got %+v", st)
 	}
 
 	live, _ := eng.store.ListLiveBriefingItems("")
-	if len(live) != 1 || live[0].State != BriefingStateInvestigating || live[0].WatchMaxChecks != 2 {
+	if len(live) != 1 || live[0].State != BriefingStateWatching || live[0].WorkerStatus != WorkerStatusQueued || live[0].WatchMaxChecks != 2 {
 		t.Fatalf("unexpected research_briefing item state: %+v", live)
 	}
 	br := live[0]
@@ -419,13 +456,13 @@ func TestResearchBriefingActionAndSchedulerDrivenRecurringWatch(t *testing.T) {
 	}
 	var synthEv *InboxEvent
 	for i := range inboxItems {
-		if inboxItems[i].Source == briefingSynthesizeSource {
+		if inboxItems[i].Source == briefingRecheckSource {
 			synthEv = &inboxItems[i]
 			break
 		}
 	}
 	if synthEv == nil || synthEv.ModelOverride != DefaultTriageResearchModel {
-		t.Fatalf("expected silent briefing_synthesize worker job with model=%q, got %+v", DefaultTriageResearchModel, inboxItems)
+		t.Fatalf("expected silent briefing_recheck worker job with model=%q, got %+v", DefaultTriageResearchModel, inboxItems)
 	}
 	_ = eng.store.FinishInbox(synthEv.ID, "done", "")
 
@@ -447,9 +484,9 @@ func TestResearchBriefingActionAndSchedulerDrivenRecurringWatch(t *testing.T) {
 	if m := res.(map[string]any); m["ok"] != true {
 		t.Fatalf("unexpected execReportTriageEvidence result: %+v", res)
 	}
-	pkts, _ := eng.store.ListDigestPacketsPage(DigestListOptions{Limit: 10})
-	if len(pkts.Items) < 2 {
-		t.Fatalf("expected triage.research_finding Digest emitted by worker, got %+v", pkts.Items)
+	brAfter, gErr := eng.store.GetBriefingItem(br.ID)
+	if gErr != nil || brAfter == nil || brAfter.Headline != "PR #55 failed integration test" {
+		t.Fatalf("expected br updated directly by applyWorkerFindingToStage3, got %+v err=%v", brAfter, gErr)
 	}
 
 	// Scheduler tick past next_check_at (50m later) triggers briefing_recheck up to watch_max_checks.

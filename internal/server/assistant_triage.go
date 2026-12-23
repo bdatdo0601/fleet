@@ -22,6 +22,7 @@ func registerAssistantTriageAndRuleRoutes(
 			Action        string `json:"action"`
 			ChannelID     string `json:"channel_id"`
 			Note          string `json:"note"`
+			Prompt        string `json:"prompt"`
 			MessageID     int64  `json:"message_id"`
 			Hours         *int   `json:"hours"`
 			SnoozeHours   int    `json:"snooze_hours"`
@@ -50,6 +51,7 @@ func registerAssistantTriageAndRuleRoutes(
 			Action:        req.Action,
 			ChannelID:     req.ChannelID,
 			Note:          req.Note,
+			Prompt:        req.Prompt,
 			MessageID:     req.MessageID,
 			Hours:         hours,
 			Scope:         req.Scope,
@@ -250,6 +252,22 @@ func registerTriageDigestsAndLogRoutes(
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "digest": pkt})
 		return nil
 	}))
+	mux.HandleFunc("GET /v1/assistant/triage/digests/{id}/trace", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		trace, err := eng.GetDigestTrace(r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, trace)
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/triage/digests/{id}/promote", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		brief, err := eng.PromoteDigestToBriefing(r.Context(), r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "briefing": brief})
+		return nil
+	}))
 	mux.HandleFunc("GET /v1/assistant/triage/prompt-preview", route(true, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
 		writeJSON(w, http.StatusOK, eng.GetTriageSystemPromptPreview())
 		return nil
@@ -314,6 +332,22 @@ func registerAssistantBriefingRoutes(
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"digests": links})
+		return nil
+	}))
+	mux.HandleFunc("GET /v1/assistant/briefing/{id}/trace", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		trace, err := eng.GetBriefingTrace(r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, trace)
+		return nil
+	}))
+	mux.HandleFunc("POST /v1/assistant/briefing/{id}/recheck", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		jobID, err := eng.RecheckBriefingNow(r.Context(), r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job_id": jobID})
 		return nil
 	}))
 	mux.HandleFunc("POST /v1/assistant/briefing/clear", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {

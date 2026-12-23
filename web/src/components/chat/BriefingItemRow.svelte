@@ -28,6 +28,7 @@
   import BriefingLinkGroups from "./BriefingLinkGroups.svelte";
   import BriefingRankModal from "./BriefingRankModal.svelte";
   import BriefingRollingItems from "./BriefingRollingItems.svelte";
+  import BriefingSuggestedActions from "./BriefingSuggestedActions.svelte";
   import BriefingTimeline from "./BriefingTimeline.svelte";
   import BriefingTracksSection from "./BriefingTracksSection.svelte";
 
@@ -52,6 +53,7 @@
         itemText?: string;
         itemUrl?: string;
         itemTitle?: string;
+        prompt?: string;
       },
     ) => Promise<void> | void;
   }
@@ -145,11 +147,21 @@
     );
   });
 
-  const showTopAction = $derived(isNeedsInput || (isActionItem && Boolean(item.suggested_action)));
+  const workerActive = $derived(
+    item.worker_status === "queued" || item.worker_status === "running",
+  );
+
+  const structuredActions = $derived(item.suggested_actions ?? []);
+  const actionsTaken = $derived(item.actions_taken ?? []);
+  const hasStructuredActions = $derived(structuredActions.length > 0);
+
+  const showTopAction = $derived(
+    !hasStructuredActions && (isNeedsInput || (isActionItem && Boolean(item.suggested_action))),
+  );
 
   const showBottomNextStep = $derived(
     Boolean(
-      !showTopAction &&
+      !(hasStructuredActions || showTopAction) &&
         item.suggested_action &&
         !(showFullSummary && textOverlaps(item.suggested_action, item.summary, 0.75)),
     ),
@@ -189,9 +201,14 @@
     menuOpen = false;
   }
 
-  function openFullText() {
+  function openFullText(initialTab: "details" | "trace" = "details") {
     closeMenu();
-    appStore.openModal("Briefing", BriefingFullTextModal, { item, timestamp }, { wide: true });
+    appStore.openModal(
+      initialTab === "trace" ? "Briefing Trace" : "Briefing",
+      BriefingFullTextModal,
+      { item, timestamp, initialTab },
+      { wide: true },
+    );
   }
 
   function dropLink(link: ExternalLink, fullLabel: string) {
@@ -280,6 +297,21 @@
           {line}
         </span>
         <span id={statsId} class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-[11px] leading-[1.35] tabular-nums text-text-soft empty:hidden">
+          {#if workerActive}
+            <Badge
+              text={item.worker_step ? `Working: ${item.worker_step}` : "Working…"}
+              variant="info"
+            />
+          {:else if item.worker_status === "failed"}
+            <Badge text="Worker failed" variant="danger" />
+          {/if}
+          {#if actionsTaken.length > 0}
+            <Badge
+              text={`Auto-acted (${actionsTaken.length})`}
+              variant="ok"
+              title={actionsTaken.map((a) => `${a.label}: ${a.summary || a.status}`).join("\n")}
+            />
+          {/if}
           {#if item.live_status}
             <span class="text-text-muted wrap-anywhere" title={item.watch_condition || item.live_status}>{item.live_status}</span>
           {/if}
@@ -387,6 +419,30 @@
         </div>
       {/if}
 
+      {#if hasStructuredActions}
+        <BriefingSuggestedActions
+          {item}
+          actions={structuredActions}
+          {busy}
+          onInvestigate={(prompt) => onAction(item, "investigate", { prompt })}
+          onChanged={onRefreshBoard}
+        />
+      {/if}
+
+      {#if actionsTaken.length > 0}
+        <div class="rounded-[6px] border border-border-subtle bg-surface-alt/40 px-2 py-1 flex flex-col gap-0.5 text-[11px]">
+          {#each actionsTaken as act, idx (`${idx}:${act.label}`)}
+            <div class="flex flex-wrap items-center gap-1.5">
+              <Badge text={act.status === "ok" ? "Done" : act.status} variant={act.status === "ok" ? "ok" : "warn"} />
+              <span class="font-medium text-text">{act.label}</span>
+              {#if act.summary}
+                <span class="text-text-muted wrap-anywhere">{act.summary}</span>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
+
       {#if showBottomNextStep}
         <div class="text-[11px] text-text-soft wrap-anywhere break-words">
           Next: <span class="text-text">{item.suggested_action}</span>
@@ -474,8 +530,12 @@
           </button>
         {/if}
 
-        <button type="button" class="btn px-2 py-[2px] text-[11px]" onclick={openFullText}>
+        <button type="button" class="btn px-2 py-[2px] text-[11px]" onclick={() => openFullText("details")}>
           Full text
+        </button>
+
+        <button type="button" class="btn px-2 py-[2px] text-[11px]" onclick={() => openFullText("trace")}>
+          Trace
         </button>
 
         <button
