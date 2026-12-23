@@ -79,7 +79,7 @@ func TestGCloudExpiryAndAuthPresetFlow(t *testing.T) {
 	}
 	_ = db.Close()
 
-	gotExp, rem, ok := CheckGCloudTokenExpiry(home, now)
+	_, gotExp, rem, ok := checkGCloudActiveTokenExpiry(home, now)
 	if !ok || !gotExp.Equal(exp) || rem != 15*time.Minute {
 		t.Fatalf("unexpected gcloud expiry: exp=%v rem=%v ok=%v", gotExp, rem, ok)
 	}
@@ -116,8 +116,15 @@ func TestGCloudExpiryAndAuthPresetFlow(t *testing.T) {
 		},
 	})
 
+	// Active cached access token (+15m) must NOT alert or invoke gcloud print-access-token.
 	mgr.CheckOnce(now)
-	mgr.CheckOnce(now) // deduped
+	mu.Lock()
+	evCount := len(events)
+	cmdCount := len(cmds)
+	mu.Unlock()
+	if evCount != 0 || cmdCount != 0 {
+		t.Fatalf("expected no events or probes for valid cached token, got events=%d cmds=%d", evCount, cmdCount)
+	}
 
 	ticket, err := auth.SignAuthPresetTicket(priv, auth.AuthPresetTicket{
 		ID: "p1", TargetDevice: "mbpppf2", CallerDevice: "phone", CallerSub: "dat",
@@ -139,13 +146,174 @@ func TestGCloudExpiryAndAuthPresetFlow(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(events) != 3 {
-		t.Fatalf("expected 3 events (expiring, url_ready, completed), got %+v", events)
+	if len(events) != 2 {
+		t.Fatalf("expected 2 events (url_ready, completed), got %+v", events)
 	}
-	if events[0].Status != "expiring" || events[1].Status != "url_ready" || events[2].Status != "completed" {
+	if events[0].Status != "url_ready" || events[1].Status != "completed" {
 		t.Fatalf("unexpected event sequence: %+v", events)
 	}
-	if !strings.HasPrefix(events[1].AuthURL, "https://accounts.google.com/") {
-		t.Fatalf("unexpected auth url: %q", events[1].AuthURL)
+	if !strings.HasPrefix(events[0].AuthURL, "https://accounts.google.com/") {
+		t.Fatalf("unexpected auth url: %q", events[0].AuthURL)
 	}
+}
+
+func writeTestGCloudDB(t *testing.T, home string, rows map[string]time.Time) {
+	t.Helper()
+	gcloudDir := filepath.Join(home, ".config", "gcloud")
+	if err := os.MkdirAll(gcloudDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(gcloudDir, "access_tokens.db")
+	_ = os.Remove(dbPath)
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE access_tokens (account_id TEXT, token_expiry TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	for acct, exp := range rows {
+		if _, err := db.Exec(`INSERT INTO access_tokens VALUES (?, ?)`, acct, exp.Format(time.RFC3339)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = db.Close()
+}
+
+func writeTestGCloudConfig(t *testing.T, home, active, account string) {
+	t.Helper()
+	cfgDir := filepath.Join(home, ".config", "gcloud", "configurations")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".config", "gcloud", "active_config"), []byte(active+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body := "[core]\nproject = test-proj\n"
+	if account != "" {
+		body += "account = " + account + "\n"
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config_"+active), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGCloudExpiryProbeBehavior(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("expired access token refreshed cleanly emits nothing", func(t *testing.T) {
+		home := t.TempDir()
+		writeTestGCloudDB(t, home, map[string]time.Time{"me@example.com": now.Add(-5 * time.Minute)})
+		writeTestGCloudConfig(t, home, "default", "me@example.com")
+
+		var events []agents.AuthPresetResultFrame
+		var probes []string
+		mgr := NewAuthPresetManager(AuthPresetOpts{
+			Device:  "mini",
+			HomeDir: home,
+			RunCmdFn: func(_ context.Context, cmd []string) (string, string, int) {
+				probes = append(probes, strings.Join(cmd, " "))
+				return "ya29.secret-live-token", "", 0
+			},
+			EmitResultFn: func(res agents.AuthPresetResultFrame) { events = append(events, res) },
+		})
+
+		mgr.CheckOnce(now)
+		if len(probes) != 1 || probes[0] != "gcloud auth print-access-token --quiet --account=me@example.com" {
+			t.Fatalf("unexpected probe cmds: %v", probes)
+		}
+		if len(events) != 0 {
+			t.Fatalf("expected no events on successful refresh, got %+v", events)
+		}
+	})
+
+	t.Run("transient probe error emits nothing and honors cooldown", func(t *testing.T) {
+		home := t.TempDir()
+		writeTestGCloudDB(t, home, map[string]time.Time{"me@example.com": now.Add(-5 * time.Minute)})
+
+		var events []agents.AuthPresetResultFrame
+		probeCount := 0
+		mgr := NewAuthPresetManager(AuthPresetOpts{
+			Device:  "mini",
+			HomeDir: home,
+			RunCmdFn: func(_ context.Context, _ []string) (string, string, int) {
+				probeCount++
+				return "", "temporary network timeout contacting oauth2.googleapis.com", 1
+			},
+			EmitResultFn: func(res agents.AuthPresetResultFrame) { events = append(events, res) },
+		})
+
+		mgr.CheckOnce(now)
+		mgr.CheckOnce(now.Add(5 * time.Minute)) // within 15m cooldown
+		if probeCount != 1 {
+			t.Fatalf("expected 1 probe within cooldown, got %d", probeCount)
+		}
+		if len(events) != 0 {
+			t.Fatalf("expected no events on transient error, got %+v", events)
+		}
+		mgr.CheckOnce(now.Add(gcloudProbeCooldown + time.Second))
+		if probeCount != 2 {
+			t.Fatalf("expected 2nd probe after cooldown, got %d", probeCount)
+		}
+	})
+
+	t.Run("reauth error emits single expiring event and dedupes", func(t *testing.T) {
+		home := t.TempDir()
+		writeTestGCloudDB(t, home, map[string]time.Time{"me@example.com": now.Add(-5 * time.Minute)})
+
+		var events []agents.AuthPresetResultFrame
+		probeCount := 0
+		mgr := NewAuthPresetManager(AuthPresetOpts{
+			Device:  "mini",
+			HomeDir: home,
+			RunCmdFn: func(_ context.Context, _ []string) (string, string, int) {
+				probeCount++
+				return "", "ERROR: (gcloud.auth.print-access-token) Reauthentication failed. Please run:\n  $ gcloud auth login", 1
+			},
+			EmitResultFn: func(res agents.AuthPresetResultFrame) { events = append(events, res) },
+		})
+
+		mgr.CheckOnce(now)
+		mgr.CheckOnce(now.Add(gcloudProbeCooldown + time.Second)) // deduped by same exp
+		if probeCount != 1 {
+			t.Fatalf("expected dedupe to suppress re-probe for same exp, got %d", probeCount)
+		}
+		if len(events) != 1 || events[0].Status != "expiring" || events[0].Preset != "gcloud" {
+			t.Fatalf("expected 1 expiring event, got %+v", events)
+		}
+		if strings.Contains(events[0].Message, "ERROR:") {
+			t.Fatalf("expected sanitized message without raw stderr, got %q", events[0].Message)
+		}
+	})
+
+	t.Run("active config filters account and skips service accounts", func(t *testing.T) {
+		home := t.TempDir()
+		stale := now.Add(-2 * time.Hour)
+		fresh := now.Add(20 * time.Minute)
+		writeTestGCloudDB(t, home, map[string]time.Time{
+			"old-acct@example.com": stale,
+			"active@example.com":   fresh,
+		})
+		writeTestGCloudConfig(t, home, "work", "active@example.com")
+
+		_, gotExp, rem, ok := checkGCloudActiveTokenExpiry(home, now)
+		if !ok || !gotExp.Equal(fresh) || rem != 20*time.Minute {
+			t.Fatalf("expected active account expiry %v, got exp=%v rem=%v ok=%v", fresh, gotExp, rem, ok)
+		}
+
+		// Service account must be skipped even when expired.
+		sa := "ci-bot@my-proj.iam.gserviceaccount.com"
+		writeTestGCloudDB(t, home, map[string]time.Time{sa: stale})
+		writeTestGCloudConfig(t, home, "work", sa)
+		if _, _, _, ok := checkGCloudActiveTokenExpiry(home, now); ok {
+			t.Fatalf("expected service account to be skipped")
+		}
+
+		// Fallback without active config must also skip service accounts.
+		homeNoCfg := t.TempDir()
+		writeTestGCloudDB(t, homeNoCfg, map[string]time.Time{sa: stale})
+		if _, _, _, ok := checkGCloudActiveTokenExpiry(homeNoCfg, now); ok {
+			t.Fatalf("expected service account to be skipped without active config")
+		}
+	})
 }
