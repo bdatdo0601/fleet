@@ -43,7 +43,7 @@ func TestEventSchemaDLQAndDecisionEnrichmentHTTPRoutes(t *testing.T) {
 	}
 	mux := http.NewServeMux()
 	registerEventRoutes(mux, f, bridge, route)
-	registerAssistantProxyRoutes(mux, bridge, route)
+	registerAssistantProxyRoutes(mux, bridge, false, route)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 

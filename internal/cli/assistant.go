@@ -512,6 +512,7 @@ func cmdAssistantServe(args []string, _ *IO) error {
 	sockPath := fs.String("socket", paths.AssistantSocketPath(runDir), "assistant Unix socket path")
 	sockGroup := fs.String("socket-group", paths.DefaultAssistantGroup, "Unix socket group")
 	rpcSock := fs.String("rpc-socket", paths.FleetRPCSocketPath(runDir), "owner fleet-rpc.sock path")
+	tpSock := fs.String("toolplane-socket", paths.ToolPlaneSocketPath(runDir), "owner toolplane.sock path")
 	rpcTokenPath := fs.String("rpc-token-path", "", "path to assistant rpc.token")
 	rpcToken := fs.String("rpc-token", "", "inline RPC bearer token")
 	quiet := fs.Bool("quiet", false, "suppress startup logs")
@@ -525,13 +526,14 @@ func cmdAssistantServe(args []string, _ *IO) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return server.ServeAssistant(ctx, server.AssistantDaemonOpts{
-		StateRoot:      *stateDir,
-		SocketPath:     *sockPath,
-		SocketGroup:    *sockGroup,
-		FleetRPCSocket: *rpcSock,
-		RPCTokenPath:   *rpcTokenPath,
-		RPCToken:       *rpcToken,
-		Quiet:          *quiet,
+		StateRoot:           *stateDir,
+		SocketPath:          *sockPath,
+		SocketGroup:         *sockGroup,
+		FleetRPCSocket:      *rpcSock,
+		ToolPlaneSocketPath: *tpSock,
+		RPCTokenPath:        *rpcTokenPath,
+		RPCToken:            *rpcToken,
+		Quiet:               *quiet,
 	})
 }
 

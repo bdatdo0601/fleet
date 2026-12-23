@@ -38,13 +38,14 @@ const (
 
 // AssistantDaemonOpts configures the standalone unprivileged assistant daemon (`fleet assistant serve`).
 type AssistantDaemonOpts struct {
-	StateRoot      string
-	SocketPath     string
-	SocketGroup    string
-	FleetRPCSocket string
-	RPCTokenPath   string
-	RPCToken       string
-	Quiet          bool
+	StateRoot           string
+	SocketPath          string
+	SocketGroup         string
+	FleetRPCSocket      string
+	ToolPlaneSocketPath string
+	RPCTokenPath        string
+	RPCToken            string
+	Quiet               bool
 }
 
 const headerAssistantSocketToken = "X-Fleet-Assistant-Token"
@@ -523,6 +524,7 @@ func ServeAssistant(ctx context.Context, opts AssistantDaemonOpts) error {
 	opts.SocketPath = cmp.Or(strings.TrimSpace(opts.SocketPath), paths.AssistantSocketPath(runDir))
 	opts.SocketGroup = cmp.Or(strings.TrimSpace(opts.SocketGroup), paths.DefaultAssistantGroup)
 	opts.FleetRPCSocket = cmp.Or(strings.TrimSpace(opts.FleetRPCSocket), paths.FleetRPCSocketPath(runDir))
+	opts.ToolPlaneSocketPath = cmp.Or(strings.TrimSpace(opts.ToolPlaneSocketPath), paths.ToolPlaneSocketPath(runDir))
 	opts.RPCTokenPath = cmp.Or(strings.TrimSpace(opts.RPCTokenPath), paths.AssistantRPCTokenPath(opts.StateRoot))
 
 	tok := strings.TrimSpace(opts.RPCToken)
@@ -550,6 +552,7 @@ func ServeAssistant(ctx context.Context, opts AssistantDaemonOpts) error {
 	eng.Store().SetInferenceTelemetrySink(telSink)
 	defer stopTelSink()
 	eng.SetUserSpaceMode(true)
+	eng.SetToolPlaneClient(assistant.NewToolPlaneClient(opts.ToolPlaneSocketPath, tok))
 	eng.SetOPReader(assistant.NewRemoteOPReader(rpcClient))
 	eng.SetOPClient(assistant.NewRemoteOPClient(rpcClient))
 	eng.SetPluginLoader(assistant.NewRemotePluginLoader(rpcClient))

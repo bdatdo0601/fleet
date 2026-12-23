@@ -65,6 +65,7 @@ See [Setup & Operations](docs/setup.md) for full prerequisites, OTA release sign
 ## Design Docs
 
 - [Always-On Assistant Design](docs/assistant-design.md) — OS user-space isolation (`fleet-assistant`), System 1/2 routing, Markdown vault skills, native macOS Seatbelt Code Mode, Permissions & Event Trust UI, and proactive ingestion
+- [Fleet Tool Plane Design](docs/tool-plane-design.md) — standalone `internal/toolplane` inside `fleet serve`, Skill Packs across 4 runtimes, Cedar policy & Session Grants, optional Jev risk guard, 1Password + `fltsec_` Fetch Proxy, shared `internal/codemode`, and Manifest v2 plugins
 - [Chat Sessions Drawer Design](docs/chat-sessions-drawer-design.md) — unified `Topics | Sessions` drawer in `#chat` and ACP-shaped session projection/control over `/v1/node/ws`
 - [Durable Turns Design](docs/durable-turns-design.md) — crash-recoverable assistant runs (`assistant_runs` / `assistant_run_steps`), replay policies, and Code Mode approval continuity
 - [Unified Event Filter Stream & Wakeup Queue Design](docs/event-filter-stream-design.md) — two-lane wakeup queue, 4-state digest ledger, trust-isolated batching, and inbox coalescing

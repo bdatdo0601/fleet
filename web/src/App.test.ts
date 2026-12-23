@@ -520,7 +520,15 @@ describe('App shell routing and admin console integration', () => {
       .getAllByRole('link')
       .map((el) => el.getAttribute('href'));
 
-    expect(navLabels).toEqual(['#chat', '#overview', '#agent', '#fleet', '#plugins', '#system']);
+    expect(navLabels).toEqual([
+      '#chat',
+      '#overview',
+      '#agent',
+      '#fleet',
+      '#tools',
+      '#plugins',
+      '#system',
+    ]);
 
     await fireEvent.click(screen.getByRole('tab', { name: 'Observability' }));
     await screen.findByRole('heading', { name: 'Observability' }, { timeout: 5000 });

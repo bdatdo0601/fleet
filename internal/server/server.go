@@ -30,6 +30,7 @@ import (
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
+	"github.com/bdatdo0601/fleet/internal/toolplane"
 )
 
 const (
@@ -343,50 +344,62 @@ type handlerExtras struct {
 	logW           io.Writer
 	pluginStoreMgr *pluginStoreManager
 	rexHub         *RexHub
+	toolPlane      *toolplane.Service
 }
 
 func parseHandlerExtras(extras []any) handlerExtras {
 	var parsed handlerExtras
 	for _, x := range extras {
-		switch v := x.(type) {
-		case *RexHub:
-			if v != nil {
-				parsed.rexHub = v
-			}
-		case *NebulaWatchdog:
-			if v != nil {
-				parsed.watchdog = v
-			}
-		case *tlsdns.Manager:
-			if v != nil {
-				parsed.tlsMgr = v
-			}
-		case *AssistantBridge:
-			if v != nil {
-				parsed.bridge = v
-			}
-		case NodeBundleFunc:
-			if v != nil {
-				parsed.bundleFn = v
-			}
-		case *sync.WaitGroup:
-			if v != nil {
-				parsed.wsWG = v
-			}
-		case io.Writer:
-			if v != nil {
-				parsed.logW = v
-			}
-		case *pluginStoreManager:
-			if v != nil {
-				parsed.pluginStoreMgr = v
-			}
-		}
+		applyHandlerExtra(&parsed, x)
+	}
+	if parsed.bundleFn == nil && parsed.toolPlane != nil {
+		parsed.bundleFn = NodeBundleFromToolPlane(parsed.toolPlane)
 	}
 	if parsed.bundleFn == nil && parsed.bridge != nil {
 		parsed.bundleFn = parsed.bridge.NodeBundle
 	}
 	return parsed
+}
+
+func applyHandlerExtra(parsed *handlerExtras, x any) {
+	switch v := x.(type) {
+	case *RexHub:
+		if v != nil {
+			parsed.rexHub = v
+		}
+	case *NebulaWatchdog:
+		if v != nil {
+			parsed.watchdog = v
+		}
+	case *tlsdns.Manager:
+		if v != nil {
+			parsed.tlsMgr = v
+		}
+	case *AssistantBridge:
+		if v != nil {
+			parsed.bridge = v
+		}
+	case NodeBundleFunc:
+		if v != nil {
+			parsed.bundleFn = v
+		}
+	case *sync.WaitGroup:
+		if v != nil {
+			parsed.wsWG = v
+		}
+	case io.Writer:
+		if v != nil {
+			parsed.logW = v
+		}
+	case *pluginStoreManager:
+		if v != nil {
+			parsed.pluginStoreMgr = v
+		}
+	case *toolplane.Service:
+		if v != nil {
+			parsed.toolPlane = v
+		}
+	}
 }
 
 // NewHandler returns the HTTP handler for the lighthouse API.
@@ -466,9 +479,10 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	}
 	registerNodeWSRoute(mux, fleet, bundleFn, route, wsWG, rexHub)
 	RegisterRexRoutes(mux, fleet, rexHub, route)
-	registerSessionRoutes(mux, fleet, bridge, route)
+	registerSessionRoutes(mux, fleet, bridge, cfg.toolPlane, route)
 	registerMemoryRoutes(mux, fleet, route)
-	registerAssistantProxyRoutes(mux, bridge, route)
+	registerAssistantProxyRoutes(mux, bridge, cfg.toolPlane != nil, route)
+	registerToolPlaneRoutes(mux, fleet, cfg.toolPlane, route)
 	registerPermissionsRoutes(mux, fleet, bridge, route)
 	registerEventRoutes(mux, fleet, bridge, route)
 	registerMachineSampleRoutes(mux, fleet, startedAt, route)
@@ -586,6 +600,11 @@ func Serve(port int, host string) error {
 	if err != nil {
 		return err
 	}
+	tp, tpUDSSrv, err := setupServeToolPlane(fleet)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tp.Close() }()
 
 	listeners, displayAddr, err := openServeListeners(host, port, fleet.TLSEnforced())
 	if err != nil {
@@ -644,7 +663,7 @@ func Serve(port int, host string) error {
 	defer pluginStoreMgr.CloseAll()
 
 	rexHub := NewRexHub(fleet)
-	srv := NewServer(fleet, addr, false, watchdog, tlsMgr, bridge, &wg, pluginStoreMgr, rexHub)
+	srv := NewServer(fleet, addr, false, watchdog, tlsMgr, bridge, &wg, pluginStoreMgr, rexHub, tp)
 	_, _ = fmt.Fprintf(os.Stderr, "fleet serve listening on %s\n", addr)
 
 	startMachineSampler(serveCtx, &wg, fleet, bridge)
@@ -653,6 +672,11 @@ func Serve(port int, host string) error {
 	wg.Go(func() {
 		if rErr := rpcSrv.Start(serveCtx); rErr != nil && !errors.Is(rErr, context.Canceled) {
 			_, _ = fmt.Fprintf(os.Stderr, "fleet-rpc server error: %v\n", rErr)
+		}
+	})
+	wg.Go(func() {
+		if tErr := tpUDSSrv.Start(serveCtx); tErr != nil && !errors.Is(tErr, context.Canceled) {
+			_, _ = fmt.Fprintf(os.Stderr, "toolplane uds error: %v\n", tErr)
 		}
 	})
 
@@ -678,6 +702,31 @@ func Serve(port int, host string) error {
 	}
 
 	return serveMultiUntilCanceled(serveCtx, srv, listeners)
+}
+
+func setupServeToolPlane(fleet *core.Fleet) (*toolplane.Service, *ToolPlaneUDSServer, error) {
+	ownerRPCTok, _ := os.ReadFile(paths.AssistantOwnerRPCTokenPath(fleet.Root))
+	baseURL := ""
+	if dom := detectFleetDomain(fleet); dom != "" {
+		baseURL = "https://" + dom
+	}
+	tp, err := toolplane.Open(toolplane.Opts{
+		StateRoot:   fleet.Root,
+		VaultRoot:   paths.VaultDir(fleet.Root),
+		Memory:      fleet.Memory,
+		Events:      fleet.Events,
+		OPTokenPath: paths.OPServiceAccountTokenPath(fleet.Root),
+		BaseURL:     baseURL,
+		JevGuard:    &toolplane.JevGuard{},
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("open toolplane: %w", err)
+	}
+	tp.SetOnCatalogChanged(func() {
+		pushAllOnlineNodes(context.Background(), fleet, NodeBundleFromToolPlane(tp))
+	})
+	tpUDSSrv := NewToolPlaneUDSServer(tp, paths.ToolPlaneSocketPath(paths.AssistantRunDir()), strings.TrimSpace(string(ownerRPCTok)))
+	return tp, tpUDSSrv, nil
 }
 
 func newServeNebulaWatchdog(fleet *core.Fleet) *NebulaWatchdog {

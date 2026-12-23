@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/codemode"
 )
 
 func effectiveCodeMode(cfg Config, sandboxMode string) string {
@@ -160,7 +162,7 @@ func (e *Engine) execCodeExecTool(ctx context.Context, args map[string]any, rawA
 	if strings.EqualFold(strings.TrimSpace(tctx.SandboxMode), "off") {
 		return nil, newErr("sandbox is disabled for this turn", http.StatusBadRequest)
 	}
-	if e.sandbox == nil {
+	if e.sandbox == nil && e.ToolPlane() == nil {
 		return nil, newErr("sandbox manager unavailable", http.StatusServiceUnavailable)
 	}
 	code := strArg(args, "code")
@@ -171,18 +173,8 @@ func (e *Engine) execCodeExecTool(ctx context.Context, args map[string]any, rawA
 	if err != nil {
 		return nil, err
 	}
-	intentSummary := summarizeCodeExecIntent(lang, code, strArg(args, "reason"), tctx.Source)
-	if isDirectChatSource(tctx.Source) {
-		rule := effectiveHITLRule(tctx.Config.HITL, tctx.ChannelID, "sandbox_exec")
-		if rule == hitlActionDeny || rule == hitlActionAsk {
-			if err := e.checkToolHITL(tctx, "sandbox_exec", "code_exec", intentSummary, cmp.Or(rawArgs, "{}")); err != nil {
-				return nil, err
-			}
-		}
-	} else if !isApprovedReplay(tctx) {
-		if err := e.checkToolHITL(tctx, "sandbox_exec", "code_exec", intentSummary, cmp.Or(rawArgs, "{}")); err != nil {
-			return nil, err
-		}
+	if err := e.checkCodeExecHITL(lang, code, rawArgs, tctx, strArg(args, "reason")); err != nil {
+		return nil, err
 	}
 
 	timeoutSec := intArg(args, "timeout_sec", defaultCodeExecTimeout)
@@ -194,6 +186,11 @@ func (e *Engine) execCodeExecTool(ctx context.Context, args map[string]any, rawA
 		maxT = DefaultSandboxMaxTimeoutSec
 	}
 	timeoutSec = min(timeoutSec, maxT)
+	untrusted := isUntrustedEventTurn(tctx)
+
+	if e.sandbox == nil {
+		return e.execCodeExecViaCodeMode(ctx, lang, code, timeoutSec, untrusted, tctx)
+	}
 
 	tag := randomScriptTag()
 	runnerScript := pythonCodeShimSource
@@ -217,7 +214,6 @@ func (e *Engine) execCodeExecTool(ctx context.Context, args map[string]any, rawA
 	}()
 
 	started := time.Now()
-	untrusted := isUntrustedEventTurn(tctx)
 	req := SandboxExecRequest{
 		Script:          runnerScript,
 		Lang:            lang,
@@ -260,6 +256,46 @@ func (e *Engine) execCodeExecTool(ctx context.Context, args map[string]any, rawA
 	e.commitCodeSessionIfClean(timerCtx, bridge, res.ExitCode, tctx)
 	durMs := time.Since(started).Milliseconds()
 	return e.buildCodeExecResult(tctx, lang, code, res, durMs, bridge, capturedWorkDir, capturedEnv), nil
+}
+
+func (e *Engine) checkCodeExecHITL(lang, code, rawArgs string, tctx *toolExecContext, reason string) error {
+	intentSummary := summarizeCodeExecIntent(lang, code, reason, tctx.Source)
+	if isDirectChatSource(tctx.Source) {
+		rule := effectiveHITLRule(tctx.Config.HITL, tctx.ChannelID, "sandbox_exec")
+		if rule != hitlActionDeny && rule != hitlActionAsk {
+			return nil
+		}
+		return e.checkToolHITL(tctx, "sandbox_exec", "code_exec", intentSummary, cmp.Or(rawArgs, "{}"))
+	}
+	if !isApprovedReplay(tctx) {
+		return e.checkToolHITL(tctx, "sandbox_exec", "code_exec", intentSummary, cmp.Or(rawArgs, "{}"))
+	}
+	return nil
+}
+
+func (e *Engine) execCodeExecViaCodeMode(ctx context.Context, lang, code string, timeoutSec int, untrusted bool, tctx *toolExecContext) (any, error) {
+	cmRes, cmErr := codemode.Execute(ctx, nil, codemode.ExecRequest{
+		Lang:       lang,
+		Code:       code,
+		Offline:    untrusted && !e.effectiveUntrustedAllowNetwork(tctx.Config),
+		Ephemeral:  untrusted,
+		Timeout:    time.Duration(timeoutSec) * time.Second,
+		Dispatcher: e.newCompositeDispatcher(tctx),
+	})
+	if cmErr != nil {
+		return nil, cmErr
+	}
+	return map[string]any{
+		"exit_code":   cmRes.ExitCode,
+		"stdout":      cmRes.Stdout,
+		"stderr":      cmRes.Stderr,
+		"has_result":  cmRes.HasResult,
+		"result":      cmRes.Result,
+		"truncated":   cmRes.Truncated,
+		"tools_used":  cmRes.ToolsUsed,
+		"tool_calls":  cmRes.Calls,
+		"duration_ms": cmRes.DurationMs,
+	}, nil
 }
 
 func (e *Engine) commitCodeSessionIfClean(timerCtx context.Context, bridge *codeToolBridge, exitCode int, tctx *toolExecContext) {

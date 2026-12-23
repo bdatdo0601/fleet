@@ -80,6 +80,8 @@ func normalizeManifest(m Manifest) Manifest {
 		edge := normalizeEdgeConfig(*m.Edge)
 		m.Edge = &edge
 	}
+	m.ToolProvider = normalizeToolProvider(m.ToolProvider, m.Service)
+	m.Packs = normalizePacks(m.Packs, m.Service, m.ToolProvider)
 	if m.MCP != nil {
 		mc := normalizeMCPConfig(*m.MCP)
 		m.MCP = &mc

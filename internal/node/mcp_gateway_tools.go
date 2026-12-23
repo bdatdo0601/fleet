@@ -104,6 +104,8 @@ func (d *Daemon) callGatewayToolCall(ctx context.Context, rawArgs json.RawMessag
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
 		SessionID string          `json:"session_id"`
+		Grant     string          `json:"grant"`
+		WaitSec   int             `json:"wait_sec"`
 	}](rawArgs)
 	if err != nil {
 		return nil, err
@@ -147,8 +149,80 @@ func (d *Daemon) callGatewayToolCall(ctx context.Context, rawArgs json.RawMessag
 				"arguments": parsedArgs,
 			}, 60*time.Second)
 		}
+		if strings.Contains(toolName, ".") {
+			parsedArgs := map[string]any{}
+			if len(argsRaw) > 0 && string(bytes.TrimSpace(argsRaw)) != "null" {
+				if err := json.Unmarshal(argsRaw, &parsedArgs); err != nil {
+					return nil, err
+				}
+			}
+			return d.callGatewayAPI(ctx, http.MethodPost, "/v1/tools/call", map[string]any{
+				"tool":       toolName,
+				"arguments":  parsedArgs,
+				"session_id": a.SessionID,
+				"grant":      a.Grant,
+				"wait_sec":   a.WaitSec,
+			}, 90*time.Second)
+		}
 		return nil, fmt.Errorf("unknown extended tool %q", toolName)
 	}
+}
+
+func (d *Daemon) callGatewayToolsDescribe(ctx context.Context, rawArgs json.RawMessage) (any, error) {
+	a, err := decodeMCPArgs[struct {
+		IDs       []string `json:"ids"`
+		SessionID string   `json:"session_id"`
+		Grant     string   `json:"grant"`
+	}](rawArgs)
+	if err != nil {
+		return nil, err
+	}
+	return d.callGatewayAPI(ctx, http.MethodPost, "/v1/tools/describe", map[string]any{
+		"ids":        a.IDs,
+		"session_id": a.SessionID,
+		"grant":      a.Grant,
+	}, 30*time.Second)
+}
+
+func (d *Daemon) callGatewayCodeExec(ctx context.Context, rawArgs json.RawMessage) (any, error) {
+	a, err := decodeMCPArgs[struct {
+		Lang       string `json:"lang"`
+		Code       string `json:"code"`
+		TimeoutSec int    `json:"timeout_sec"`
+		SessionID  string `json:"session_id"`
+		Grant      string `json:"grant"`
+	}](rawArgs)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(a.Code) == "" {
+		return nil, errors.New("code is required")
+	}
+	return d.callGatewayAPI(ctx, http.MethodPost, "/v1/tools/exec", map[string]any{
+		"lang":        a.Lang,
+		"code":        a.Code,
+		"timeout_sec": a.TimeoutSec,
+		"session_id":  a.SessionID,
+		"grant":       a.Grant,
+	}, 120*time.Second)
+}
+
+func (d *Daemon) callGatewayToolResume(ctx context.Context, rawArgs json.RawMessage) (any, error) {
+	a, err := decodeMCPArgs[struct {
+		RequestID string `json:"request_id"`
+		SessionID string `json:"session_id"`
+		Grant     string `json:"grant"`
+	}](rawArgs)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(a.RequestID) == "" {
+		return nil, errors.New("request_id is required")
+	}
+	return d.callGatewayAPI(ctx, http.MethodPost, "/v1/tools/resume/"+url.PathEscape(a.RequestID), map[string]any{
+		"session_id": a.SessionID,
+		"grant":      a.Grant,
+	}, 60*time.Second)
 }
 
 func (d *Daemon) callGatewayPersonalTool(ctx context.Context, toolName string, _ json.RawMessage) (any, error) {

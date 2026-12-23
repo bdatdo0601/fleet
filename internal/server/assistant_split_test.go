@@ -793,7 +793,7 @@ func TestSplitDaemonPluginDiscoveryAndLiveReload(t *testing.T) {
 		}
 	}
 	registerPluginRoutes(mux, f, nil, bridge, nil, adminRoute)
-	registerAssistantProxyRoutes(mux, bridge, adminRoute)
+	registerAssistantProxyRoutes(mux, bridge, false, adminRoute)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -1115,7 +1115,7 @@ func TestHandleDecideApprovalTrustEventWritesOwnerPolicyAndValidates(t *testing.
 			}
 		}
 	}
-	registerAssistantProxyRoutes(mux, bridge, adminRoute)
+	registerAssistantProxyRoutes(mux, bridge, false, adminRoute)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
