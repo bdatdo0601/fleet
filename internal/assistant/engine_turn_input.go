@@ -363,6 +363,9 @@ func (e *Engine) refreshBriefingSeedTailMessages(msgs []Message) {
 			continue
 		}
 		bid := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(msgs[i].ExternalID), "briefing:"))
+		if idx := strings.IndexByte(bid, ':'); idx > 0 {
+			bid = bid[:idx]
+		}
 		if bid == "" && strings.TrimSpace(msgs[i].TopicID) != "" {
 			if links, err := e.store.ListLinkedBriefingsForTopics([]string{msgs[i].TopicID}); err == nil {
 				if list := links[msgs[i].TopicID]; len(list) > 0 {

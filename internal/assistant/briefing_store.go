@@ -22,41 +22,48 @@ const briefingItemSelectCols = `
 	external_links_json, bindings_json, untrusted_events_json, watch_condition,
 	next_check_at, check_count, watch_max_checks, snoozed_until, expires_at,
 	expiry_reason, resolved_by, resolution_reason, resolved_at, briefing_message_id,
+	worker_status, worker_step, worker_run_id, worker_updated_at, actions_taken_json, suggested_actions_json,
 	created_at, updated_at`
 
 // BriefingUpdatePatch specifies explicit rolling state updates applied by Triage onto an existing BriefingItem.
 type BriefingUpdatePatch struct {
-	ChannelID       string
-	Archetype       string
-	RollingKey      string
-	Urgency         string
-	State           string
-	PriorityScore   int
-	PriorityReason  string
-	Headline        string
-	Summary         string
-	LiveStatus      string
-	SuggestedAction string
-	Facts           []string
-	ReplaceFacts    bool
-	OpenLoops       []PacketOpenLoop
-	ReplaceLoops    bool
-	WatchCondition  string
-	NextCheckAt     string
-	WatchMaxChecks  int
-	ExpiresAt       string
-	ExternalLinks   []events.EventLink
-	Bindings        []TopicBinding
-	Trusted         *bool
-	UntrustedEvents []UntrustedEventRef
-	Severity        string
-	GroupKey        string
-	GroupLabel      string
+	ChannelID               string
+	Archetype               string
+	RollingKey              string
+	Urgency                 string
+	State                   string
+	PriorityScore           int
+	PriorityReason          string
+	Headline                string
+	Summary                 string
+	LiveStatus              string
+	SuggestedAction         string
+	Facts                   []string
+	ReplaceFacts            bool
+	OpenLoops               []PacketOpenLoop
+	ReplaceLoops            bool
+	WatchCondition          string
+	NextCheckAt             string
+	WatchMaxChecks          int
+	ExpiresAt               string
+	ExternalLinks           []events.EventLink
+	Bindings                []TopicBinding
+	Trusted                 *bool
+	UntrustedEvents         []UntrustedEventRef
+	Severity                string
+	GroupKey                string
+	GroupLabel              string
+	WorkerStatus            string
+	WorkerStep              string
+	WorkerRunID             string
+	ActionsTaken            []BriefingActionTaken
+	SuggestedActions        []BriefingSuggestedAction
+	ReplaceSuggestedActions bool
 }
 
 func isLiveBriefingState(st string) bool {
 	switch st {
-	case BriefingStateActive, BriefingStateNeedsInput, BriefingStateWatching, BriefingStateInvestigating, BriefingStateSnoozed:
+	case BriefingStateActive, BriefingStateNeedsInput, BriefingStateWatching, BriefingStateSnoozed:
 		return true
 	default:
 		return false
@@ -66,7 +73,7 @@ func isLiveBriefingState(st string) bool {
 func scanBriefingItem(scanner rowScanner) (BriefingItem, error) {
 	var b BriefingItem
 	var trustedInt int
-	var factsJSON, loopsJSON, linksJSON, bindingsJSON, untrustedJSON string
+	var factsJSON, loopsJSON, linksJSON, bindingsJSON, untrustedJSON, actionsTakenJSON, suggestedActionsJSON string
 	err := scanner.Scan(
 		&b.ID, &b.ChannelID, &b.TraceKey, &b.Category, &b.Archetype, &b.RollingKey, &b.Subject, &b.Severity, &trustedInt,
 		&b.GroupKey, &b.GroupLabel, &b.State, &b.Urgency, &b.PriorityScore, &b.PriorityReason,
@@ -74,23 +81,20 @@ func scanBriefingItem(scanner rowScanner) (BriefingItem, error) {
 		&linksJSON, &bindingsJSON, &untrustedJSON, &b.WatchCondition,
 		&b.NextCheckAt, &b.CheckCount, &b.WatchMaxChecks, &b.SnoozedUntil, &b.ExpiresAt,
 		&b.ExpiryReason, &b.ResolvedBy, &b.ResolutionReason, &b.ResolvedAt, &b.BriefingMessageID,
+		&b.WorkerStatus, &b.WorkerStep, &b.WorkerRunID, &b.WorkerUpdatedAt, &actionsTakenJSON, &suggestedActionsJSON,
 		&b.CreatedAt, &b.UpdatedAt,
 	)
 	if err != nil {
 		return BriefingItem{}, err
 	}
 	b.Trusted = trustedInt != 0
-	if strings.TrimSpace(factsJSON) != "" && strings.TrimSpace(factsJSON) != "[]" {
-		_ = json.Unmarshal([]byte(factsJSON), &b.Facts)
-	}
-	if strings.TrimSpace(loopsJSON) != "" && strings.TrimSpace(loopsJSON) != "[]" {
-		_ = json.Unmarshal([]byte(loopsJSON), &b.OpenLoops)
-	}
+	unmarshalJSONDefault(factsJSON, &b.Facts)
+	unmarshalJSONDefault(loopsJSON, &b.OpenLoops)
 	b.ExternalLinks = unmarshalExternalLinksJSON(linksJSON)
-	if strings.TrimSpace(bindingsJSON) != "" && strings.TrimSpace(bindingsJSON) != "[]" {
-		_ = json.Unmarshal([]byte(bindingsJSON), &b.Bindings)
-	}
+	unmarshalJSONDefault(bindingsJSON, &b.Bindings)
 	b.UntrustedEvents = unmarshalUntrustedEventsJSON(untrustedJSON)
+	unmarshalJSONDefault(actionsTakenJSON, &b.ActionsTaken)
+	unmarshalJSONDefault(suggestedActionsJSON, &b.SuggestedActions)
 	return b, nil
 }
 
@@ -232,8 +236,9 @@ func (s *Store) CreateBriefingItem(item BriefingItem, digestID, role string) (Br
 			external_links_json, bindings_json, untrusted_events_json, watch_condition,
 			next_check_at, check_count, watch_max_checks, snoozed_until, expires_at,
 			expiry_reason, resolved_by, resolution_reason, resolved_at, briefing_message_id,
+			worker_status, worker_step, worker_run_id, worker_updated_at, actions_taken_json, suggested_actions_json,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		item.ID, item.ChannelID, item.TraceKey, item.Category, item.Archetype, item.RollingKey, item.Subject, item.Severity, boolToSQLInt(item.Trusted),
 		item.GroupKey, item.GroupLabel, item.State, item.Urgency, item.PriorityScore, item.PriorityReason,
 		item.Headline, item.Summary, item.LiveStatus, item.SuggestedAction,
@@ -242,6 +247,8 @@ func (s *Store) CreateBriefingItem(item BriefingItem, digestID, role string) (Br
 		marshalUntrustedEventsJSON(item.UntrustedEvents), item.WatchCondition,
 		item.NextCheckAt, item.CheckCount, item.WatchMaxChecks, item.SnoozedUntil, item.ExpiresAt,
 		item.ExpiryReason, item.ResolvedBy, item.ResolutionReason, item.ResolvedAt, item.BriefingMessageID,
+		cmp.Or(item.WorkerStatus, WorkerStatusIdle), item.WorkerStep, item.WorkerRunID, item.WorkerUpdatedAt,
+		marshalDigestJSON(item.ActionsTaken, "[]"), marshalDigestJSON(item.SuggestedActions, "[]"),
 		item.CreatedAt, item.UpdatedAt,
 	); err != nil {
 		return BriefingItem{}, err
@@ -301,7 +308,8 @@ func (s *Store) UpdateBriefingFromTriage(id string, patch BriefingUpdatePatch, d
 		     headline = ?, summary = ?, live_status = ?, suggested_action = ?,
 		     facts_json = ?, open_loops_json = ?, external_links_json = ?, bindings_json = ?,
 		     untrusted_events_json = ?, watch_condition = ?, next_check_at = ?,
-		     watch_max_checks = ?, expires_at = ?, updated_at = ?
+		     watch_max_checks = ?, expires_at = ?, worker_status = ?, worker_step = ?, worker_run_id = ?,
+		     worker_updated_at = ?, actions_taken_json = ?, suggested_actions_json = ?, updated_at = ?
 		 WHERE id = ?`,
 		cur.ChannelID, cur.Archetype, cur.RollingKey, cur.Severity, boolToSQLInt(cur.Trusted), cur.GroupKey, cur.GroupLabel,
 		cur.State, cur.Urgency, cur.PriorityScore, cur.PriorityReason,
@@ -309,7 +317,8 @@ func (s *Store) UpdateBriefingFromTriage(id string, patch BriefingUpdatePatch, d
 		marshalDigestJSON(cur.Facts, "[]"), marshalDigestJSON(cur.OpenLoops, "[]"),
 		marshalExternalLinksJSON(cur.ExternalLinks), marshalDigestJSON(cur.Bindings, "[]"),
 		marshalUntrustedEventsJSON(cur.UntrustedEvents), cur.WatchCondition, cur.NextCheckAt,
-		cur.WatchMaxChecks, cur.ExpiresAt, cur.UpdatedAt, cur.ID,
+		cur.WatchMaxChecks, cur.ExpiresAt, cmp.Or(cur.WorkerStatus, WorkerStatusIdle), cur.WorkerStep, cur.WorkerRunID,
+		cur.WorkerUpdatedAt, marshalDigestJSON(cur.ActionsTaken, "[]"), marshalDigestJSON(cur.SuggestedActions, "[]"), cur.UpdatedAt, cur.ID,
 	); err != nil {
 		return BriefingItem{}, err
 	}
@@ -438,7 +447,7 @@ func (s *Store) FindMatchingActiveBriefing(traceKey, category, subject string) (
 	if cleanTrace != "" {
 		it, err := scanBriefingItem(s.db.QueryRow(
 			`SELECT `+briefingItemSelectCols+` FROM assistant_briefing_items
-			 WHERE state IN ('active', 'needs_input', 'watching', 'investigating', 'snoozed')
+			 WHERE state IN ('active', 'needs_input', 'watching', 'snoozed')
 			   AND LOWER(trace_key) = LOWER(?)
 			 ORDER BY updated_at DESC, id DESC LIMIT 1`,
 			cleanTrace,
@@ -453,7 +462,7 @@ func (s *Store) FindMatchingActiveBriefing(traceKey, category, subject string) (
 	if cleanSubj != "" && !sharedSubject(cleanSubj) {
 		it, err := scanBriefingItem(s.db.QueryRow(
 			`SELECT `+briefingItemSelectCols+` FROM assistant_briefing_items
-			 WHERE state IN ('active', 'needs_input', 'watching', 'investigating', 'snoozed')
+			 WHERE state IN ('active', 'needs_input', 'watching', 'snoozed')
 			   AND LOWER(category) = ? AND LOWER(subject) = LOWER(?)
 			 ORDER BY updated_at DESC, id DESC LIMIT 1`,
 			cleanCat, cleanSubj,
@@ -572,7 +581,7 @@ func (s *Store) ListBriefingDigests(briefingID string) ([]BriefingDigestLink, er
 	return out, rows.Err()
 }
 
-// ListLiveBriefingItems returns active, needs_input, watching, investigating, and snoozed Briefing items.
+// ListLiveBriefingItems returns active, needs_input, watching, and snoozed Briefing items.
 func (s *Store) ListLiveBriefingItems(channelID string) ([]BriefingItem, error) {
 	if s == nil || s.db == nil {
 		return nil, newErr("assistant store unavailable", http.StatusServiceUnavailable)
@@ -586,7 +595,7 @@ func (s *Store) ListLiveBriefingItems(channelID string) ([]BriefingItem, error) 
 	if cleanCh != "" && cleanCh != "all" {
 		rows, err = s.db.Query(
 			`SELECT `+briefingItemSelectCols+` FROM assistant_briefing_items
-			 WHERE state IN ('active', 'needs_input', 'watching', 'investigating', 'snoozed')
+			 WHERE state IN ('active', 'needs_input', 'watching', 'snoozed')
 			   AND channel_id = ?
 			 ORDER BY CASE WHEN urgency = 'action' THEN 0 ELSE 1 END ASC, priority_score DESC, updated_at DESC`,
 			cleanCh,
@@ -594,7 +603,7 @@ func (s *Store) ListLiveBriefingItems(channelID string) ([]BriefingItem, error) 
 	} else {
 		rows, err = s.db.Query(
 			`SELECT ` + briefingItemSelectCols + ` FROM assistant_briefing_items
-			 WHERE state IN ('active', 'needs_input', 'watching', 'investigating', 'snoozed')
+			 WHERE state IN ('active', 'needs_input', 'watching', 'snoozed')
 			 ORDER BY CASE WHEN urgency = 'action' THEN 0 ELSE 1 END ASC, priority_score DESC, updated_at DESC`,
 		)
 	}
@@ -682,9 +691,9 @@ func (s *Store) ListDueWatchingBriefings(now time.Time, limit int) ([]BriefingIt
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(
 		`SELECT `+briefingItemSelectCols+` FROM assistant_briefing_items
-		 WHERE state IN (?, ?) AND next_check_at != '' AND next_check_at <= ? AND check_count < watch_max_checks
+		 WHERE state = ? AND next_check_at != '' AND next_check_at <= ? AND check_count < watch_max_checks
 		 ORDER BY next_check_at ASC, id ASC LIMIT ?`,
-		BriefingStateWatching, BriefingStateInvestigating, nowISO, limit,
+		BriefingStateWatching, nowISO, limit,
 	)
 	if err != nil {
 		return nil, err
@@ -744,13 +753,13 @@ func (s *Store) CountActiveBriefingItems(channelID string) int {
 	if cleanCh != "" && cleanCh != "all" {
 		_ = s.db.QueryRow(
 			`SELECT COUNT(*) FROM assistant_briefing_items
-			 WHERE state IN ('active', 'needs_input', 'watching', 'investigating', 'snoozed') AND channel_id = ?`,
+			 WHERE state IN ('active', 'needs_input', 'watching', 'snoozed') AND channel_id = ?`,
 			cleanCh,
 		).Scan(&n)
 	} else {
 		_ = s.db.QueryRow(
 			`SELECT COUNT(*) FROM assistant_briefing_items
-			 WHERE state IN ('active', 'needs_input', 'watching', 'investigating', 'snoozed')`,
+			 WHERE state IN ('active', 'needs_input', 'watching', 'snoozed')`,
 		).Scan(&n)
 	}
 	return n
@@ -785,7 +794,7 @@ func (s *Store) ExpireAndCapBriefingBoard(now time.Time, maxItems int, overflowM
 		var totalLive int
 		_ = s.db.QueryRow(
 			`SELECT COUNT(*) FROM assistant_briefing_items
-			 WHERE state IN ('active', 'needs_input', 'watching', 'investigating', 'snoozed')`,
+			 WHERE state IN ('active', 'needs_input', 'watching', 'snoozed')`,
 		).Scan(&totalLive)
 		excess := totalLive - maxItems
 		if excess > 0 {
@@ -922,11 +931,12 @@ func applyBriefingRollingContextPatch(cur *BriefingItem, patch BriefingUpdatePat
 	switch {
 	case patch.WatchCondition != "":
 		cur.WatchCondition = polishBriefingWatchCondition(patch.WatchCondition)
-	case cur.State != BriefingStateWatching && cur.State != BriefingStateInvestigating:
+	case cur.State != BriefingStateWatching:
 		cur.WatchCondition = ""
 	case cur.WatchCondition != "":
 		cur.WatchCondition = polishBriefingWatchCondition(cur.WatchCondition)
 	}
+	applyBriefingWorkerAndActionPatch(cur, patch)
 	if patch.NextCheckAt != "" {
 		cur.NextCheckAt = patch.NextCheckAt
 	}

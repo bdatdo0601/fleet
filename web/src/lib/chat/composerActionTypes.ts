@@ -28,6 +28,8 @@ export interface ComposerActionPrepareRequest {
   content: string;
   args?: JsonObject;
   timezone?: string;
+  briefing_id?: string;
+  force_confirm?: boolean;
 }
 
 export interface ComposerActionPrepareResponse {
@@ -56,6 +58,8 @@ export interface ComposerActionExecuteRequest {
   skip_extract?: boolean;
   confirmed?: boolean;
   timezone?: string;
+  briefing_id?: string;
+  force_confirm?: boolean;
 }
 
 export interface ComposerActionExecuteResponse {

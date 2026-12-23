@@ -2,8 +2,10 @@ import { getStringProp, isJsonObject, type JsonObject, type JsonValue } from '..
 import { type ExternalLink, readExternalLinksProp } from '../externalLinks';
 import type {
   AttachedSessionSummary,
+  BriefingActionTaken,
   BriefingLinkedTopic,
   BriefingLinkSuggestion,
+  BriefingSuggestedAction,
   BriefingTrack,
   LiveBriefingItem,
   PacketOpenLoop,
@@ -71,6 +73,12 @@ export interface BriefingItem {
   hold_until: string;
   expires_at: string;
   expiry_condition: string;
+  trusted?: boolean;
+  worker_status?: string;
+  worker_step?: string;
+  worker_run_id?: string;
+  actions_taken?: BriefingActionTaken[];
+  suggested_actions?: BriefingSuggestedAction[];
 }
 
 export interface BriefingGroup {
@@ -136,6 +144,12 @@ function buildBriefingStatus(src: NormalizeBriefingInput, override?: Partial<Bri
     hold_until: override?.hold_until ?? src.hold_until ?? '',
     expires_at: src.expires_at ?? '',
     expiry_condition: src.expiry_condition ?? '',
+    trusted: src.trusted,
+    worker_status: src.worker_status ?? '',
+    worker_step: src.worker_step ?? '',
+    worker_run_id: src.worker_run_id ?? '',
+    actions_taken: nonEmptyArray(src.actions_taken),
+    suggested_actions: nonEmptyArray(src.suggested_actions),
   };
 }
 

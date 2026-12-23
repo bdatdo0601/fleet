@@ -182,7 +182,7 @@ func (e *Engine) applySingleTriageCard(
 	actorID := cmp.Or(dec.ActorID, "triage")
 
 	switch strings.ToLower(strings.TrimSpace(dec.Action)) {
-	case "digest_only", "noise":
+	case "digest_only":
 		_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeDigestOnly, dec.RuleID, actorType+":"+actorID, cmp.Or(dec.Reason, "digest_only"), nowISO)
 		e.recordTriageDecisionTrace(pkt, dec, TriageOutcomeDigestOnly, chID, "", "", 0, nowISO)
 		return
@@ -345,9 +345,7 @@ func prepareBriefingMutation(pkt DigestPacket, dec triageDecisionItem, tCfg Even
 	facts := polishBriefingFacts(rawFacts, headline, maxBriefingNewFacts)
 
 	targetState := BriefingStateActive
-	if isResearch {
-		targetState = BriefingStateInvestigating
-	} else if len(loops) > 0 && urgency == "action" {
+	if len(loops) > 0 && urgency == "action" {
 		for _, l := range loops {
 			if strings.EqualFold(l.Owner, "user") {
 				targetState = BriefingStateNeedsInput
@@ -365,7 +363,7 @@ func prepareBriefingMutation(pkt DigestPacket, dec triageDecisionItem, tCfg Even
 		if mins > 0 {
 			nextCheckAt = formatTimerUTC(now.UTC().Add(time.Duration(mins) * time.Minute))
 		}
-		if !isResearch && dec.WatchCondition != "" {
+		if dec.WatchCondition != "" {
 			targetState = BriefingStateWatching
 		}
 	}
@@ -510,7 +508,6 @@ func (e *Engine) executeBriefingMutationCard(
 	pkt := card.Packet
 	target := e.resolveMutationTargetWithGuardrails(card, tCfg)
 	dec := card.Decision
-	e.polishBriefingCardWithClairic(ctx, cfg, pkt, target, &dec)
 	sanitizePreparedCardFields(&dec)
 	prep := prepareBriefingMutation(pkt, dec, tCfg, now)
 	applyAgentBriefingOverrides(pkt, &prep.targetState, &prep.urgency)
@@ -518,6 +515,14 @@ func (e *Engine) executeBriefingMutationCard(
 	savedBrief, outcome, err := e.persistBriefingMutation(tCfg, target, pkt, dec, prep, chID, nowISO)
 	if err != nil {
 		return
+	}
+	if suggested := e.resolveBriefingSuggestedActions(ctx, cfg, savedBrief, nil, dec.InvestigatePrompt); len(suggested) > 0 {
+		if withActs, sErr := e.store.UpdateBriefingFromTriage(savedBrief.ID, BriefingUpdatePatch{
+			SuggestedActions:        suggested,
+			ReplaceSuggestedActions: true,
+		}, "", ""); sErr == nil {
+			savedBrief = withActs
+		}
 	}
 	role := BriefingDigestRoleCreated
 	if target != nil {
@@ -545,7 +550,7 @@ func (e *Engine) executeBriefingMutationCard(
 	})
 
 	if prep.isResearch {
-		_, _ = e.EnqueueBriefingWorkerJob(ctx, []BriefingItem{savedBrief}, briefingSynthesizeSource, cmp.Or(dec.WatchCondition, "triage_research"))
+		_, _ = e.EnqueueBriefingWorkerJob(ctx, []BriefingItem{savedBrief}, briefingRecheckSource, cmp.Or(dec.WatchCondition, "triage_research"))
 	}
 	e.stageBriefingDelivery(cfg, tCfg, chID, savedBrief, pkt.ID, dec, notifyByChannel, now)
 }
@@ -760,12 +765,12 @@ func (e *Engine) upsertEscalationBriefing(target *BriefingItem, ch Channel, top 
 		brief, _ := e.store.UpdateBriefingFromTriage(target.ID, BriefingUpdatePatch{
 			ChannelID:      ch.ID,
 			Urgency:        "action",
-			State:          BriefingStateInvestigating,
+			State:          BriefingStateActive,
 			PriorityScore:  max(dec.PriorityScore, 80),
 			PriorityReason: dec.PriorityReason,
 			Headline:       cmp.Or(dec.Headline, pkt.Title),
 			Summary:        cmp.Or(dec.Summary, pkt.Summary),
-			LiveStatus:     cmp.Or(dec.LiveStatus, "Investigating in topic"),
+			LiveStatus:     cmp.Or(dec.LiveStatus, "Escalated to topic"),
 			Bindings:       pkt.Bindings,
 			ExternalLinks:  pkt.ExternalLinks,
 		}, pkt.ID, BriefingDigestRoleUpdated)
@@ -780,13 +785,13 @@ func (e *Engine) upsertEscalationBriefing(target *BriefingItem, ch Channel, top 
 		Trusted:         pkt.Trusted,
 		GroupKey:        cmp.Or(dec.GroupKey, "topic:"+top.ID),
 		GroupLabel:      cmp.Or(dec.GroupLabel, derivePacketGroupLabel(pkt)),
-		State:           BriefingStateInvestigating,
+		State:           BriefingStateActive,
 		Urgency:         "action",
 		PriorityScore:   max(dec.PriorityScore, 80),
 		PriorityReason:  dec.PriorityReason,
 		Headline:        cmp.Or(dec.Headline, pkt.Title),
 		Summary:         cmp.Or(dec.Summary, pkt.Summary),
-		LiveStatus:      cmp.Or(dec.LiveStatus, "Investigating in topic"),
+		LiveStatus:      cmp.Or(dec.LiveStatus, "Escalated to topic"),
 		ExternalLinks:   pkt.ExternalLinks,
 		Bindings:        pkt.Bindings,
 		UntrustedEvents: pkt.EffectiveUntrustedEvents(),

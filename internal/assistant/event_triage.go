@@ -52,44 +52,45 @@ type TriageStatus struct {
 }
 
 type triageDecisionItem struct {
-	DigestID          string             `json:"digest_id"`
-	Action            string             `json:"action"`      // defer | create_briefing | update_briefing | resolve_briefing | research_briefing | escalate_topic | digest_only
-	NotifyMode        string             `json:"notify_mode"` // silent | notify | urgent
-	TargetBriefingID  string             `json:"target_briefing_id,omitempty"`
-	AbsorbBriefingIDs []string           `json:"absorb_briefing_ids,omitempty"`
-	BundleKey         string             `json:"bundle_key,omitempty"`
-	ReplaceFacts      bool               `json:"replace_facts,omitempty"`
-	KeepItemIndices   *[]int             `json:"keep_item_indices,omitempty"`
-	LinkDecision      string             `json:"link_decision,omitempty"` // attach | suggest | new
-	SuggestBriefingID string             `json:"suggest_briefing_id,omitempty"`
-	SuggestReason     string             `json:"suggest_reason,omitempty"`
-	TrackStatus       string             `json:"track_status,omitempty"`
-	TrackStatusLine   string             `json:"track_status_line,omitempty"`
-	TrackLabel        string             `json:"track_label,omitempty"`
-	Channel           string             `json:"channel,omitempty"`
-	MatchedTopicID    string             `json:"matched_topic_id,omitempty"`
-	GroupKey          string             `json:"group_key,omitempty"`
-	GroupLabel        string             `json:"group_label,omitempty"`
-	Card              *BriefingCardDraft `json:"card,omitempty"`
-	Headline          string             `json:"headline,omitempty"`
-	Summary           string             `json:"summary,omitempty"`
-	LiveStatus        string             `json:"live_status,omitempty"`
-	SuggestedAction   string             `json:"suggested_action,omitempty"`
-	Urgency           string             `json:"urgency,omitempty"` // action | fyi | low
-	PriorityScore     int                `json:"priority_score,omitempty"`
-	PriorityReason    string             `json:"priority_reason,omitempty"`
-	Facts             []string           `json:"facts,omitempty"`
-	OpenLoops         []PacketOpenLoop   `json:"open_loops,omitempty"`
-	WatchCondition    string             `json:"watch_condition,omitempty"`
-	NextCheckMinutes  int                `json:"next_check_minutes,omitempty"`
-	ResolutionReason  string             `json:"resolution_reason,omitempty"`
-	DeferMinutes      int                `json:"defer_minutes,omitempty"`
-	WaitFor           string             `json:"wait_for,omitempty"`
-	OnTimeout         string             `json:"on_timeout,omitempty"` // re_evaluate | surface
-	Reason            string             `json:"reason,omitempty"`
-	RuleID            string             `json:"-"`
-	ActorType         string             `json:"-"`
-	ActorID           string             `json:"-"`
+	DigestID          string           `json:"digest_id"`
+	Action            string           `json:"action"`      // defer | create_briefing | update_briefing | resolve_briefing | research_briefing | escalate_topic | digest_only
+	NotifyMode        string           `json:"notify_mode"` // silent | notify | urgent
+	TargetBriefingID  string           `json:"target_briefing_id,omitempty"`
+	AbsorbBriefingIDs []string         `json:"absorb_briefing_ids,omitempty"`
+	BundleKey         string           `json:"bundle_key,omitempty"`
+	ReplaceFacts      bool             `json:"replace_facts,omitempty"`
+	KeepItemIndices   *[]int           `json:"keep_item_indices,omitempty"`
+	LinkDecision      string           `json:"link_decision,omitempty"` // attach | suggest | new
+	SuggestBriefingID string           `json:"suggest_briefing_id,omitempty"`
+	SuggestReason     string           `json:"suggest_reason,omitempty"`
+	TrackStatus       string           `json:"track_status,omitempty"`
+	TrackStatusLine   string           `json:"track_status_line,omitempty"`
+	TrackLabel        string           `json:"track_label,omitempty"`
+	Channel           string           `json:"channel,omitempty"`
+	MatchedTopicID    string           `json:"matched_topic_id,omitempty"`
+	GroupKey          string           `json:"group_key,omitempty"`
+	GroupLabel        string           `json:"group_label,omitempty"`
+	Card              any              `json:"-"`
+	InvestigatePrompt string           `json:"investigate_prompt,omitempty"`
+	Headline          string           `json:"headline,omitempty"`
+	Summary           string           `json:"summary,omitempty"`
+	LiveStatus        string           `json:"live_status,omitempty"`
+	SuggestedAction   string           `json:"suggested_action,omitempty"`
+	Urgency           string           `json:"urgency,omitempty"` // action | fyi | low
+	PriorityScore     int              `json:"priority_score,omitempty"`
+	PriorityReason    string           `json:"priority_reason,omitempty"`
+	Facts             []string         `json:"facts,omitempty"`
+	OpenLoops         []PacketOpenLoop `json:"open_loops,omitempty"`
+	WatchCondition    string           `json:"watch_condition,omitempty"`
+	NextCheckMinutes  int              `json:"next_check_minutes,omitempty"`
+	ResolutionReason  string           `json:"resolution_reason,omitempty"`
+	DeferMinutes      int              `json:"defer_minutes,omitempty"`
+	WaitFor           string           `json:"wait_for,omitempty"`
+	OnTimeout         string           `json:"on_timeout,omitempty"` // re_evaluate | surface
+	Reason            string           `json:"reason,omitempty"`
+	RuleID            string           `json:"-"`
+	ActorType         string           `json:"-"`
+	ActorID           string           `json:"-"`
 }
 
 type stage2LLMRequestPacket struct {
@@ -296,6 +297,7 @@ func (e *Engine) RunTriageSweep(ctx context.Context, now time.Time, opts TriageS
 
 	_, _ = e.store.PruneExpiredTriageRules(now)
 	_, _ = e.store.ReclaimStuckTriagingDigests(now, 5*time.Minute)
+	_, _ = e.store.ReclaimStuckEnrichingDigests(now, 10*time.Minute)
 	_, _ = e.store.UnsnoozeDueBriefingItems(now)
 
 	st := e.GetTriageStatus()
@@ -572,7 +574,7 @@ func (e *Engine) buildStage2PacketView(
 	item stage2LLMRequestPacket,
 	now time.Time,
 	sourceStats []SourceSignalStats,
-) (stage2LLMRequestPacket, map[string]any) {
+) map[string]any {
 	pkt := item.Packet
 	rawRows, summary, compacted := e.compactDigestPacketOnDemand(ctx, cfg, tCfg, &pkt)
 	item.Packet = pkt
@@ -624,7 +626,7 @@ func (e *Engine) buildStage2PacketView(
 		view["active_topic_id"] = item.EvalCtx.Route.Topic.ID
 	}
 	populateStage2CorrelationFields(view, item)
-	return item, view
+	return view
 }
 
 func populateStage2CorrelationFields(view map[string]any, item stage2LLMRequestPacket) {
@@ -686,16 +688,9 @@ func normalizeStage2UrgencyAndPriority(dec *triageDecisionItem, pkt DigestPacket
 func enforceStage2Constraints(dec *triageDecisionItem, item stage2LLMRequestPacket, tCfg EventTriageConfig) {
 	pkt := item.Packet
 	c := item.Constraints
-	applyBriefingCardDraft(dec)
 	dec.Action = strings.ToLower(strings.TrimSpace(dec.Action))
 	if dec.Action == "" {
 		dec.Action = "create_briefing"
-	}
-	if dec.Action == "noise" {
-		resolveStage2NonNoiseAction(dec, item)
-		if c.MinUrgency != "action" {
-			dec.Urgency = "low"
-		}
 	}
 	if dec.Action == "defer" && pkt.DeferCount >= tCfg.MaxDefers {
 		resolveStage2NonNoiseAction(dec, item)

@@ -145,7 +145,7 @@ func (s *Store) accumulateDigestPrecision(
 		switch lowerOutcome := strings.TrimSpace(strings.ToLower(outcome)); lowerOutcome {
 		case TriageOutcomeDigestOnly:
 			entry.DigestsWithheld++
-		case TriageOutcomeNoise, "drop", "filtered":
+		case "noise", "drop", "filtered":
 			entry.DigestsDropped++
 		}
 	}

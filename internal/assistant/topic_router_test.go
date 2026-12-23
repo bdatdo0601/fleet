@@ -381,8 +381,8 @@ func TestExplicitReopenChannelTopic(t *testing.T) {
 		t.Fatalf("expected ongoing topic with empty closed_at, got %+v", reopened)
 	}
 	brief, err := eng.store.GetBriefingItem("br-reopen")
-	if err != nil || brief.State != BriefingStateInvestigating {
-		t.Fatalf("expected linked active briefing moved to investigating, got %+v err=%v", brief, err)
+	if err != nil || brief.State != BriefingStateActive {
+		t.Fatalf("expected linked active briefing moved to active, got %+v err=%v", brief, err)
 	}
 
 	evMsgs, err := eng.store.ListMessagesByTopic("events", "", 20)

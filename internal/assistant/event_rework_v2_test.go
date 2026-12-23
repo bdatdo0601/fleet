@@ -120,22 +120,35 @@ func TestTriageNeverReopensRecentDoneTopicAndBatchesDirectNotify(t *testing.T) {
 		}
 		var payload struct {
 			Packets         []map[string]any `json:"packets"`
+			Items           []map[string]any `json:"items"`
 			CandidateTopics []map[string]any `json:"candidate_topics"`
 		}
 		_ = json.Unmarshal([]byte(rawBody), &payload)
-		decs := make([]map[string]any, 0, len(payload.Packets))
-		for _, p := range payload.Packets {
-			decs = append(decs, map[string]any{
-				"digest_id":   p["digest_id"],
-				"action":      "escalate_topic",
-				"notify_mode": "notify",
-				"channel":     "work",
-				"headline":    fmt.Sprintf("Build update %v", p["digest_id"]),
-				"summary":     "Status changed",
-				"urgency":     "action",
-			})
+		var rawResp []byte
+		if len(payload.Packets) > 0 {
+			routes := make([]map[string]any, 0, len(payload.Packets))
+			for _, p := range payload.Packets {
+				routes = append(routes, map[string]any{
+					"digest_id": p["digest_id"],
+					"route":     triageRouteEscalateTopic,
+					"channel":   "work",
+				})
+			}
+			rawResp, _ = json.Marshal(map[string]any{"routes": routes})
+		} else {
+			cards := make([]map[string]any, 0, len(payload.Items))
+			for _, p := range payload.Items {
+				cards = append(cards, map[string]any{
+					"digest_id":      p["digest_id"],
+					"notify_mode":    "notify",
+					"headline":       fmt.Sprintf("Build update %v", p["digest_id"]),
+					"summary":        "Status changed",
+					"urgency":        "action",
+					"priority_score": 80,
+				})
+			}
+			rawResp, _ = json.Marshal(map[string]any{"cards": cards})
 		}
-		rawResp, _ := json.Marshal(map[string]any{"decisions": decs})
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []map[string]any{{"message": map[string]any{"content": string(rawResp)}}},
 		})

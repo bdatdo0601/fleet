@@ -156,6 +156,14 @@ func (e *Engine) effectiveMaxToolRoundsForTurn(source, proactiveDecision string)
 	switch {
 	case source == "agent_handoff" || source == "conversation_delegation":
 		return defaultDelegatedMaxToolRounds
+	case source == briefingEnrichSource || source == briefingRecheckSource:
+		if e != nil && e.store != nil {
+			tCfg := normalizeEventTriageConfig(e.Config().Events.Triage)
+			if tCfg.WorkerMaxToolRounds > 0 {
+				return tCfg.WorkerMaxToolRounds
+			}
+		}
+		return DefaultTriageWorkerMaxToolRounds
 	case proactiveDecision == "fyi":
 		return 1
 	case proactiveDecision == "quiet_prep":

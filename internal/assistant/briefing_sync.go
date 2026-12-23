@@ -61,14 +61,11 @@ func (e *Engine) syncBriefingsOnTopicClosed(_ context.Context, topicID, closedSt
 		case len(ongoing) > 0:
 			patch.LiveStatus = fmt.Sprintf("Topic %s %s (%d active topic(s))", slugLabel, closedStatus, len(ongoing))
 		case len(directSessions) > 0:
-			if brief.State == BriefingStateInvestigating || brief.State == BriefingStateActive {
+			if brief.State == BriefingStateActive {
 				patch.State = BriefingStateWatching
 			}
 			patch.LiveStatus = fmt.Sprintf("Watching %d attached session(s) after %s closed", len(directSessions), slugLabel)
 		default:
-			if brief.State == BriefingStateInvestigating {
-				patch.State = BriefingStateActive
-			}
 			patch.LiveStatus = fmt.Sprintf("Topic %s %s", slugLabel, closedStatus)
 		}
 		if updated, uErr := e.store.UpdateBriefingFromTriage(bid, patch, "", ""); uErr == nil {

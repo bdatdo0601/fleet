@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/events"
@@ -15,13 +16,15 @@ import (
 	"github.com/google/uuid"
 )
 
+var syntheticDigestEventSeq atomic.Int64
+
 const digestPacketSelectCols = `
 	id, trace_key, category, archetype, rolling_key, subject, suggested_channel, title, summary, severity,
 	session_id, repo, event_count, latest_event_id, trusted, untrusted_events_json,
 	bindings_json, external_links_json, settle_tier, first_event_at, settle_until,
 	packet_state, sealed_at, packet_summary_json, triage_outcome, triage_rule_id,
 	triage_actor, triage_reason, defer_until, defer_count, defer_wait_for,
-	defer_on_timeout, triaged_at, created_at, updated_at`
+	defer_on_timeout, triaged_at, worker_status, worker_run_id, worker_step, created_at, updated_at`
 
 // AppendDigestEventInput holds normalized event attributes appended to a collecting Digest packet.
 type AppendDigestEventInput struct {
@@ -58,7 +61,7 @@ func scanDigestPacket(scanner rowScanner) (DigestPacket, error) {
 		&bindingsJSON, &linksJSON, &p.SettleTier, &p.FirstEventAt, &p.SettleUntil,
 		&p.PacketState, &p.SealedAt, &summaryJSON, &p.TriageOutcome, &p.TriageRuleID,
 		&p.TriageActor, &p.TriageReason, &p.DeferUntil, &p.DeferCount, &p.DeferWaitFor,
-		&p.DeferOnTimeout, &p.TriagedAt, &p.CreatedAt, &p.UpdatedAt,
+		&p.DeferOnTimeout, &p.TriagedAt, &p.WorkerStatus, &p.WorkerRunID, &p.WorkerStep, &p.CreatedAt, &p.UpdatedAt,
 	)
 	if err != nil {
 		return DigestPacket{}, err
@@ -110,9 +113,9 @@ func findOpenCollectingPacketTx(tx *sql.Tx, traceKey, category, subject string, 
 	if traceKey != "" {
 		pkt, err := scanDigestPacket(tx.QueryRow(
 			`SELECT `+digestPacketSelectCols+` FROM assistant_digests
-			 WHERE packet_state = ? AND trace_key = ?
-			 ORDER BY updated_at DESC, id DESC LIMIT 1`,
-			PacketStateCollecting, traceKey,
+			 WHERE packet_state IN (?, ?) AND trace_key = ?
+			 ORDER BY CASE WHEN packet_state = ? THEN 0 ELSE 1 END ASC, updated_at DESC, id DESC LIMIT 1`,
+			PacketStateCollecting, PacketStateDeferred, traceKey, PacketStateCollecting,
 		))
 		if err == nil {
 			if maxEvents <= 0 || pkt.EventCount < maxEvents {
@@ -160,7 +163,7 @@ func (s *Store) AppendEventToDigestPacket(in AppendDigestEventInput) (DigestPack
 		maxEvents = 25
 	}
 	if in.RawEvent.RawEventID == 0 && strings.TrimSpace(in.RawEvent.EventType) != "" {
-		in.RawEvent.RawEventID = -(now.UTC().UnixNano() + syntheticFindingEventSeq.Add(1))
+		in.RawEvent.RawEventID = -(now.UTC().UnixNano() + syntheticDigestEventSeq.Add(1))
 	}
 
 	category := cmp.Or(strings.ToLower(strings.TrimSpace(in.Category)), "other")
@@ -350,7 +353,14 @@ func appendToExistingDigestPacketTx(tx *sql.Tx, existing DigestPacket, in Append
 	if in.Summary != "" {
 		existing.Summary = truncateText(strings.TrimSpace(in.Summary), 1200)
 	}
-	updateDigestSettleWindow(&existing, in, maxEvents, tierID, nowISO)
+	wokeFromDeferred := existing.PacketState == PacketStateDeferred
+	if wokeFromDeferred {
+		existing.PacketState = PacketStateCollecting
+		existing.DeferUntil = ""
+		existing.SettleUntil = nowISO
+	} else {
+		updateDigestSettleWindow(&existing, in, maxEvents, tierID, nowISO)
+	}
 	existing.UpdatedAt = nowISO
 
 	if _, err := tx.Exec(
@@ -358,14 +368,15 @@ func appendToExistingDigestPacketTx(tx *sql.Tx, existing DigestPacket, in Append
 		 SET archetype = ?, rolling_key = ?, title = ?, summary = ?, severity = ?, session_id = ?, repo = ?,
 		     event_count = ?, latest_event_id = ?, trusted = ?, untrusted_events_json = ?,
 		     bindings_json = ?, external_links_json = ?, settle_tier = ?, settle_until = ?,
-		     updated_at = ?
+		     packet_state = ?, defer_until = ?, updated_at = ?
 		 WHERE id = ?`,
 		existing.Archetype, existing.RollingKey, existing.Title, existing.Summary, existing.Severity, existing.SessionID, existing.Repo,
 		existing.EventCount, existing.LatestEventID, boolToSQLInt(existing.Trusted),
 		marshalUntrustedEventsJSON(existing.UntrustedEvents),
 		marshalDigestJSON(existing.Bindings, "[]"),
 		marshalExternalLinksJSON(existing.ExternalLinks),
-		existing.SettleTier, existing.SettleUntil, existing.UpdatedAt, existing.ID,
+		existing.SettleTier, existing.SettleUntil,
+		existing.PacketState, existing.DeferUntil, existing.UpdatedAt, existing.ID,
 	); err != nil {
 		return DigestPacket{}, false, err
 	}
@@ -393,26 +404,34 @@ func updateDigestSettleWindow(existing *DigestPacket, in AppendDigestEventInput,
 	}
 }
 
-// ReclaimStuckTriagingDigests returns packets stuck in 'triaging' past maxAge back to 'collecting'.
-func (s *Store) ReclaimStuckTriagingDigests(now time.Time, maxAge time.Duration) (int, error) {
+func (s *Store) reclaimStuckDigests(now time.Time, maxAge time.Duration, state, tsCol string, clearWorker bool) (int, error) {
 	if s == nil || s.db == nil {
 		return 0, nil
 	}
 	cutoffISO := formatTimerUTC(now.UTC().Add(-maxAge))
 	nowISO := formatTimerUTC(now.UTC())
+	setWorker := ""
+	if clearWorker {
+		setWorker = "worker_status = '', worker_step = '', worker_run_id = '', "
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	res, err := s.db.Exec(
 		`UPDATE assistant_digests
-		 SET packet_state = ?, settle_until = ?, updated_at = ?
-		 WHERE packet_state = ? AND sealed_at != '' AND sealed_at <= ?`,
-		PacketStateCollecting, nowISO, nowISO, PacketStateTriaging, cutoffISO,
+		 SET packet_state = ?, settle_until = ?, `+setWorker+`updated_at = ?
+		 WHERE packet_state = ? AND `+tsCol+` != '' AND `+tsCol+` <= ?`,
+		PacketStateCollecting, nowISO, nowISO, state, cutoffISO,
 	)
 	if err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
 	return int(n), nil
+}
+
+// ReclaimStuckTriagingDigests returns packets stuck in 'triaging' past maxAge back to 'collecting'.
+func (s *Store) ReclaimStuckTriagingDigests(now time.Time, maxAge time.Duration) (int, error) {
+	return s.reclaimStuckDigests(now, maxAge, PacketStateTriaging, "sealed_at", false)
 }
 
 // ClaimDueDigestPackets atomically transitions due collecting/deferred packets to 'triaging' and stamps sealed_at.
@@ -523,8 +542,8 @@ func (s *Store) ClaimSingleDigestPacket(digestID string, now time.Time) (DigestP
 
 	res, err := tx.Exec(
 		`UPDATE assistant_digests SET packet_state = ?, sealed_at = ?, updated_at = ?
-		 WHERE id = ? AND packet_state IN (?, ?)`,
-		PacketStateTriaging, nowISO, nowISO, cleanID, PacketStateCollecting, PacketStateDeferred,
+		 WHERE id = ? AND packet_state IN (?, ?, ?)`,
+		PacketStateTriaging, nowISO, nowISO, cleanID, PacketStateCollecting, PacketStateDeferred, PacketStateEnriching,
 	)
 	if err != nil {
 		s.mu.Unlock()
@@ -585,7 +604,7 @@ func (s *Store) CommitDigestTriageOutcome(digestID, outcome, ruleID, actor, reas
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(
 		`UPDATE assistant_digests
-		 SET packet_state = ?, triage_outcome = ?, triage_rule_id = ?, triage_actor = ?, triage_reason = ?, triaged_at = ?, updated_at = ?
+		 SET packet_state = ?, triage_outcome = ?, triage_rule_id = ?, triage_actor = ?, triage_reason = ?, triaged_at = ?, worker_status = '', worker_run_id = '', worker_step = '', updated_at = ?
 		 WHERE id = ?`,
 		PacketStateTriaged, outcome, strings.TrimSpace(ruleID), strings.TrimSpace(actor),
 		truncateText(strings.TrimSpace(reason), 400), ts, ts, cleanID,
@@ -760,13 +779,13 @@ func (s *Store) ListDigestPacketsPage(opts DigestListOptions) (DigestPage, error
 	queryArgs := append(slicesCloneAny(args), limit+1)
 
 	s.mu.Lock()
-	var collecting, triaging, deferred, triaged, digestOnly, noise int
+	var collecting, triaging, enriching, deferred, triaged, digestOnly int
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digests WHERE packet_state = ?`, PacketStateCollecting).Scan(&collecting)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digests WHERE packet_state = ?`, PacketStateTriaging).Scan(&triaging)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digests WHERE packet_state = ?`, PacketStateEnriching).Scan(&enriching)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digests WHERE packet_state = ?`, PacketStateDeferred).Scan(&deferred)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digests WHERE packet_state = ?`, PacketStateTriaged).Scan(&triaged)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digests WHERE triage_outcome = ?`, TriageOutcomeDigestOnly).Scan(&digestOnly)
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM assistant_digests WHERE triage_outcome = ?`, TriageOutcomeNoise).Scan(&noise)
 
 	items, err := s.queryDigestPacketsPageLocked(whereSQL, queryArgs, limit)
 	if err != nil {
@@ -808,10 +827,11 @@ func (s *Store) ListDigestPacketsPage(opts DigestListOptions) (DigestPage, error
 		HasMore:         hasMore,
 		CollectingCount: collecting,
 		TriagingCount:   triaging,
+		EnrichingCount:  enriching,
 		DeferredCount:   deferred,
 		TriagedCount:    triaged,
 		DigestOnlyCount: digestOnly,
-		NoiseCount:      noise,
+		NoiseCount:      0,
 	}, nil
 }
 

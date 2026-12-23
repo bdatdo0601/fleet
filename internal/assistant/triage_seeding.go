@@ -183,7 +183,6 @@ func (e *Engine) createTopicForMatchedBriefing(
 		}
 		_, _ = e.store.UpdateBriefingFromTriage(matchedItem.ID, BriefingUpdatePatch{
 			ChannelID:  ch.ID,
-			State:      BriefingStateInvestigating,
 			LiveStatus: "Opened from chat",
 		}, "", "")
 		_ = e.store.LinkBriefingTopic(matchedItem.ID, created.ID)
@@ -420,7 +419,6 @@ func (e *Engine) enqueueCompoundSplitChild(
 		_ = e.seedBriefingContextOnTopic(ch, rp.topic.ID, rp.briefingItem)
 		_, _ = e.store.UpdateBriefingFromTriage(rp.briefingItem.ID, BriefingUpdatePatch{
 			ChannelID:  ch.ID,
-			State:      BriefingStateInvestigating,
 			LiveStatus: "Opened from chat",
 		}, "", "")
 		_ = e.store.LinkBriefingTopic(rp.briefingItem.ID, rp.topic.ID)

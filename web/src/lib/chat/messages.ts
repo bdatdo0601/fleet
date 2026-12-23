@@ -24,7 +24,16 @@ const SILENT_ACTIVITY_META = new Map<string, { label: string; hint: string }>([
   ['ops_resolution', { label: 'Auto-resolved', hint: '' }],
   ['slack_resolution', { label: 'Slack update', hint: '' }],
   ['fastpath', { label: 'Direct action', hint: '' }],
+  ['briefing_seed', { label: 'Briefing context', hint: '' }],
+  ['bg_worker', { label: 'Background worker', hint: '' }],
+  ['digest_summary', { label: 'Digest', hint: '' }],
 ]);
+
+const COLLAPSIBLE_ACTIVITY_SOURCES = new Set(['briefing_seed', 'bg_worker', 'digest_summary']);
+
+export function isCollapsibleActivitySource(source?: string | null) {
+  return COLLAPSIBLE_ACTIVITY_SOURCES.has((source ?? '').trim().toLowerCase());
+}
 
 const GRANT_SCOPE_TOASTS = new Map<string, string>([
   ['ttl_15m', 'Full authorization granted for 15 minutes — resuming'],

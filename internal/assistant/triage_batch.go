@@ -5,17 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
 const (
 	triageMaxLLMBatchSize   = 8
-	triageMaxSplitDepth     = 2
 	triageMinBatchMaxTokens = 4096
 	triageMaxBatchMaxTokens = 8192
 )
@@ -59,160 +55,127 @@ func isSplittableStage2Error(err error) bool {
 		strings.Contains(msg, "invalid json")
 }
 
-func (e *Engine) evaluateStage2TriageBatch(
-	ctx context.Context,
-	cfg Config,
+type stage1ChunkPlan struct {
+	directCards   []resolvedTriageCard
+	synthItems    []stage2LLMRequestPacket
+	enrichPackets []DigestPacket
+	recheckBriefs []BriefingItem
+	urgentEnrich  []DigestPacket
+	enrichGoals   map[string]string
+	recheckGoals  map[string]string
+	urgentGoals   map[string]string
+	deferCount    int
+	autoCount     int
+	digestIDs     []string
+}
+
+func (e *Engine) planStage1Chunk(
+	chunk []stage2LLMRequestPacket,
+	routes map[string]triageRouteDecision,
 	tCfg EventTriageConfig,
-	queue []stage2LLMRequestPacket,
-	candTopics []map[string]any,
-	activeBoard []BriefingItem,
-	lessons []string,
-	userCtx map[string]any,
-	sourceStats []SourceSignalStats,
-	now time.Time,
-) ([]resolvedTriageCard, error) {
-	if e.llm == nil || (strings.TrimSpace(cfg.APIKey) == "" && !cfg.LocalLLM.Enabled) {
-		// Deterministic safe fallback when LLM is not configured (e.g. unit tests without fake/live LLM).
-		out := make([]resolvedTriageCard, 0, len(queue))
-		for _, item := range queue {
-			out = append(out, buildDeterministicFallbackDecision(item, tCfg))
-		}
-		return out, nil
+	nowISO string,
+) stage1ChunkPlan {
+	plan := stage1ChunkPlan{
+		enrichGoals:  make(map[string]string),
+		recheckGoals: make(map[string]string),
+		urgentGoals:  make(map[string]string),
+		digestIDs:    make([]string, 0, len(chunk)),
 	}
-
-	packetViews := make([]map[string]any, 0, len(queue))
-	byID := make(map[string]stage2LLMRequestPacket, len(queue))
-	for _, item := range queue {
-		updatedItem, view := e.buildStage2PacketView(ctx, cfg, tCfg, item, now, sourceStats)
-		byID[updatedItem.Packet.ID] = updatedItem
-		packetViews = append(packetViews, view)
-	}
-
-	reqBody := map[string]any{
-		"now":                formatTimerUTC(now.UTC()),
-		"quiet_hours_active": inQuietHours(cfg.Events, now),
-		"packets":            packetViews,
-		"active_briefings":   buildActiveBriefingPromptViews(activeBoard),
-		"candidate_topics":   candTopics,
-	}
-	if len(lessons) > 0 {
-		reqBody["grouping_lessons"] = lessons
-	}
-	if len(userCtx) > 0 {
-		reqBody["user_context"] = userCtx
-	}
-	userBytes, _ := json.Marshal(reqBody)
-	sysPrompt := BuildTriageSystemPrompt(cfg, tCfg)
-	model := resolveTriageModel(cfg, tCfg)
-	maxTokens := triageBatchMaxTokens(cfg, model, len(queue))
-
-	callCtx, cancel := context.WithTimeout(ctx, triageDecisionTimeout)
-	defer cancel()
-	sCtx := telemetry.WithInferenceMeta(callCtx, telemetry.InferenceMeta{
-		Lane:   "background",
-		Module: "triage",
-		Stream: "triage.decision",
-	})
-	respText, err := e.invokeStage2BatchLLM(sCtx, cfg, tCfg, model, sysPrompt, string(userBytes), maxTokens)
-	if err != nil {
-		return nil, err
-	}
-
-	rawJSON := extractJSONObject(respText)
-	if rawJSON == "" {
-		if strings.Contains(respText, "{") {
-			return nil, errors.New("triage LLM returned invalid JSON (unclosed object)")
-		}
-		return nil, errors.New("triage LLM returned non-JSON response")
-	}
-	var parsed struct {
-		Decisions       []triageDecisionItem   `json:"decisions"`
-		RuleSuggestions []TriageRuleSuggestion `json:"rule_suggestions"`
-	}
-	if uErr := json.Unmarshal([]byte(rawJSON), &parsed); uErr != nil {
-		return nil, fmt.Errorf("triage LLM returned invalid JSON: %w", uErr)
-	}
-
-	if tCfg.SuggestRules != nil && *tCfg.SuggestRules && e.store != nil {
-		for _, sug := range parsed.RuleSuggestions {
-			_, _ = e.store.CreateTriageRuleSuggestion(sug)
-		}
-	}
-
-	decByID := make(map[string]triageDecisionItem, len(parsed.Decisions))
-	for _, d := range parsed.Decisions {
-		did := strings.TrimSpace(d.DigestID)
-		if did == "" {
-			continue
-		}
-		d.ActorType = ActorTypeLLM
-		d.ActorID = model
-		decByID[did] = d
-	}
-
-	out := make([]resolvedTriageCard, 0, len(queue))
-	for _, rawItem := range queue {
-		item := byID[rawItem.Packet.ID]
-		dec, ok := decByID[item.Packet.ID]
+	for _, item := range chunk {
+		pkt := item.Packet
+		plan.digestIDs = append(plan.digestIDs, pkt.ID)
+		rt, ok := routes[pkt.ID]
 		if !ok {
-			card := buildDeterministicFallbackDecision(item, tCfg)
-			out = append(out, card)
-			continue
+			rt = fallbackRouteDecision(item)
 		}
-		enforceStage2Constraints(&dec, item, tCfg)
-		out = append(out, resolvedTriageCard{
-			Packet:       item.Packet,
-			Decision:     dec,
-			ActiveBrief:  item.ActiveBrief,
-			Correlation:  item.Correlation,
-			Channel:      cmp.Or(item.Constraints.ForceChannel, dec.Channel, item.Packet.SuggestedChannel, "general"),
-			MatchedTopic: dec.MatchedTopicID,
+		e.recordRouterDecisionTrace(pkt, rt, nowISO)
+		e.routeItemIntoPlan(&plan, item, rt, tCfg, nowISO)
+	}
+	return plan
+}
+
+func (e *Engine) routeItemIntoPlan(plan *stage1ChunkPlan, item stage2LLMRequestPacket, rt triageRouteDecision, tCfg EventTriageConfig, nowISO string) {
+	pkt := item.Packet
+	ch := cmp.Or(item.Constraints.ForceChannel, rt.Channel, pkt.SuggestedChannel, "general")
+	switch rt.Route {
+	case triageRouteDefer:
+		if pkt.DeferCount >= tCfg.MaxDefers {
+			plan.synthItems = append(plan.synthItems, item)
+			return
+		}
+		plan.deferCount++
+		plan.directCards = append(plan.directCards, resolvedTriageCard{
+			Packet: pkt, ActiveBrief: item.ActiveBrief, Correlation: item.Correlation, Channel: ch,
+			Decision: triageDecisionItem{
+				DigestID: pkt.ID, Action: "defer", NotifyMode: "silent",
+				DeferMinutes: cmp.Or(rt.DeferMinutes, 15), WaitFor: cmp.Or(rt.WaitFor, "additional context"),
+				OnTimeout: cmp.Or(rt.OnTimeout, "surface"), Reason: rt.Reason,
+				ActorType: cmp.Or(rt.ActorType, ActorTypeSystem), ActorID: cmp.Or(rt.ActorID, "router"),
+			},
 		})
+	case triageRouteResolve:
+		plan.autoCount++
+		plan.directCards = append(plan.directCards, resolvedTriageCard{
+			Packet: pkt, ActiveBrief: item.ActiveBrief, Correlation: item.Correlation, Channel: ch,
+			Decision: triageDecisionItem{
+				DigestID: pkt.ID, Action: "resolve_briefing", NotifyMode: "silent",
+				TargetBriefingID: rt.TargetBriefingID, ResolutionReason: cmp.Or(rt.ResolutionReason, rt.Reason),
+				Reason: rt.Reason, ActorType: cmp.Or(rt.ActorType, ActorTypeSystem), ActorID: cmp.Or(rt.ActorID, "router"),
+			},
+		})
+	case triageRouteEscalateTopic:
+		plan.directCards = append(plan.directCards, resolvedTriageCard{
+			Packet: pkt, ActiveBrief: item.ActiveBrief, Correlation: item.Correlation, Channel: ch, MatchedTopic: rt.MatchedTopicID,
+			Decision: triageDecisionItem{
+				DigestID: pkt.ID, Action: "escalate_topic", NotifyMode: "notify", Urgency: "action", PriorityScore: 85,
+				Headline: pkt.Title, Summary: pkt.Summary, MatchedTopicID: rt.MatchedTopicID,
+				Reason: rt.Reason, ActorType: cmp.Or(rt.ActorType, ActorTypeSystem), ActorID: cmp.Or(rt.ActorID, "router"),
+			},
+		})
+	case triageRouteEnrichDigest:
+		sev := strings.ToLower(strings.TrimSpace(pkt.Severity))
+		goal := cmp.Or(rt.WorkerGoal, rt.Reason, "Inspect external context")
+		if sev == "error" || sev == "critical" {
+			plan.synthItems = append(plan.synthItems, item)
+			plan.urgentEnrich = append(plan.urgentEnrich, pkt)
+			plan.urgentGoals[pkt.ID] = goal
+		} else {
+			plan.enrichPackets = append(plan.enrichPackets, pkt)
+			plan.enrichGoals[pkt.ID] = goal
+		}
+	case triageRouteRecheckBriefing:
+		target := item.ActiveBrief
+		if target == nil && rt.TargetBriefingID != "" {
+			target = e.getLiveBriefingByID(rt.TargetBriefingID)
+		}
+		if target != nil {
+			plan.recheckBriefs = append(plan.recheckBriefs, *target)
+			plan.recheckGoals[target.ID] = cmp.Or(rt.WorkerGoal, rt.Reason, "Verify latest status")
+			_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeUpdatedBriefing, "", cmp.Or(rt.ActorType, ActorTypeSystem)+":router", cmp.Or(rt.Reason, "queued recheck"), nowISO)
+		} else {
+			plan.enrichPackets = append(plan.enrichPackets, pkt)
+			plan.enrichGoals[pkt.ID] = cmp.Or(rt.WorkerGoal, rt.Reason, "Inspect external context")
+		}
+	default:
+		plan.synthItems = append(plan.synthItems, item)
 	}
-	return out, nil
 }
 
-func (e *Engine) invokeStage2BatchLLM(sCtx context.Context, cfg Config, tCfg EventTriageConfig, model, sysPrompt, userPrompt string, maxTokens int) (string, error) {
-	if tCfg.StructuredOutput == nil || *tCfg.StructuredOutput {
-		schema := Stage2TriageJSONSchema(tCfg.SuggestRules != nil && *tCfg.SuggestRules)
-		return e.llm.CompleteTextJSONSchema(sCtx, cfg, model, sysPrompt, userPrompt, maxTokens, "fleet_triage_decisions", schema)
+func (e *Engine) resolveUrgentRecheckTargets(plan *stage1ChunkPlan, sweepKeyToBriefing map[string]string) {
+	for _, pkt := range plan.urgentEnrich {
+		bid := sweepKeyToBriefing[pkt.TraceKey]
+		var target *BriefingItem
+		if bid != "" {
+			target = e.getLiveBriefingByID(bid)
+		}
+		if target == nil && pkt.TraceKey != "" {
+			target, _, _ = e.store.FindLiveBriefingTrackByTraceKey(pkt.TraceKey)
+		}
+		if target != nil {
+			plan.recheckBriefs = append(plan.recheckBriefs, *target)
+			plan.recheckGoals[target.ID] = cmp.Or(plan.urgentGoals[pkt.ID], "Inspect external context")
+		}
 	}
-	return e.llm.CompleteTextStrict(sCtx, cfg, model, sysPrompt, userPrompt, maxTokens)
-}
-
-func (e *Engine) evaluateStage2WithSplitRetry(
-	ctx context.Context,
-	cfg Config,
-	tCfg EventTriageConfig,
-	batch []stage2LLMRequestPacket,
-	candTopics []map[string]any,
-	activeBoard []BriefingItem,
-	lessons []string,
-	userCtx map[string]any,
-	sourceStats []SourceSignalStats,
-	now time.Time,
-	depth int,
-) ([]resolvedTriageCard, error) {
-	cards, err := e.evaluateStage2TriageBatch(ctx, cfg, tCfg, batch, candTopics, activeBoard, lessons, userCtx, sourceStats, now)
-	if err == nil {
-		return cards, nil
-	}
-	if depth >= triageMaxSplitDepth || len(batch) <= 1 || !isSplittableStage2Error(err) {
-		return nil, err
-	}
-	mid := len(batch) / 2
-	leftCards, leftErr := e.evaluateStage2WithSplitRetry(ctx, cfg, tCfg, batch[:mid], candTopics, activeBoard, lessons, userCtx, sourceStats, now, depth+1)
-	if leftErr != nil {
-		return nil, leftErr
-	}
-	rightCards, rightErr := e.evaluateStage2WithSplitRetry(ctx, cfg, tCfg, batch[mid:], candTopics, activeBoard, lessons, userCtx, sourceStats, now, depth+1)
-	if rightErr != nil {
-		return nil, rightErr
-	}
-	combined := make([]resolvedTriageCard, 0, len(leftCards)+len(rightCards))
-	combined = append(combined, leftCards...)
-	combined = append(combined, rightCards...)
-	return combined, nil
 }
 
 func (e *Engine) runStage2TriageBatches(
@@ -230,8 +193,17 @@ func (e *Engine) runStage2TriageBatches(
 	sweepBundleToBriefing map[string]string,
 	st *TriageStatus,
 ) (int, error) {
-	reviewed := 0
-	var lastErr error
+	nowISO := formatTimerUTC(now.UTC())
+	var (
+		reviewed     int
+		lastErr      error
+		allDigestIDs = make([]string, 0, len(stage2Queue))
+		totalSynth   int
+		totalEnrich  int
+		totalDefer   int
+		totalAuto    int
+	)
+
 	for start := 0; start < len(stage2Queue); start += triageMaxLLMBatchSize {
 		end := min(start+triageMaxLLMBatchSize, len(stage2Queue))
 		chunk := slices.Clone(stage2Queue[start:end])
@@ -247,25 +219,78 @@ func (e *Engine) runStage2TriageBatches(
 		}
 
 		e.enrichStage2QueueWithCorrelation(ctx, cfg, tCfg, chunk, activeBoard, corrRules, lessons)
-		cards, err := e.evaluateStage2WithSplitRetry(ctx, cfg, tCfg, chunk, candTopics, activeBoard, lessons, userCtx, sourceStats, now, 0)
-		if err != nil {
-			lastErr = err
-			st.LastError = err.Error()
-			// Requeue all unreviewed packets back to collecting/deferred and fail fast so backoff arms immediately.
-			remaining := make([]stage2LLMRequestPacket, 0, len(stage2Queue)-start)
-			remaining = append(remaining, chunk...)
+		routes, rErr := e.routeStage1Batch(ctx, cfg, tCfg, chunk, candTopics, activeBoard, sourceStats, now)
+		if rErr != nil {
+			lastErr = rErr
+			st.LastError = rErr.Error()
+			remaining := slices.Clone(chunk)
 			if end < len(stage2Queue) {
 				tail := slices.Clone(stage2Queue[end:])
 				e.enrichStage2QueueWithCorrelation(ctx, cfg, tCfg, tail, activeBoard, corrRules, lessons)
 				remaining = append(remaining, tail...)
 			}
-			e.handleStage2TriageFailure(ctx, remaining, mode, err, now)
+			e.handleStage2TriageFailure(ctx, remaining, mode, rErr, now)
 			break
 		}
-		if len(cards) > 0 {
-			e.executeTriageCardsBatch(ctx, cfg, tCfg, cards, candMap, mode, force, now, notifyByChannel, sweepKeyToBriefing, sweepBundleToBriefing, st)
-			reviewed += len(cards)
+
+		plan := e.planStage1Chunk(chunk, routes, tCfg, nowISO)
+		allDigestIDs = append(allDigestIDs, plan.digestIDs...)
+		totalDefer += plan.deferCount
+		totalAuto += plan.autoCount
+
+		if len(plan.directCards) > 0 {
+			e.executeTriageCardsBatch(ctx, cfg, tCfg, plan.directCards, candMap, mode, force, now, notifyByChannel, sweepKeyToBriefing, sweepBundleToBriefing, st)
 		}
+		if len(plan.synthItems) > 0 {
+			totalSynth += len(plan.synthItems)
+			synthCards := e.synthesizeStage3Batch(ctx, cfg, tCfg, plan.synthItems, routes, userCtx, lessons, sourceStats, now)
+			if len(synthCards) > 0 {
+				e.executeTriageCardsBatch(ctx, cfg, tCfg, synthCards, candMap, mode, force, now, notifyByChannel, sweepKeyToBriefing, sweepBundleToBriefing, st)
+			}
+			e.resolveUrgentRecheckTargets(&plan, sweepKeyToBriefing)
+		}
+		if len(plan.enrichPackets) > 0 {
+			totalEnrich += len(plan.enrichPackets)
+			_, _ = e.EnqueueDigestEnrichJobs(ctx, plan.enrichPackets, plan.enrichGoals, "pre-surface enrichment")
+			st.InvestigatedCount += len(plan.enrichPackets)
+		}
+		if len(plan.recheckBriefs) > 0 {
+			totalEnrich += len(plan.recheckBriefs)
+			_, _ = e.EnqueueBriefingWorkerJobWithGoals(ctx, plan.recheckBriefs, briefingRecheckSource, "router recheck", plan.recheckGoals)
+			st.InvestigatedCount += len(plan.recheckBriefs)
+		}
+		reviewed += len(chunk)
+	}
+
+	if reviewed > 0 && lastErr == nil {
+		e.appendCollapsedDigestSummaryMessage(reviewed, totalSynth, totalEnrich, totalDefer, totalAuto, slices.Clone(allDigestIDs))
 	}
 	return reviewed, lastErr
+}
+
+func (e *Engine) recordRouterDecisionTrace(pkt DigestPacket, rt triageRouteDecision, nowISO string) {
+	if e == nil || e.store == nil {
+		return
+	}
+	meta := map[string]any{"route": rt.Route}
+	if rt.JevProb > 0 {
+		meta["jev_prob"] = rt.JevProb
+		meta["jev_margin"] = rt.JevMargin
+	}
+	if rt.WorkerGoal != "" {
+		meta["worker_goal"] = rt.WorkerGoal
+	}
+	_, _ = e.store.RecordEventDecision(EventDecision{
+		DigestID:     pkt.ID,
+		BriefingID:   rt.TargetBriefingID,
+		Stage:        DecisionStageTriage,
+		Outcome:      "route:" + rt.Route,
+		ActorType:    cmp.Or(rt.ActorType, ActorTypeSystem),
+		ActorID:      cmp.Or(rt.ActorID, "router"),
+		Reason:       rt.Reason,
+		TrustVerdict: map[bool]string{true: TrustVerdictTrusted, false: TrustVerdictUntrusted}[pkt.Trusted],
+		ChannelID:    normalizeDigestChannel(cmp.Or(rt.Channel, pkt.SuggestedChannel)),
+		Metadata:     meta,
+		CreatedAt:    nowISO,
+	})
 }

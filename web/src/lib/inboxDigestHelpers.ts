@@ -117,6 +117,7 @@ export function postDigestAction(
     itemText?: string;
     itemUrl?: string;
     itemTitle?: string;
+    prompt?: string;
   } = {}
 ) {
   return api<DigestActionResponse>(
@@ -141,6 +142,7 @@ export function postDigestAction(
       item_text: opts.itemText,
       item_url: opts.itemUrl,
       item_title: opts.itemTitle,
+      prompt: opts.prompt,
     }
   );
 }

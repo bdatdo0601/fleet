@@ -164,6 +164,11 @@ func TestMultiTrackUnificationCIFoldingAndOpenThread(t *testing.T) {
 					Category string `json:"category"`
 					Title    string `json:"title"`
 				} `json:"packets"`
+				Items []struct {
+					DigestID string `json:"digest_id"`
+					Category string `json:"category"`
+					Title    string `json:"title"`
+				} `json:"items"`
 			}
 			for _, m := range req.Messages {
 				if m.Role == "user" {
@@ -172,29 +177,35 @@ func TestMultiTrackUnificationCIFoldingAndOpenThread(t *testing.T) {
 			}
 			mu.Lock()
 			llmCalls++
-			var anchorID string
-			decs := make([]map[string]any, 0, len(payload.Packets))
-			for _, p := range payload.Packets {
-				if anchorID == "" && p.Category == "agent" {
-					anchorID = p.DigestID
+			var raw []byte
+			if len(payload.Packets) > 0 {
+				routes := make([]map[string]any, 0, len(payload.Packets))
+				for _, p := range payload.Packets {
+					routes = append(routes, map[string]any{
+						"digest_id": p.DigestID,
+						"route":     triageRouteSynthesize,
+						"channel":   "work",
+					})
 				}
-				decs = append(decs, map[string]any{
-					"digest_id":        p.DigestID,
-					"action":           "create_briefing",
-					"notify_mode":      "notify",
-					"priority_score":   75,
-					"channel":          "work",
-					"urgency":          "action",
-					"headline":         "Feature tracks rollout (#261)",
-					"summary":          "Session, PR #261, CI, and release for feature tracks.",
-					"suggested_action": "Review PR #261",
-					"track_label":      p.Title,
-					"track_status":     "active",
-					"live_status":      "Active rollout",
-				})
+				raw, _ = json.Marshal(map[string]any{"routes": routes})
+			} else {
+				cards := make([]map[string]any, 0, len(payload.Items))
+				for _, p := range payload.Items {
+					cards = append(cards, map[string]any{
+						"digest_id":      p.DigestID,
+						"notify_mode":    "notify",
+						"priority_score": 75,
+						"urgency":        "action",
+						"headline":       "Feature tracks rollout (#261)",
+						"summary":        "Session, PR #261, CI, and release for feature tracks.",
+						"track_label":    p.Title,
+						"track_status":   "active",
+						"live_status":    "Active rollout",
+					})
+				}
+				raw, _ = json.Marshal(map[string]any{"cards": cards})
 			}
 			mu.Unlock()
-			raw, _ := json.Marshal(map[string]any{"decisions": decs})
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": string(raw)}}},
 			})

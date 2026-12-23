@@ -1,3 +1,12 @@
+import type {
+  ActiveWorkerBrief,
+  AttachedSessionSummary,
+  AutoHandledSummary,
+  BriefingActionTaken,
+  BriefingLinkedTopic,
+  BriefingSuggestedAction,
+  DeferredDigestSummary,
+} from './briefingTraceTypes';
 import type { JsonObject } from './decode';
 import type { ExternalLink } from './externalLinks';
 import type { SourceSignalStats, StreamProfile } from './triageIntelligenceApi';
@@ -254,6 +263,9 @@ export interface DigestPacket {
   created_at: string;
   updated_at: string;
   raw_events?: DigestRawEvent[];
+  worker_status?: string;
+  worker_run_id?: string;
+  worker_step?: string;
   briefing_id?: string;
 }
 
@@ -263,6 +275,7 @@ export interface DigestPacketsPageResponse {
   has_more?: boolean;
   collecting_count?: number;
   triaging_count?: number;
+  enriching_count?: number;
   deferred_count?: number;
   triaged_count?: number;
   digest_only_count?: number;
@@ -372,50 +385,6 @@ export interface DigestActionResponse {
   briefing?: LiveBriefingItem;
 }
 
-export interface BriefingLinkedTopic {
-  topic_id: string;
-  channel_id: string;
-  slug: string;
-  title: string;
-  status: string;
-  needs_user?: boolean;
-}
-
-export interface AttachedSessionSummary {
-  session_id: string;
-  owner_kind: string;
-  owner_id: string;
-  source?: string;
-  topic_id?: string;
-  topic_slug?: string;
-  explicit_watch?: boolean;
-  attached_by?: string;
-  updated_at?: string;
-}
-
-export interface TopicLinkedBriefing {
-  briefing_id: string;
-  headline: string;
-  state: string;
-  urgency: string;
-  live_status?: string;
-  channel_id?: string;
-  created_at?: string;
-}
-
-export interface SessionOwnerSummary {
-  session_id: string;
-  owner_kind: string;
-  owner_id: string;
-  channel_id?: string;
-  topic_slug?: string;
-  topic_title?: string;
-  briefing_headline?: string;
-  explicit_watch?: boolean;
-  attached_by?: string;
-  updated_at?: string;
-}
-
 export interface LiveBriefingItem {
   id?: string;
   digest_id: string;
@@ -465,6 +434,13 @@ export interface LiveBriefingItem {
   expires_at?: string;
   expiry_condition?: string;
   expiry_reason?: string;
+  trusted?: boolean;
+  worker_status?: string;
+  worker_step?: string;
+  worker_run_id?: string;
+  worker_updated_at?: string;
+  actions_taken?: BriefingActionTaken[];
+  suggested_actions?: BriefingSuggestedAction[];
 }
 
 export interface LiveBriefingCounts {
@@ -493,6 +469,9 @@ export interface LiveBriefingBoard {
   morning?: string[];
   items: LiveBriefingItem[];
   recently_cleared?: LiveBriefingClearedItem[];
+  active_workers?: ActiveWorkerBrief[];
+  deferred_digests?: DeferredDigestSummary[];
+  auto_handled?: AutoHandledSummary[];
   counts: LiveBriefingCounts;
   max_items: number;
   fyi_ttl_hours?: number;
@@ -531,5 +510,7 @@ export interface RuleTestResponse {
   matched_count: number;
   samples: RuleTestSample[];
 }
+
+export * from './briefingTraceTypes';
 
 export * from './eventWorkerTypes';

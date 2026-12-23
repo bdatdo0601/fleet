@@ -372,8 +372,8 @@ func (s *Store) UpdateBriefingSeedMessages(briefingID, content string) error {
 		`UPDATE assistant_messages
 		 SET content = ?
 		 WHERE source = 'briefing_seed'
-		   AND (external_id = ? OR (external_id = '' AND topic_id != '' AND topic_id IN (SELECT topic_id FROM assistant_briefing_topics WHERE briefing_id = ?)))`,
-		content, extID, cleanID,
+		   AND (external_id = ? OR external_id LIKE ? || ':%' OR (topic_id != '' AND topic_id IN (SELECT topic_id FROM assistant_briefing_topics WHERE briefing_id = ?)))`,
+		content, extID, extID, cleanID,
 	)
 	return err
 }
