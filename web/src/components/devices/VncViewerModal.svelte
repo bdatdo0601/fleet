@@ -147,6 +147,78 @@
     }
   }
 
+  function attachRfbClient(client: VncRfbClient) {
+    rfb = client;
+    untrack(() => {
+      client.scaleViewport = viewMode === 'fit';
+      client.clipViewport = viewMode !== 'fit';
+      client.dragViewport = viewMode === 'pan';
+      client.showDotCursor = true;
+      client.viewOnly = viewOnly;
+      client.resizeSession = false;
+    });
+
+    client.addEventListener('connect', () => {
+      if (rfb !== client) {
+        return;
+      }
+
+      connState = 'connected';
+      requiredCreds = [];
+      statusMsg = '';
+    });
+
+    client.addEventListener('disconnect', (ev) => {
+      if (rfb !== client) {
+        return;
+      }
+
+      requiredCreds = [];
+
+      if (connState !== 'error') {
+        connState = 'disconnected';
+
+        if (!(ev.detail.clean || statusMsg)) {
+          statusMsg = 'Connection closed unexpectedly. Tap Reconnect to resume this lease.';
+        }
+      }
+    });
+
+    client.addEventListener('credentialsrequired', (ev) => {
+      if (rfb !== client) {
+        return;
+      }
+
+      requiredCreds = ev.detail.types.length > 0 ? ev.detail.types : ['password'];
+      connState = 'connecting';
+      statusMsg = '';
+    });
+
+    client.addEventListener('securityfailure', (ev) => {
+      if (rfb !== client) {
+        return;
+      }
+
+      const reason = ev.detail.reason ? ` (${ev.detail.reason})` : '';
+
+      requiredCreds = [];
+      connState = 'error';
+      statusMsg = `Authentication failed${reason}. Check your macOS username/password and ensure Screen Sharing or Remote Management allows this user.`;
+    });
+
+    client.addEventListener('clipboard', (ev) => {
+      if (rfb === client) {
+        remoteClipboard = ev.detail.text;
+      }
+    });
+
+    client.addEventListener('desktopname', (ev) => {
+      if (rfb === client) {
+        desktopName = ev.detail.name;
+      }
+    });
+  }
+
   $effect(() => {
     const lease = activeLease;
     const host = screenEl;
@@ -166,85 +238,36 @@
 
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${proto}//${window.location.host}${path}`;
+    let cancelled = false;
 
-    try {
-      const client = createVncRfbClient(host, wsUrl);
-
-      rfb = client;
-      untrack(() => {
-        client.scaleViewport = viewMode === 'fit';
-        client.clipViewport = viewMode !== 'fit';
-        client.dragViewport = viewMode === 'pan';
-        client.showDotCursor = true;
-        client.viewOnly = viewOnly;
-        client.resizeSession = false;
-      });
-
-      client.addEventListener('connect', () => {
-        if (rfb !== client) {
-          return;
-        }
-
-        connState = 'connected';
-        requiredCreds = [];
-        statusMsg = '';
-      });
-
-      client.addEventListener('disconnect', (ev) => {
-        if (rfb !== client) {
-          return;
-        }
-
-        requiredCreds = [];
-
-        if (connState !== 'error') {
-          connState = 'disconnected';
-
-          if (!(ev.detail.clean || statusMsg)) {
-            statusMsg = 'Connection closed unexpectedly. Tap Reconnect to resume this lease.';
+    void createVncRfbClient(host, wsUrl).then(
+      (client) => {
+        if (cancelled) {
+          try {
+            client.disconnect();
+          } catch {
+            return;
           }
-        }
-      });
 
-      client.addEventListener('credentialsrequired', (ev) => {
-        if (rfb !== client) {
           return;
         }
 
-        requiredCreds = ev.detail.types.length > 0 ? ev.detail.types : ['password'];
-        connState = 'connecting';
-        statusMsg = '';
-      });
-
-      client.addEventListener('securityfailure', (ev) => {
-        if (rfb !== client) {
+        attachRfbClient(client);
+      },
+      (err) => {
+        if (cancelled) {
           return;
         }
 
-        const reason = ev.detail.reason ? ` (${ev.detail.reason})` : '';
-
-        requiredCreds = [];
         connState = 'error';
-        statusMsg = `Authentication failed${reason}. Check your macOS username/password and ensure Screen Sharing or Remote Management allows this user.`;
-      });
+        statusMsg = err instanceof Error ? err.message : String(err);
+      }
+    );
 
-      client.addEventListener('clipboard', (ev) => {
-        if (rfb === client) {
-          remoteClipboard = ev.detail.text;
-        }
-      });
-
-      client.addEventListener('desktopname', (ev) => {
-        if (rfb === client) {
-          desktopName = ev.detail.name;
-        }
-      });
-    } catch (err) {
-      connState = 'error';
-      statusMsg = err instanceof Error ? err.message : String(err);
-    }
-
-    return teardownRfb;
+    return () => {
+      cancelled = true;
+      teardownRfb();
+    };
   });
 
   onDestroy(teardownRfb);

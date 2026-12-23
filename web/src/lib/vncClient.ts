@@ -1,4 +1,3 @@
-import RFB from '@novnc/novnc';
 import { isJsonObject, isNumber, isString, type JsonObject } from './decode';
 
 export interface VncEndpointInfo {
@@ -126,7 +125,10 @@ export function sendTextToVnc(client: VncRfbClient, text: string) {
   }
 }
 
-export type VncRfbFactory = (target: HTMLElement, url: string) => VncRfbClient;
+export type VncRfbFactory = (
+  target: HTMLElement,
+  url: string
+) => VncRfbClient | Promise<VncRfbClient>;
 
 let customFactory: VncRfbFactory | null = null;
 
@@ -134,10 +136,13 @@ export function setVncRfbFactoryForTest(fn: VncRfbFactory | null) {
   customFactory = fn;
 }
 
-export function createVncRfbClient(target: HTMLElement, url: string) {
+export async function createVncRfbClient(target: HTMLElement, url: string) {
   if (customFactory) {
     return customFactory(target, url);
   }
 
-  return new RFB(target, url);
+  const { default: RFB } = await import('@novnc/novnc');
+  const client: VncRfbClient = new RFB(target, url);
+
+  return client;
 }

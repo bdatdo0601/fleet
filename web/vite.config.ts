@@ -19,9 +19,56 @@ function keepDistGitkeep() {
   };
 }
 
+// WARNING: @novnc/novnc@1.7 top-level await on VideoDecoder.flush() hangs Android hardware decoders; keep the probe backgrounded and bounded.
+function fixNoVncWebCodecsProbe() {
+  const topLevelAwait = 'supportsWebCodecsH264Decode = await _checkWebCodecsH264DecodeSupport();';
+  const flushCall = 'await decoder.flush();';
+
+  return {
+    name: 'fix-novnc-webcodecs-probe',
+    transform(code: string, id: string) {
+      const normalized = id.replaceAll('\\', '/');
+
+      if (!normalized.endsWith('/@novnc/novnc/core/util/browser.js')) {
+        return null;
+      }
+
+      let next = code;
+
+      if (next.includes(flushCall)) {
+        next = next.replace(
+          flushCall,
+          [
+            'let flushTimer;',
+            'try {',
+            '  await Promise.race([',
+            '    decoder.flush(),',
+            '    new Promise((_, reject) => { flushTimer = setTimeout(() => reject(new Error("WebCodecs probe timeout")), 1500); }),',
+            '  ]);',
+            '} finally {',
+            '  clearTimeout(flushTimer);',
+            '  try { decoder.close(); } catch {}',
+            '}',
+          ].join('\n')
+        );
+      }
+
+      if (next.includes(topLevelAwait)) {
+        next = next.replace(
+          topLevelAwait,
+          'void _checkWebCodecsH264DecodeSupport().then((ok) => { supportsWebCodecsH264Decode = ok; }, () => { supportsWebCodecsH264Decode = false; });'
+        );
+      }
+
+      return next === code ? null : { code: next, map: null };
+    },
+  };
+}
+
 export default defineConfig({
   base: '/',
   plugins: [
+    fixNoVncWebCodecsProbe(),
     tailwindcss(),
     svelte(),
     svelteTesting(),

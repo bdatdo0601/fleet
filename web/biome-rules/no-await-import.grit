@@ -6,6 +6,7 @@ or {
 } where {
   $filename <: r".*/src/.*",
   not $filename <: r".*/src/App\.svelte$",
+  not $filename <: r".*/src/lib/vncClient\.ts$",
   register_diagnostic(
     span=$imp,
     message="Do not use dynamic import() in app source. Use static imports instead."
