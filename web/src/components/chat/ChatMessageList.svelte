@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { groupChatMessages } from '../../lib/chat/activityGroups';
   import type { ChatViewState } from '../../lib/chat/chatActions';
   import { scrollToMessageElement } from '../../lib/chat/chatHelpers';
   import {
@@ -22,6 +23,7 @@
   import Badge from '../Badge.svelte';
   import SvgIcon from '../SvgIcon.svelte';
   import EmptyState from '../ui/EmptyState.svelte';
+  import ChatActivityGroupRow from './ChatActivityGroupRow.svelte';
   import ChatApprovalCard from './ChatApprovalCard.svelte';
   import ChatMarkdown from './ChatMarkdown.svelte';
   import ChatMessageBubble from './ChatMessageBubble.svelte';
@@ -103,6 +105,8 @@
   const STREAM_BUBBLE_CLS = `relative min-w-0 wrap-anywhere break-words ${ASSISTANT_BUBBLE_TONE_CLS}`;
 
   let popoverTarget = $state<{ key: string; message: ChatMessage; topic: TopicRecord } | null>(null);
+
+  const listEntries = $derived(groupChatMessages(mergedMessages));
 
   const msgByID = $derived.by(() => {
     const map = new Map<number, ChatMessage>();
@@ -192,58 +196,64 @@
         {#if s.focusedTopicID}
           <CompactionDivider topicId={s.focusedTopicID} />
         {/if}
-        {#each mergedMessages as m, i (messageDOMKey(m, i))}
-          {@const domKey = messageDOMKey(m, i)}
-          {@const prev = i > 0 ? mergedMessages[i - 1] : null}
-          {@const next = i + 1 < mergedMessages.length ? mergedMessages[i + 1] : null}
-          {@const samePrev = Boolean(prev && prev.role === m.role)}
-          {@const sameNext = Boolean(next && next.role === m.role)}
-          {@const isHighlighted = Boolean(s.highlightedMsgId && String(m.id || '') === s.highlightedMsgId)}
-          <ChatMessageBubble
-            message={m}
-            isFirst={!samePrev}
-            isCont={samePrev}
-            isTail={!sameNext}
-            highlighted={isHighlighted}
-            activeChannel={s.activeChannel}
-            {topicByID}
-            {msgByID}
-            detailVisibility={s.detailVisibility}
-            toneRevision={s.toneRevision}
-            resolveTopicToneFn={resolveTopicTone}
-            onOpenTopicPopover={(_anchor, msg, top) => handleOpenTopicPopover(domKey, msg, top)}
-            {onSetReplyTarget}
-            onScrollToMessage={(msgId) => void scrollToMessage(msgId)}
-            {onPatchTopic}
-            {onFocusTopic}
-            {onMergeTopics}
-            {onWidgetAction}
-            {onRetryFrontier}
-            {onOpenLocationModal}
-            {onRetryOptimisticMessage}
-            {onRemoveOptimisticMessage}
-            {onCallMCPTool}
-            {onEscalateMessage}
-          >
-            {#snippet topicPopover()}
-              {#if popoverTarget?.key === domKey}
-                <ChatTopicPopover
-                  topic={popoverTarget.topic}
-                  message={m}
-                  focusedTopicID={s.focusedTopicID}
-                  onClose={closePopover}
-                  onToggleFocus={(tid) => void onFocusTopic(tid)}
-                  onReply={onSetReplyTarget}
-                  {onMoveTopic}
-                  {onSplitTopic}
-                  onSetTopicStatus={(tid, nextStatus) => void onPatchTopic(tid, { status: nextStatus })}
-                  onToneChanged={() => {
-                    s.toneRevision += 1;
-                  }}
-                />
-              {/if}
-            {/snippet}
-          </ChatMessageBubble>
+        {#each listEntries as entry (entry.kind === 'activity_group' ? entry.id : messageDOMKey(entry.message, entry.index))}
+          {#if entry.kind === 'activity_group'}
+            <ChatActivityGroupRow messages={entry.messages} detailVisibility={s.detailVisibility} />
+          {:else}
+            {@const m = entry.message}
+            {@const i = entry.index}
+            {@const domKey = messageDOMKey(m, i)}
+            {@const prev = i > 0 ? mergedMessages[i - 1] : null}
+            {@const next = i + 1 < mergedMessages.length ? mergedMessages[i + 1] : null}
+            {@const samePrev = Boolean(prev && prev.role === m.role)}
+            {@const sameNext = Boolean(next && next.role === m.role)}
+            {@const isHighlighted = Boolean(s.highlightedMsgId && String(m.id || '') === s.highlightedMsgId)}
+            <ChatMessageBubble
+              message={m}
+              isFirst={!samePrev}
+              isCont={samePrev}
+              isTail={!sameNext}
+              highlighted={isHighlighted}
+              activeChannel={s.activeChannel}
+              {topicByID}
+              {msgByID}
+              detailVisibility={s.detailVisibility}
+              toneRevision={s.toneRevision}
+              resolveTopicToneFn={resolveTopicTone}
+              onOpenTopicPopover={(_anchor, msg, top) => handleOpenTopicPopover(domKey, msg, top)}
+              {onSetReplyTarget}
+              onScrollToMessage={(msgId) => void scrollToMessage(msgId)}
+              {onPatchTopic}
+              {onFocusTopic}
+              {onMergeTopics}
+              {onWidgetAction}
+              {onRetryFrontier}
+              {onOpenLocationModal}
+              {onRetryOptimisticMessage}
+              {onRemoveOptimisticMessage}
+              {onCallMCPTool}
+              {onEscalateMessage}
+            >
+              {#snippet topicPopover()}
+                {#if popoverTarget?.key === domKey}
+                  <ChatTopicPopover
+                    topic={popoverTarget.topic}
+                    message={m}
+                    focusedTopicID={s.focusedTopicID}
+                    onClose={closePopover}
+                    onToggleFocus={(tid) => void onFocusTopic(tid)}
+                    onReply={onSetReplyTarget}
+                    {onMoveTopic}
+                    {onSplitTopic}
+                    onSetTopicStatus={(tid, nextStatus) => void onPatchTopic(tid, { status: nextStatus })}
+                    onToneChanged={() => {
+                      s.toneRevision += 1;
+                    }}
+                  />
+                {/if}
+              {/snippet}
+            </ChatMessageBubble>
+          {/if}
         {/each}
       </div>
 

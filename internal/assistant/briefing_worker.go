@@ -615,11 +615,26 @@ func (e *Engine) appendCollapsedBGWorkerMessage(source, summary string, targets 
 	}
 	var extRef strings.Builder
 	fmt.Fprintf(&extRef, "worker:%s:%d", source, e.nowUTC().UnixNano())
+	targetItems := make([]digestSummaryEntry, 0, len(targets))
 	for _, id := range targets {
 		if strings.HasPrefix(id, "br-") {
 			extRef.WriteString("|briefing:" + id)
+			entry := digestSummaryEntry{BriefingID: id, Title: id, Outcome: "checked"}
+			if br, gErr := e.store.GetBriefingItem(id); gErr == nil && br != nil {
+				entry.Category = br.Category
+				entry.Title = cmp.Or(br.Headline, br.Subject, id)
+				entry.Subject = br.Subject
+			}
+			targetItems = append(targetItems, entry)
 		} else if strings.HasPrefix(id, "dg-") {
 			extRef.WriteString("|digest:" + id)
+			entry := digestSummaryEntry{DigestID: id, Title: id, Outcome: "checked"}
+			if dg, gErr := e.store.GetDigestPacket(id); gErr == nil && dg != nil {
+				entry.Category = dg.Category
+				entry.Title = cmp.Or(dg.Title, dg.Subject, id)
+				entry.Subject = dg.Subject
+			}
+			targetItems = append(targetItems, entry)
 		}
 	}
 	var widgets []WidgetPayload
@@ -627,6 +642,12 @@ func (e *Engine) appendCollapsedBGWorkerMessage(source, summary string, targets 
 		widgets = append(widgets, WidgetPayload{
 			Kind: "work_steps",
 			Data: map[string]any{"steps": steps},
+		})
+	}
+	if len(targetItems) > 0 {
+		widgets = append(widgets, WidgetPayload{
+			Kind: "digest_summary_items",
+			Data: map[string]any{"items": targetItems},
 		})
 	}
 	msg, mErr := e.store.AppendMessage(Message{

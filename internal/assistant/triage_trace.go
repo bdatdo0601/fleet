@@ -251,13 +251,38 @@ func (e *Engine) RecheckBriefingNow(ctx context.Context, briefingID string) (int
 	})
 }
 
-func (e *Engine) appendCollapsedDigestSummaryMessage(reviewed, surfaced, enriching, deferred, autoHandled int, digestIDs []string) {
-	if e == nil || e.store == nil || reviewed == 0 {
+type digestSummaryEntry struct {
+	DigestID   string `json:"digest_id"`
+	Category   string `json:"category,omitempty"`
+	Title      string `json:"title"`
+	Subject    string `json:"subject,omitempty"`
+	Outcome    string `json:"outcome"` // briefed | enriching | rechecking | deferred | resolved | escalated | digest_only | checked
+	Reason     string `json:"reason,omitempty"`
+	BriefingID string `json:"briefing_id,omitempty"`
+}
+
+func (e *Engine) appendCollapsedDigestSummaryMessage(entries []digestSummaryEntry) {
+	if e == nil || e.store == nil || len(entries) == 0 {
 		return
 	}
 	ch, err := e.store.GetChannel("general")
 	if err != nil || ch == nil {
 		return
+	}
+	var surfaced, enriching, deferred, escalated, autoHandled int
+	for _, it := range entries {
+		switch it.Outcome {
+		case "briefed":
+			surfaced++
+		case "enriching", "rechecking":
+			enriching++
+		case "deferred":
+			deferred++
+		case "escalated":
+			escalated++
+		case "resolved", "digest_only":
+			autoHandled++
+		}
 	}
 	var parts []string
 	if surfaced > 0 {
@@ -269,25 +294,44 @@ func (e *Engine) appendCollapsedDigestSummaryMessage(reviewed, surfaced, enrichi
 	if deferred > 0 {
 		parts = append(parts, fmt.Sprintf("%d deferred", deferred))
 	}
+	if escalated > 0 {
+		parts = append(parts, fmt.Sprintf("%d escalated", escalated))
+	}
 	if autoHandled > 0 {
 		parts = append(parts, fmt.Sprintf("%d auto-handled", autoHandled))
 	}
-	headline := fmt.Sprintf("Triaged %d digest%s", reviewed, pluralS(reviewed))
+	headline := fmt.Sprintf("Triaged %d digest%s", len(entries), pluralS(len(entries)))
 	if len(parts) > 0 {
 		headline += " · " + strings.Join(parts, ", ")
 	}
+	var body strings.Builder
+	body.WriteString(headline)
+	body.WriteString("\n\n")
+	for _, it := range entries {
+		label := cmp.Or(it.Category, "event")
+		title := cmp.Or(strings.TrimSpace(it.Title), it.Subject, it.DigestID)
+		fmt.Fprintf(&body, "- **%s** %s — %s", label, title, it.Outcome)
+		if r := strings.TrimSpace(it.Reason); r != "" {
+			fmt.Fprintf(&body, " (%s)", r)
+		}
+		body.WriteByte('\n')
+	}
 	firstDigestID := "batch"
-	if len(digestIDs) > 0 && strings.TrimSpace(digestIDs[0]) != "" {
-		firstDigestID = strings.TrimSpace(digestIDs[0])
+	if id := strings.TrimSpace(entries[0].DigestID); id != "" {
+		firstDigestID = id
 	}
 	extRef := fmt.Sprintf("digest:%s:%d", firstDigestID, e.nowUTC().UnixNano())
 	msg, mErr := e.store.AppendMessage(Message{
 		ChannelID:    ch.ID,
 		ContextEpoch: ch.ContextEpoch,
 		Role:         "assistant",
-		Content:      headline,
+		Content:      strings.TrimSpace(body.String()),
 		Source:       "digest_summary",
 		ExternalID:   extRef,
+		Widgets: []WidgetPayload{{
+			Kind: "digest_summary_items",
+			Data: map[string]any{"items": entries},
+		}},
 	})
 	if mErr == nil {
 		e.publishEvent(StreamEvent{Type: "message.created", ChannelID: ch.ID, Data: msg})

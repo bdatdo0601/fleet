@@ -1,5 +1,10 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import {
+    extractDigestSummaryItems,
+    extractTraceRefFromMessage,
+    firstLineSummary,
+  } from '../../lib/chat/activityGroups';
   import { createDoubleTapDetector, isInteractiveTapTarget } from '../../lib/chat/doubleTap';
   import {
     ASSISTANT_BUBBLE_TONE_CLS,
@@ -158,28 +163,9 @@
   const isSilentActivity = $derived(!isUser && (isSilentActivitySource(sourceStr) || isLegacyMatchedUpdate));
   const isCollapsibleActivity = $derived(!isUser && isCollapsibleActivitySource(sourceStr));
 
-  const collapsibleSummary = $derived.by(() => {
-    const first = (message.content || '').split('\n').find((l) => l.trim().length > 0) ?? '';
-
-    return first.replace(/^#{1,6}\s*/, '').trim().slice(0, 110);
-  });
-
-  const traceRef = $derived.by<{ type: 'briefing' | 'digest'; id: string } | null>(() => {
-    const ext = isString(message.external_id) ? message.external_id : '';
-    const brMatch = ext.match(/briefing:(br-[a-z0-9-]+)/i);
-
-    if (brMatch?.[1]) {
-      return { type: 'briefing', id: brMatch[1] };
-    }
-
-    const dgMatch = ext.match(/digest:(dg-[a-z0-9-]+)/i);
-
-    if (dgMatch?.[1]) {
-      return { type: 'digest', id: dgMatch[1] };
-    }
-
-    return null;
-  });
+  const collapsibleSummary = $derived(firstLineSummary(message.content));
+  const traceRef = $derived(extractTraceRefFromMessage(message));
+  const digestItems = $derived(extractDigestSummaryItems(message));
 
   const activityMeta = $derived(
     isSilentActivity ? silentActivityMeta(sourceStr || 'event_context') : null
@@ -429,6 +415,7 @@
       {displayContent}
       {hasCopyText}
       {traceRef}
+      {digestItems}
       {widgetPartition}
       {detailVisibility}
     />
