@@ -1277,3 +1277,309 @@ func TestEdgeHostCookieHandoffRexAndStepUp(t *testing.T) {
 		t.Fatalf("expected 200 for declared frame_ancestor origin, got %d", ancestorRec.Code)
 	}
 }
+
+func TestWantsJSONAuthError(t *testing.T) {
+	tests := []struct {
+		name     string
+		url      string
+		isPlugin bool
+		headers  map[string]string
+		want     bool
+	}{
+		{
+			name: "direct document navigation",
+			url:  "https://fleet.example.com/",
+			headers: map[string]string{
+				"Sec-Fetch-Mode": "navigate",
+				"Sec-Fetch-Dest": "document",
+				"Accept":         "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+			},
+			want: false,
+		},
+		{
+			name: "service worker navigation on core root",
+			url:  "https://fleet.example.com/",
+			headers: map[string]string{
+				"Sec-Fetch-Mode": "navigate",
+				"Sec-Fetch-Dest": "empty",
+				"Sec-Fetch-Site": "same-origin",
+				"Accept":         "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+			},
+			want: false,
+		},
+		{
+			name:     "service worker navigation on plugin path",
+			url:      "https://bigboi.fleet.example.com/studio",
+			isPlugin: true,
+			headers: map[string]string{
+				"Sec-Fetch-Mode": "navigate",
+				"Sec-Fetch-Dest": "empty",
+				"Sec-Fetch-Site": "same-origin",
+				"Accept":         "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+			},
+			want: false,
+		},
+		{
+			name: "iframe navigation",
+			url:  "https://fleet.example.com/widget",
+			headers: map[string]string{
+				"Sec-Fetch-Dest": "iframe",
+				"Accept":         "text/html",
+			},
+			want: false,
+		},
+		{
+			name: "frame navigation",
+			url:  "https://fleet.example.com/widget",
+			headers: map[string]string{
+				"Sec-Fetch-Dest": "frame",
+				"Accept":         "text/html",
+			},
+			want: false,
+		},
+		{
+			name: "fencedframe navigation",
+			url:  "https://fleet.example.com/widget",
+			headers: map[string]string{
+				"Sec-Fetch-Dest": "fencedframe",
+				"Accept":         "text/html",
+			},
+			want: false,
+		},
+		{
+			name: "nested-document navigation",
+			url:  "https://fleet.example.com/widget",
+			headers: map[string]string{
+				"Sec-Fetch-Dest": "nested-document",
+				"Accept":         "text/html",
+			},
+			want: false,
+		},
+		{
+			name: "core v1 API path without navigate",
+			url:  "https://fleet.example.com/v1/overview",
+			headers: map[string]string{
+				"Sec-Fetch-Mode": "cors",
+				"Sec-Fetch-Dest": "empty",
+				"Accept":         "*/*",
+			},
+			want: true,
+		},
+		{
+			name: "core v1 API path even with navigate",
+			url:  "https://fleet.example.com/v1/overview",
+			headers: map[string]string{
+				"Sec-Fetch-Mode": "navigate",
+				"Sec-Fetch-Dest": "document",
+				"Accept":         "text/html",
+			},
+			want: true,
+		},
+		{
+			name: "browser fetch root build probe",
+			url:  "https://fleet.example.com/",
+			headers: map[string]string{
+				"Sec-Fetch-Mode": "cors",
+				"Sec-Fetch-Dest": "empty",
+				"Accept":         "*/*",
+			},
+			want: true,
+		},
+		{
+			name:     "plugin API fetch same-origin",
+			url:      "https://bigboi.fleet.example.com/api/items",
+			isPlugin: true,
+			headers: map[string]string{
+				"Sec-Fetch-Mode": "same-origin",
+				"Sec-Fetch-Dest": "empty",
+				"Accept":         "*/*",
+			},
+			want: true,
+		},
+		{
+			name:     "plugin API fetch cors",
+			url:      "https://bigboi.fleet.example.com/api/items",
+			isPlugin: true,
+			headers: map[string]string{
+				"Sec-Fetch-Mode": "cors",
+				"Sec-Fetch-Dest": "empty",
+				"Accept":         "*/*",
+			},
+			want: true,
+		},
+		{
+			name: "script subresource",
+			url:  "https://fleet.example.com/assets/app.js",
+			headers: map[string]string{
+				"Sec-Fetch-Mode": "no-cors",
+				"Sec-Fetch-Dest": "script",
+				"Accept":         "*/*",
+			},
+			want: true,
+		},
+		{
+			name: "serviceworker subresource",
+			url:  "https://fleet.example.com/sw.js",
+			headers: map[string]string{
+				"Sec-Fetch-Mode": "same-origin",
+				"Sec-Fetch-Dest": "serviceworker",
+				"Accept":         "*/*",
+			},
+			want: true,
+		},
+		{
+			name: "image subresource",
+			url:  "https://fleet.example.com/icon.png",
+			headers: map[string]string{
+				"Sec-Fetch-Mode": "no-cors",
+				"Sec-Fetch-Dest": "image",
+				"Accept":         "image/png,*/*",
+			},
+			want: true,
+		},
+		{
+			name: "explicit JSON accept without navigate",
+			url:  "https://fleet.example.com/",
+			headers: map[string]string{
+				"Accept": "application/json",
+			},
+			want: true,
+		},
+		{
+			name: "explicit JSON accept with navigate",
+			url:  "https://fleet.example.com/",
+			headers: map[string]string{
+				"Sec-Fetch-Mode": "navigate",
+				"Sec-Fetch-Dest": "empty",
+				"Accept":         "application/json",
+			},
+			want: true,
+		},
+		{
+			name: "plain HTTP client without fetch metadata",
+			url:  "https://fleet.example.com/",
+			headers: map[string]string{
+				"Accept": "*/*",
+			},
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.url, nil)
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			if got := wantsJSONAuthError(req, tc.isPlugin); got != tc.want {
+				t.Fatalf("wantsJSONAuthError(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEdgeAuthServiceWorkerNavigationRedirectsToLogin(t *testing.T) {
+	stateDir := t.TempDir()
+	if _, err := EnsureEdgeToken(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := auth.EnsureIdentityKey(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.EnsureSessionKey(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.SaveConfig(stateDir, auth.Config{
+		Enabled:      true,
+		Issuer:       "https://id.fleet.example.com",
+		ClientID:     "fleet-edge-sso",
+		ClientSecret: "sec-1",
+		CookieDomain: ".fleet.example.com",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+
+	pluginDir := filepath.Join(t.TempDir(), "big-boi")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{"name":"big-boi","version":"1.0.0","service":{"upstream":"` + upstream.URL + `"},"edge":{"subdomain":"bigboi","exposure":"mesh_only","auth":{"mode":"sso","cookie_scope":"parent"}}}`
+	if err := os.WriteFile(filepath.Join(pluginDir, "manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.Install(stateDir, pluginDir); err != nil {
+		t.Fatal(err)
+	}
+
+	proxyHandler, err := newHTTPSProxyWithTracker(upstream.URL, stateDir, newEdgeConnTracker(), nil, func(context.Context) (DNSSnapshot, error) {
+		return DNSSnapshot{
+			Domain:          "fleet.example.com",
+			Enabled:         true,
+			LighthouseIP:    "10.213.0.1",
+			RevocationEpoch: 1,
+			ActiveDevices: map[string]EdgeDeviceInfo{
+				"10.213.0.2": {Name: "laptop", IP: "10.213.0.2", Group: "admin", Profile: "personal", CertID: "cert-1"},
+			},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Core root navigation proxied through Chrome Service Worker -> 302 with no-store.
+	coreReq := httptest.NewRequest(http.MethodGet, "https://fleet.example.com/", nil)
+	coreReq.Host = "fleet.example.com"
+	coreReq.RemoteAddr = "10.213.0.2:51001"
+	coreReq.Header.Set("Sec-Fetch-Mode", "navigate")
+	coreReq.Header.Set("Sec-Fetch-Dest", "empty")
+	coreReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	coreReq.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	coreRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(coreRec, coreReq)
+
+	wantCoreLoc := "/_fleet/auth/login?return_to=" + url.QueryEscape("https://fleet.example.com/")
+	if coreRec.Code != http.StatusFound || coreRec.Header().Get("Location") != wantCoreLoc {
+		t.Fatalf("expected core SW nav 302 to %q, got %d loc=%q body=%q", wantCoreLoc, coreRec.Code, coreRec.Header().Get("Location"), coreRec.Body.String())
+	}
+	if gotCC := coreRec.Header().Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store on core redirect, got %q", gotCC)
+	}
+
+	// 2. Plugin subdomain navigation proxied through Chrome Service Worker -> 302 to canonical parent login with no-store.
+	pluginReq := httptest.NewRequest(http.MethodGet, "https://bigboi.fleet.example.com/studio", nil)
+	pluginReq.Host = "bigboi.fleet.example.com"
+	pluginReq.RemoteAddr = "10.213.0.2:51002"
+	pluginReq.Header.Set("Sec-Fetch-Mode", "navigate")
+	pluginReq.Header.Set("Sec-Fetch-Dest", "empty")
+	pluginReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	pluginReq.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	pluginRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(pluginRec, pluginReq)
+
+	wantPluginLoc := "https://fleet.example.com/_fleet/auth/login?return_to=" + url.QueryEscape("https://bigboi.fleet.example.com/studio")
+	if pluginRec.Code != http.StatusFound || pluginRec.Header().Get("Location") != wantPluginLoc {
+		t.Fatalf("expected plugin SW nav 302 to %q, got %d loc=%q body=%q", wantPluginLoc, pluginRec.Code, pluginRec.Header().Get("Location"), pluginRec.Body.String())
+	}
+	if gotCC := pluginRec.Header().Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store on plugin redirect, got %q", gotCC)
+	}
+
+	// 3. Unauthenticated fetch('/') build probe still gets 401 JSON with login_url.
+	probeReq := httptest.NewRequest(http.MethodGet, "https://fleet.example.com/", nil)
+	probeReq.Host = "fleet.example.com"
+	probeReq.RemoteAddr = "10.213.0.2:51003"
+	probeReq.Header.Set("Sec-Fetch-Mode", "cors")
+	probeReq.Header.Set("Sec-Fetch-Dest", "empty")
+	probeReq.Header.Set("Accept", "*/*")
+	probeRec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(probeRec, probeReq)
+
+	if probeRec.Code != http.StatusUnauthorized || !strings.Contains(probeRec.Body.String(), `"login_url":"/_fleet/auth/login"`) {
+		t.Fatalf("expected fetch('/') probe 401 JSON with login_url, got %d %q", probeRec.Code, probeRec.Body.String())
+	}
+}

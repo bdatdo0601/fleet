@@ -321,13 +321,7 @@ export function applyViewportMetrics(drawerOpen: boolean, drawerRootEl: HTMLElem
 }
 
 export function parseSettingsTab(tab: string) {
-  if (
-    tab === 'models' ||
-    tab === 'integrations' ||
-    tab === 'sandbox' ||
-    tab === 'alerts' ||
-    tab === 'timers'
-  ) {
+  if (tab === 'models' || tab === 'alerts' || tab === 'timers') {
     return tab;
   }
 

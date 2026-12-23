@@ -267,6 +267,7 @@ func (svc *Service) buildPluginPacks(ctx context.Context, inst plugins.Installed
 			if raw, err := os.ReadFile(filepath.Join(sDir, "SKILL.md")); err == nil {
 				pk.SkillContent = string(raw)
 			}
+			pk.SkillName = extractSkillFrontmatterName(pk.SkillContent, filepath.Base(filepath.FromSlash(pm.SkillDir)))
 		}
 		// Discover live tools from daemon /mcp endpoint (non-fatal if plugin offline during boot)
 		if pm.Endpoint != "" && ctx != nil {
@@ -304,6 +305,7 @@ func (svc *Service) hydrateDiskPack(pk *Pack) {
 	packDir := filepath.Join(svc.packsDir, pk.Slug)
 	if raw, err := os.ReadFile(filepath.Join(packDir, "SKILL.md")); err == nil {
 		pk.SkillContent = string(raw)
+		pk.SkillName = extractSkillFrontmatterName(pk.SkillContent, pk.Slug)
 	}
 	if _, err := os.Stat(filepath.Join(packDir, "ui", "index.html")); err == nil {
 		pk.HasUI = true
@@ -334,6 +336,27 @@ func (svc *Service) hydrateDiskPack(pk *Pack) {
 			}
 		}
 	}
+}
+
+func extractSkillFrontmatterName(content, fallback string) string {
+	trimmed := strings.TrimSpace(content)
+	if after, ok := strings.CutPrefix(trimmed, "---"); ok {
+		rest := after
+		rest = strings.TrimPrefix(rest, "\r\n")
+		rest = strings.TrimPrefix(rest, "\n")
+		if fm, _, ok := strings.Cut(rest, "\n---"); ok {
+			for line := range strings.SplitSeq(fm, "\n") {
+				k, val, found := strings.Cut(strings.TrimSpace(line), ":")
+				if !found || !strings.EqualFold(strings.TrimSpace(k), "name") {
+					continue
+				}
+				if name := strings.Trim(strings.TrimSpace(val), `"'`); name != "" {
+					return name
+				}
+			}
+		}
+	}
+	return strings.TrimSpace(fallback)
 }
 
 func matchAnyGlob(patterns []string, name string) bool {
@@ -371,6 +394,7 @@ func (svc *Service) ListPacks(p Principal) []PackSummary {
 			Description: pk.Description,
 			Runtime:     string(pk.Runtime),
 			PluginName:  pk.PluginName,
+			SkillName:   pk.SkillName,
 			ToolCount:   pk.ToolCount,
 			ReadOnly:    pk.ReadOnly,
 			Repos:       pk.Exposure.Repos,

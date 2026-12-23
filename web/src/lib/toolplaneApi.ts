@@ -18,6 +18,7 @@ export interface ToolPack {
   description?: string;
   runtime: string;
   plugin_name?: string;
+  skill_name?: string;
   active_version?: string;
   sha256?: string;
   trust_status?: string;

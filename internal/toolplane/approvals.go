@@ -106,7 +106,7 @@ func (h *ApprovalHub) Create(a Approval) (Approval, error) {
 	base := h.baseURL
 	h.mu.Unlock()
 	if base != "" && a.ApprovalURL == "" {
-		a.ApprovalURL = base + "/#tools/approvals/" + a.ID
+		a.ApprovalURL = base + "/#agent/tools/approvals/" + a.ID
 	}
 	rulesJSON, _ := json.Marshal(a.MatchedRules)
 	metaJSON, _ := json.Marshal(a.Metadata)

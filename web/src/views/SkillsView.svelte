@@ -14,6 +14,7 @@
   import { api, createAbortScope } from "../lib/api";
   import { reconcileKeyedArray } from "../lib/reconcile";
   import { appStore } from "../lib/stores/app.svelte";
+  import { listAdminPacks, type ToolPack } from "../lib/toolplaneApi";
   import type { NavContext } from "../lib/types";
 
   interface Props {
@@ -43,6 +44,10 @@
   function parseSkillsTab(raw: string) {
     const clean = raw.trim();
 
+    if (clean.startsWith("edit/") || clean.startsWith("library/") || clean.startsWith("new/")) {
+      return "library" satisfies SkillsTabId;
+    }
+
     switch (clean) {
       case "roles":
       case "agent":
@@ -62,11 +67,30 @@
   });
 
   let skills = $state<SkillRecord[]>([]);
+  let packs = $state<ToolPack[]>([]);
   let skillsLoadedOnce = $state(false);
   let skillsLoading = $state(false);
   let skillsError = $state("");
   let skillQuery = $state("");
+  let deepLinkHandled = $state("");
+
   const visibleSkills = $derived(filterSkills(skills, skillQuery));
+
+  function linkedPacksForSkill(sk: SkillRecord) {
+    const skName = sk.name.toLowerCase();
+
+    const refs = new Set([
+      ...(sk.tool_packs ?? []).map((p) => p.toLowerCase()),
+      ...(sk.mcp_servers ?? []).map((m) => m.toLowerCase()),
+    ]);
+
+    return packs.filter((pk) => {
+      const pkSlug = pk.slug.toLowerCase();
+      const pkSkill = (pk.skill_name ?? "").toLowerCase();
+
+      return pkSlug === skName || (pkSkill !== "" && pkSkill === skName) || refs.has(pkSlug);
+    });
+  }
 
   function doRefresh() {
     if (ctx?.refresh) {
@@ -94,19 +118,20 @@
 
     skillsError = "";
 
+    const emptyPacks: ToolPack[] = [];
+
     try {
-      const res = await api<{ skills?: SkillRecord[] }>(
-        "GET",
-        "/v1/assistant/skills",
-        undefined,
-        { signal }
-      );
+      const [res, loadedPacks] = await Promise.all([
+        api<{ skills?: SkillRecord[] }>("GET", "/v1/assistant/skills", undefined, { signal }),
+        listAdminPacks().catch(() => emptyPacks),
+      ]);
 
       if (signal.aborted) {
         return;
       }
 
       skills = reconcileKeyedArray(skills, res.skills || [], (sk) => sk.name);
+      packs = loadedPacks;
       skillsError = "";
       skillsLoadedOnce = true;
       skillsLoading = false;
@@ -140,6 +165,42 @@
     return scope.dispose;
   });
 
+  $effect(() => {
+    const raw = activeSubRoute.trim();
+
+    if (!raw || deepLinkHandled === raw) {
+      return;
+    }
+
+    if (raw.startsWith("edit/")) {
+      const slug = decodeURIComponent(raw.slice("edit/".length));
+
+      if (slug) {
+        deepLinkHandled = raw;
+        void editSkill(slug);
+      }
+    } else if (raw.startsWith("library/")) {
+      const slug = decodeURIComponent(raw.slice("library/".length));
+
+      if (slug) {
+        deepLinkHandled = raw;
+        skillQuery = slug;
+      }
+    } else if (raw.startsWith("new/")) {
+      const packSlug = decodeURIComponent(raw.slice("new/".length));
+
+      if (packSlug) {
+        deepLinkHandled = raw;
+        appStore.openModal(`New Skill for ${packSlug}`, SkillEditorModal, {
+          existing: null,
+          initialPackSlug: packSlug,
+          onSaved: doRefresh,
+          onNavigate: doNavigate,
+        });
+      }
+    }
+  });
+
   function openNewSkill() {
     appStore.openModal("New SKILL.md", SkillEditorModal, {
       existing: null,
@@ -163,6 +224,7 @@
       appStore.openModal(`Edit ${detail.skill.name}`, SkillEditorModal, {
         existing: detail.skill,
         onSaved: doRefresh,
+        onNavigate: doNavigate,
       });
     } catch (err) {
       appStore.toast(err instanceof Error ? err.message : String(err), "error");
@@ -279,6 +341,7 @@
           <EmptyState description="No skills match that filter." />
         {:else}
           {#each visibleSkills as sk (sk.name)}
+            {@const linkedPacks = linkedPacksForSkill(sk)}
             {@const hasMetaBadges =
               Boolean(sk.plugin_name) ||
               Boolean(sk.exposure) ||
@@ -290,7 +353,9 @@
               Boolean(sk.source?.source) ||
               Boolean(sk.files && sk.files.length > 0) ||
               Boolean(sk.model) ||
+              Boolean(sk.tool_packs && sk.tool_packs.length > 0) ||
               Boolean(sk.mcp_servers && sk.mcp_servers.length > 0) ||
+              linkedPacks.length > 0 ||
               Boolean(sk.tags && sk.tags.length > 0)}
             <Card as="article">
               <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
@@ -338,8 +403,32 @@
                   {#if sk.model}
                     <Badge text={sk.model} variant="info" />
                   {/if}
-                  {#each sk.mcp_servers || [] as m (m)}
-                    <Badge text={`mcp:${m}`} variant="info" />
+                  {#each linkedPacks as pk (pk.slug)}
+                    <button
+                      type="button"
+                      class="rounded border border-accent/40 bg-accent/10 px-1.5 py-0.5 text-[11px] font-medium text-accent hover:bg-accent/20"
+                      onclick={() => doNavigate(`#agent/tools/packs/${encodeURIComponent(pk.slug)}`)}
+                    >
+                      pack:{pk.slug} ({pk.tool_count}) →
+                    </button>
+                  {/each}
+                  {#each (sk.tool_packs || []).filter((tp) => !linkedPacks.some((pk) => pk.slug === tp)) as tp (tp)}
+                    <button
+                      type="button"
+                      class="rounded border border-border px-1.5 py-0.5 text-[11px] font-medium text-text-muted hover:bg-surface-alt"
+                      onclick={() => doNavigate(`#agent/tools/packs/${encodeURIComponent(tp)}`)}
+                    >
+                      pack:{tp} →
+                    </button>
+                  {/each}
+                  {#each (sk.mcp_servers || []).filter((m) => !(linkedPacks.some((pk) => pk.slug === m) || (sk.tool_packs || []).includes(m))) as m (m)}
+                    <button
+                      type="button"
+                      class="rounded border border-border px-1.5 py-0.5 text-[11px] font-medium text-info hover:bg-surface-alt"
+                      onclick={() => doNavigate(`#agent/tools/packs/${encodeURIComponent(m)}`)}
+                    >
+                      mcp:{m} →
+                    </button>
                   {/each}
                   {#each sk.local_mcp_servers || [] as lm (lm)}
                     <Badge text={`local-mcp:${lm}`} variant="warn" />

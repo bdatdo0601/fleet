@@ -5,6 +5,7 @@
   import ActionsView from "./ActionsView.svelte";
   import MemoryView from "./MemoryView.svelte";
   import SkillsView from "./SkillsView.svelte";
+  import ToolsView from "./ToolsView.svelte";
   import TriageView from "./TriageView.svelte";
 
   interface Props {
@@ -23,6 +24,13 @@
       return {
         section: "skills" as const,
         childSub: activeSub.slice("skills".length).replace(/^\//, ""),
+      };
+    }
+
+    if (isAdmin && (activeSub === "tools" || activeSub.startsWith("tools/"))) {
+      return {
+        section: "tools" as const,
+        childSub: activeSub.slice("tools".length).replace(/^\//, ""),
       };
     }
 
@@ -64,6 +72,7 @@
 
   const workspaceTabs = $derived([
     { id: "skills" as const, label: "Skills" },
+    { id: "tools" as const, label: "Tools" },
     { id: "actions" as const, label: "Actions" },
     { id: "triage" as const, label: "Triage" },
     { id: "memory" as const, label: "Memory", count: pendingProposals > 0 ? pendingProposals : null },
@@ -83,7 +92,7 @@
     <h1 class="fn-heading m-0 text-[20px] font-bold">Agent</h1>
     <p class="m-0 mt-0.5 text-[13px] text-text-soft">
       {#if appStore.isAdmin}
-        Skills library, composer actions, directives, observational memory, and shared cross-harness memory
+        Skills library, Tool Packs, MCP integrations, sandbox &amp; host policy, actions, triage, and shared memory
       {:else}
         Shared cross-harness memory store &amp; curator
       {/if}
@@ -103,6 +112,8 @@
 
 {#if parsed.section === "skills" && appStore.isAdmin}
   <SkillsView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/skills" />
+{:else if parsed.section === "tools" && appStore.isAdmin}
+  <ToolsView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/tools" />
 {:else if parsed.section === "actions" && appStore.isAdmin}
   <ActionsView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/actions" />
 {:else if parsed.section === "triage" && appStore.isAdmin}
