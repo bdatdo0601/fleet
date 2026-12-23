@@ -15,24 +15,18 @@ import (
 )
 
 func TestCLIMemoryV3WorkflowReflectorGraphAndImport(t *testing.T) {
-	f, _, tmp := setupCLIServer(t)
+	f, eng, _, tmp := setupCLIAssistantServer(t)
 	home := filepath.Join(tmp, "home")
 	cacheDir := filepath.Join(tmp, "cache")
 	t.Setenv("HOME", home)
 	t.Setenv("FLEET_CACHE_DIR", cacheDir)
 
-	runCLI := func(opRef string, args ...string) (int, string, string) {
+	runCLI := func(args ...string) (int, string, string) {
 		var out, errBuf bytes.Buffer
 		rc := Run(args, &IO{
 			Stdin:  strings.NewReader(""),
 			Stdout: &out,
 			Stderr: &errBuf,
-			ReadOPRef: func(ref string) (string, error) {
-				if ref != "op://Private/OpenRouter/api_key" {
-					t.Fatalf("unexpected op ref %q", ref)
-				}
-				return opRef, nil
-			},
 		})
 		return rc, out.String(), errBuf.String()
 	}
@@ -52,15 +46,17 @@ func TestCLIMemoryV3WorkflowReflectorGraphAndImport(t *testing.T) {
 	}))
 	defer llmSrv.Close()
 
-	// 1. Setup reflector via 1Password op-ref + openrouter.
-	rc, out, errOut := runCLI("sk-or-v1-testsecret4321",
-		"memory", "reflector", "setup",
-		"--provider", "openrouter",
-		"--url", llmSrv.URL,
-		"--model", "openai/gpt-6-luna",
-		"--op-ref", "op://Private/OpenRouter/api_key",
-		"--zdr",
-	)
+	cfg := eng.Config()
+	cfg.BaseURL = llmSrv.URL
+	cfg.APIKey = "sk-or-v1-testsecret4321"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	rc, out, errOut := runCLI("assistant", "setup", "--reflector-model", "example/reflect", "--no-test")
+	if rc != 0 || eng.Config().Models.Reflector != "example/reflect" {
+		t.Fatalf("assistant setup: rc=%d out=%q err=%q", rc, out, errOut)
+	}
+	rc, out, errOut = runCLI("memory", "reflector", "setup")
 	if rc != 0 || !strings.Contains(out, "sk-or-v1...4321") || strings.Contains(out, "testsecret") {
 		t.Fatalf("reflector setup failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
@@ -78,7 +74,7 @@ metadata:
 Plan fewest PRs possible.
 `), 0o644)
 
-	rc, out, errOut = runCLI("", "memory", "import")
+	rc, out, errOut = runCLI("memory", "import")
 	if rc != 0 || !strings.Contains(out, "+1 created") {
 		t.Fatalf("memory import failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
@@ -90,49 +86,49 @@ Plan fewest PRs possible.
 	}); err != nil {
 		t.Fatal(err)
 	}
-	rc, out, errOut = runCLI("", "memory", "reflect")
+	rc, out, errOut = runCLI("memory", "reflect")
 	if rc != 0 || !strings.Contains(out, "repo:demo-app") {
 		t.Fatalf("memory reflect failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
 
 	// 4. Set, update, revert, link, feedback, graph, search, decay, context, rm.
-	rc, out, errOut = runCLI("", "memory", "set", "global/small-changes", "Keep edits small and focused.", "--kind", "preference", "--pinned")
+	rc, out, errOut = runCLI("memory", "set", "global/small-changes", "Keep edits small and focused.", "--kind", "preference", "--pinned")
 	if rc != 0 || !strings.Contains(out, "created global/small-changes") {
 		t.Fatalf("memory set failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
-	rc, out, errOut = runCLI("", "memory", "set", "global/small-changes", "Updated body v2.", "--kind", "preference")
+	rc, out, errOut = runCLI("memory", "set", "global/small-changes", "Updated body v2.", "--kind", "preference")
 	if rc != 0 || !strings.Contains(out, "updated global/small-changes") {
 		t.Fatalf("memory set v2 failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
-	rc, out, errOut = runCLI("", "memory", "revert", "global/small-changes", "--rev", "1")
+	rc, out, errOut = runCLI("memory", "revert", "global/small-changes", "--rev", "1")
 	if rc != 0 || !strings.Contains(out, "rev 3") {
 		t.Fatalf("memory revert failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
-	rc, out, errOut = runCLI("", "memory", "link", "global/small-changes", "supports", "global/prefer-few-prs", "--reason", "pr hygiene")
+	rc, out, errOut = runCLI("memory", "link", "global/small-changes", "supports", "global/prefer-few-prs", "--reason", "pr hygiene")
 	if rc != 0 || !strings.Contains(out, "-[supports]->") {
 		t.Fatalf("memory link failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
-	rc, out, errOut = runCLI("", "memory", "feedback", "global/small-changes", "helpful")
+	rc, out, errOut = runCLI("memory", "feedback", "global/small-changes", "helpful")
 	if rc != 0 || !strings.Contains(out, "activation=") {
 		t.Fatalf("memory feedback failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
-	rc, out, errOut = runCLI("", "memory", "graph", "--scope", "global")
+	rc, out, errOut = runCLI("memory", "graph", "--scope", "global")
 	if rc != 0 || !strings.Contains(out, "edges: 1") {
 		t.Fatalf("memory graph failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
-	rc, out, errOut = runCLI("", "memory", "decay")
+	rc, out, errOut = runCLI("memory", "decay")
 	if rc != 0 || !strings.Contains(out, "decay sweep:") {
 		t.Fatalf("memory decay failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
-	rc, out, errOut = runCLI("", "memory", "search", "focused")
+	rc, out, errOut = runCLI("memory", "search", "focused")
 	if rc != 0 || !strings.Contains(out, "small-changes") {
 		t.Fatalf("memory search failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
-	rc, out, errOut = runCLI("", "memory", "context", "--repo", "demo-app")
+	rc, out, errOut = runCLI("memory", "context", "--repo", "demo-app")
 	if rc != 0 || !strings.Contains(out, "[global/small-changes]") {
 		t.Fatalf("memory context failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}
-	rc, out, errOut = runCLI("", "memory", "rm", "global/small-changes")
+	rc, out, errOut = runCLI("memory", "rm", "global/small-changes")
 	if rc != 0 || !strings.Contains(out, "removed global/small-changes") {
 		t.Fatalf("memory rm failed: rc=%d out=%q err=%q", rc, out, errOut)
 	}

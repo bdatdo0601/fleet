@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"flag"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -51,15 +50,6 @@ func printReflectorStatus(cio *IO, st memory.ReflectorStatus) {
 
 func cmdMemoryReflectorSetup(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("memory reflector setup", flag.ContinueOnError)
-	provider := fs.String("provider", "openrouter", "LLM provider (openrouter|openai|ollama|custom)")
-	baseURL := fs.String("url", "", "OpenAI-compatible base URL override")
-	model := fs.String("model", "", "reflector model slug")
-	observerModel := fs.String("observer-model", "", "optional faster model for Observer compression")
-	opRef := fs.String("op-ref", "", "1Password secret reference")
-	apiKeyStdin := fs.Bool("api-key-stdin", false, "read API key from stdin")
-	zdr := fs.Bool("zdr", false, "require OpenRouter Zero Data Retention routing")
-	keepAlive := fs.String("keep-alive", "", "Ollama keep_alive duration")
-	numCtx := fs.Int("num-ctx", 0, "Ollama context length")
 	threshold := fs.Int("threshold", memory.DefaultReflectTokenThreshold, "unreflected token threshold")
 	noTest := fs.Bool("no-test", false, "skip preflight test request before saving")
 	pos, err := parseFlagsInterspersed(fs, args)
@@ -74,44 +64,9 @@ func cmdMemoryReflectorSetup(args []string, cio *IO) error {
 		return err
 	}
 
-	var apiKey string
-	switch {
-	case *opRef != "":
-		if apiKey, err = cio.readOPRef(*opRef); err != nil {
-			return err
-		}
-	case *apiKeyStdin:
-		b, rErr := io.ReadAll(cio.Stdin)
-		if rErr != nil {
-			return rErr
-		}
-		apiKey = strings.TrimSpace(string(b))
-		if apiKey == "" {
-			return fmt.Errorf("empty API key on stdin")
-		}
-	case *provider == "openrouter" || *provider == "openai":
-		var existing memory.ReflectorStatus
-		_ = client.Call(api, http.MethodGet, "/v1/memory/reflector", nil, 10*time.Second, nil, &existing)
-		prompt := "API key: "
-		if existing.APIKeyHint != "" && existing.Provider == *provider {
-			prompt = fmt.Sprintf("API key (Enter to keep %s): ", existing.APIKeyHint)
-		}
-		if apiKey, err = cio.askSecret(prompt); err != nil {
-			return err
-		}
-	}
-
 	var st memory.ReflectorStatus
 	if err := client.Call(api, http.MethodPost, "/v1/memory/reflector", map[string]any{
 		"enabled":                 true,
-		"provider":                *provider,
-		"base_url":                *baseURL,
-		"model":                   *model,
-		"observer_model":          *observerModel,
-		"api_key":                 apiKey,
-		"zdr":                     *zdr,
-		"keep_alive":              *keepAlive,
-		"num_ctx":                 *numCtx,
 		"reflect_token_threshold": *threshold,
 		"test":                    !*noTest,
 	}, 45*time.Second, nil, &st); err != nil {

@@ -23,6 +23,7 @@ type assistantSetupFlags struct {
 	routingMode           string
 	decisionModel         string
 	observerModel         string
+	reflectorModel        string
 	observerIdle          int
 	observerIdleSet       bool
 	zdr                   bool
@@ -126,6 +127,9 @@ func applyModelSetupFlags(cfg *assistant.Config, opts assistantSetupFlags) error
 		default:
 			return fmt.Errorf("invalid --routing-mode %q (expected hybrid, gate, auto, or off)", opts.routingMode)
 		}
+	}
+	if opts.reflectorModel != "" {
+		cfg.Models.Reflector = opts.reflectorModel
 	}
 	if opts.decisionModel != "" {
 		cfg.Models.Decision = opts.decisionModel
@@ -346,6 +350,7 @@ func registerAssistantSetupFlags(fs *flag.FlagSet, opts *assistantSetupFlags) {
 	fs.StringVar(&opts.frontierModel, "frontier-model", "", "frontier escalation model slug")
 	fs.StringVar(&opts.routingMode, "routing-mode", "", "auto frontier routing mode (hybrid|gate|auto|off)")
 	fs.StringVar(&opts.decisionModel, "decision-model", "", "decision model slug")
+	fs.StringVar(&opts.reflectorModel, "reflector-model", "", "OpenRouter model slug for memory consolidation")
 	fs.StringVar(&opts.observerModel, "observer-model", "", "background memory extraction and compaction model slug")
 	fs.IntVar(&opts.observerIdle, "observer-idle-minutes", 0, "idle minutes before background memory extraction flush (0 disables)")
 	fs.BoolVar(&opts.zdr, "zdr", true, "enforce OpenRouter Zero Data Retention")

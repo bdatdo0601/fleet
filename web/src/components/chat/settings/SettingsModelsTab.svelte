@@ -34,6 +34,9 @@
       <Field label="Memory &amp; Compaction Model">
         {#snippet children(id)}<input {id} type="text" bind:value={draft.models.observer} />{/snippet}
       </Field>
+      <Field label="Memory Reflector Model">
+        {#snippet children(id)}<input {id} type="text" bind:value={draft.models.reflector} />{/snippet}
+      </Field>
       <Field label="UI Subagent Model (blank = Fast)">
         {#snippet children(id)}<input {id} type="text" placeholder="e.g. local/gemma4:e2b" bind:value={draft.models.ui} />{/snippet}
       </Field>

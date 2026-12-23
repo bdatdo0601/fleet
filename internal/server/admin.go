@@ -212,7 +212,7 @@ func buildOverviewPayload(ctx context.Context, fleet *core.Fleet, c *registry.De
 			}
 		}
 		if fleet.Reflector != nil {
-			reflectorStatus = fleet.Reflector.Status()
+			reflectorStatus = fleet.Reflector.Status(ctx)
 		}
 	}
 	serverInfo := map[string]any{

@@ -89,7 +89,7 @@ func TestAssistantConfigSelfModificationTools(t *testing.T) {
 
 	// 4. Verified update switches default_chat via alias, updates fast/observer/routing/settings, and preserves secrets.
 	updArgs := `{
-		"models": {"default_chat": "sonnet", "fast": "mini", "observer": "/inkling", "aliases": {"work": "google/gemini-4-neon"}},
+		"models": {"default_chat": "sonnet", "fast": "mini", "observer": "/inkling", "reflector": "work", "aliases": {"work": "google/gemini-4-neon"}},
 		"routing": {"mode": "auto"},
 		"events": {"quiet_hours_start": "22:30"},
 		"sandbox": {"retention_days": 14},
@@ -109,6 +109,9 @@ func TestAssistantConfigSelfModificationTools(t *testing.T) {
 	}
 	if got.Models.Fast != "thinkingmachines/inkling-2-mini" || got.Models.Observer != "thinkingmachines/inkling-2-small" {
 		t.Fatalf("unexpected fast/observer models: fast=%q observer=%q", got.Models.Fast, got.Models.Observer)
+	}
+	if got.Models.Reflector != "google/gemini-4-neon" {
+		t.Fatalf("unexpected reflector model: %q", got.Models.Reflector)
 	}
 	if got.Models.Aliases["work"] != "google/gemini-4-neon" {
 		t.Fatalf("expected custom alias preserved, got %+v", got.Models.Aliases)

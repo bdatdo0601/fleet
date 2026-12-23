@@ -28,6 +28,7 @@ const (
 	DefaultDecisionModel    = "typesafe/jev-1.16"
 	DefaultExtractionModel  = "cloudflare/clairic"
 	DefaultObserverModel    = "meta/muse-ember"
+	DefaultReflectorModel   = "deepseek/deepseek-v4.1-flash-1214"
 	DefaultObserverIdleMins = 30
 
 	RoutingModeOff     = "off"
@@ -119,6 +120,7 @@ type ModelConfig struct {
 	Decision    string            `json:"decision"`
 	Extraction  string            `json:"extraction,omitempty"`
 	Observer    string            `json:"observer"`
+	Reflector   string            `json:"reflector"`
 	UI          string            `json:"ui,omitempty"`
 	Aliases     map[string]string `json:"aliases,omitempty"`
 }
@@ -478,6 +480,7 @@ func DefaultConfig() Config {
 			Decision:    DefaultDecisionModel,
 			Extraction:  DefaultExtractionModel,
 			Observer:    DefaultObserverModel,
+			Reflector:   DefaultReflectorModel,
 			Aliases:     DefaultAliases(),
 		},
 		LocalLLM:   normalizeLocalLLMConfig(LocalLLMConfig{}),

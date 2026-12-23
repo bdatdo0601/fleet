@@ -3,8 +3,6 @@ package memory
 import (
 	"context"
 	"database/sql"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -321,24 +319,14 @@ func TestWikiResourceSyncAndObservations(t *testing.T) {
 
 func TestObserveTranscriptAndReflectorWikiGraduation(t *testing.T) {
 	st := openTestStore(t)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		bodyBytes := make([]byte, 4096)
-		n, _ := r.Body.Read(bodyBytes)
-		reqStr := string(bodyBytes[:n])
-		if strings.Contains(reqStr, "Fleet Memory Observer") {
-			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"observations\":[{\"priority\":\"high\",\"body\":\"Adopted Cytoscape.js for graph visualization.\"}]}"}}]}`))
-			return
-		}
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"nodes\":[{\"scope\":\"repo:fleet\",\"key\":\"graph-ui-lib\",\"kind\":\"decision\",\"summary\":\"Use Cytoscape.js for Graph tab\",\"body\":\"Canvas-rendered Cytoscape.js graph view.\"}],\"wiki_candidates\":[{\"slug\":\"graph-ui\",\"title\":\"Graph UI\",\"section\":\"concepts\",\"summary\":\"Overview of memory graph UI\"}]}"}}]}`))
-	}))
-	defer srv.Close()
-
 	ref := NewReflector(st, filepath.Join(t.TempDir(), "reflector.json"))
-	ref.httpClient = srv.Client()
-	_, err := ref.Configure(context.Background(), ReflectorConfig{
-		Enabled: true, Provider: "custom", BaseURL: srv.URL, Model: "test-model",
-	}, false)
+	ref.SetChat(func(_ context.Context, req ReflectorRequest) (ReflectorResponse, error) {
+		if req.Action == ReflectorObserve {
+			return ReflectorResponse{Content: `{"observations":[{"priority":"high","body":"Adopted Cytoscape.js for graph visualization."}]}`}, nil
+		}
+		return ReflectorResponse{Content: `{"nodes":[{"scope":"repo:fleet","key":"graph-ui-lib","kind":"decision","summary":"Use Cytoscape.js for Graph tab","body":"Canvas-rendered Cytoscape.js graph view."}],"wiki_candidates":[{"slug":"graph-ui","title":"Graph UI","section":"concepts","summary":"Overview of memory graph UI"}]}`}, nil
+	})
+	_, err := ref.Configure(t.Context(), ReflectorConfig{Enabled: true}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +376,7 @@ func TestRevertAndHarvestHelper(t *testing.T) {
 	curPath := filepath.Join(dir, "curator.json")
 	_ = os.WriteFile(curPath, []byte(`{"enabled":true,"provider":"ollama","base_url":"http://127.0.0.1:11434/v1","model":"qwen3:8b"}`), 0o600)
 	ref := NewReflector(st, filepath.Join(dir, "reflector.json"))
-	if !ref.Config().Enabled || ref.Config().Model != "qwen3:8b" {
+	if !ref.Config().Enabled || ref.Config().ReflectTokenThreshold != DefaultReflectTokenThreshold {
 		t.Fatalf("expected auto-migration from curator.json, got %+v", ref.Config())
 	}
 }

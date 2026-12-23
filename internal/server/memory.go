@@ -378,10 +378,10 @@ func registerMemoryReflectorRoutes(
 	fleet *core.Fleet,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
-	mux.HandleFunc("GET /v1/memory/reflector", route(false, func(w http.ResponseWriter, _ *http.Request, _ *registry.Device) error {
+	mux.HandleFunc("GET /v1/memory/reflector", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var st memory.ReflectorStatus
 		if fleet.Reflector != nil {
-			st = fleet.Reflector.Status()
+			st = fleet.Reflector.Status(r.Context())
 		}
 		writeJSON(w, http.StatusOK, st)
 		return nil
@@ -419,7 +419,7 @@ func registerMemoryReflectorRoutes(
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"reports": reps,
-			"status":  fleet.Reflector.Status(),
+			"status":  fleet.Reflector.Status(r.Context()),
 		})
 		return nil
 	}))
