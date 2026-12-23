@@ -24,23 +24,27 @@ import (
 )
 
 const (
-	defaultVNCAddr     = "127.0.0.1:5900"
-	vncMaxBackoff      = 30 * time.Second
-	vncInitialBackoff  = 1 * time.Second
-	vncDefaultDialWait = 10 * time.Second
+	defaultVNCAddr         = "127.0.0.1:5900"
+	vncMaxBackoff          = 30 * time.Second
+	vncInitialBackoff      = 1 * time.Second
+	vncDefaultDialWait     = 10 * time.Second
+	defaultVNCPingInterval = 25 * time.Second
+	defaultVNCPongTimeout  = 75 * time.Second
 )
 
 // VNCAgentOpts configures the boot-level, zero-exec leased VNC tunnel agent.
 type VNCAgentOpts struct {
-	Device        string
-	APIURL        string
-	VNCAddr       string
-	HubPubKeyPath string
-	HubPubKey     ed25519.PublicKey
-	AdminToken    string
-	TLSConfig     *tls.Config
-	DialTimeout   time.Duration
-	Stderr        io.Writer
+	Device         string
+	APIURL         string
+	VNCAddr        string
+	HubPubKeyPath  string
+	HubPubKey      ed25519.PublicKey
+	AdminToken     string
+	TLSConfig      *tls.Config
+	DialTimeout    time.Duration
+	WSPingInterval time.Duration
+	WSPongTimeout  time.Duration
+	Stderr         io.Writer
 }
 
 type vncControlFrame struct {
@@ -101,6 +105,12 @@ func NewVNCAgent(opts VNCAgentOpts) (*VNCAgent, error) {
 	}
 	if opts.DialTimeout <= 0 {
 		opts.DialTimeout = vncDefaultDialWait
+	}
+	if opts.WSPingInterval <= 0 {
+		opts.WSPingInterval = defaultVNCPingInterval
+	}
+	if opts.WSPongTimeout <= 0 {
+		opts.WSPongTimeout = defaultVNCPongTimeout
 	}
 	if opts.Stderr == nil {
 		opts.Stderr = io.Discard
@@ -172,9 +182,12 @@ func (a *VNCAgent) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		err := a.runOnce(ctx)
+		connected, err := a.runOnce(ctx)
 		if ctx.Err() != nil {
 			return nil
+		}
+		if connected {
+			backoff = vncInitialBackoff
 		}
 		if err != nil {
 			_, _ = fmt.Fprintf(a.opts.Stderr, "fleet vnc-agent: disconnected: %v (retrying in %s)\n", err, backoff)
@@ -186,28 +199,50 @@ func (a *VNCAgent) Run(ctx context.Context) error {
 			return nil
 		case <-t.C:
 		}
-		backoff = min(backoff*2, vncMaxBackoff)
-		if err == nil {
-			backoff = vncInitialBackoff
+		if !connected {
+			backoff = min(backoff*2, vncMaxBackoff)
 		}
 	}
 }
 
-func (a *VNCAgent) runOnce(ctx context.Context) error {
+func (a *VNCAgent) runOnce(ctx context.Context) (bool, error) {
 	ctrlURL, err := a.wsURL("/v1/node/vnc-agent", nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	conn, err := ws.DialWSWithHeaders(ctx, ctrlURL, a.opts.TLSConfig, a.requestHeaders())
 	if err != nil {
-		return err
+		return false, err
 	}
-	defer func() { _ = conn.Close() }()
-	conn.SetPongTimeout(90 * time.Second)
+	conn.SetPongTimeout(a.opts.WSPongTimeout)
+
+	pingCtx, cancelPing := context.WithCancel(ctx)
+	var pingWG sync.WaitGroup
+	defer func() {
+		cancelPing()
+		_ = conn.Close()
+		pingWG.Wait()
+	}()
+	pingWG.Go(func() {
+		t := time.NewTicker(a.opts.WSPingInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-pingCtx.Done():
+				return
+			case <-t.C:
+				if pErr := conn.WritePing([]byte("fleet-vnc-agent")); pErr != nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+	})
+
 	for {
 		raw, rErr := conn.ReadText(ctx)
 		if rErr != nil {
-			return rErr
+			return true, rErr
 		}
 		var frame vncControlFrame
 		if jErr := json.Unmarshal(raw, &frame); jErr != nil {
@@ -308,6 +343,7 @@ func (a *VNCAgent) serveTunnel(at *activeNodeTunnel) {
 			defer func() { _ = stream.Close() }()
 			localConn, err := net.DialTimeout("tcp", a.opts.VNCAddr, a.opts.DialTimeout)
 			if err != nil {
+				_, _ = fmt.Fprintf(a.opts.Stderr, "fleet vnc-agent: lease %s dial %s failed: %v\n", at.leaseID, a.opts.VNCAddr, err)
 				return
 			}
 			at.attach(stream)
