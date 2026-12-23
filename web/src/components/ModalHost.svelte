@@ -64,6 +64,10 @@
     }
 
     if (ev.key === "Escape") {
+      if (modal?.disableEscapeClose) {
+        return;
+      }
+
       ev.preventDefault();
       ev.stopPropagation();
 
@@ -95,9 +99,13 @@
   <div
     bind:this={dialogEl}
     tabindex="-1"
-    class={`flex min-h-0 flex-col rounded-[14px] border border-border-subtle bg-surface shadow-overlay max-sm:w-full max-sm:max-h-[92dvh] max-sm:rounded-t-[14px] max-sm:rounded-b-none max-sm:border-x-0 max-sm:border-b-0 ${modal?.fullscreen ? "h-[calc(100dvh-32px)] max-h-[calc(100dvh-32px)] w-[min(1280px,calc(100vw-32px))]" : modal?.wide ? "h-[min(760px,90dvh)] max-h-[90dvh] w-[min(980px,100%)] max-md:h-[92dvh]" : "max-h-[90dvh] w-[min(760px,100%)]"}`}
+    class={`flex min-h-0 flex-col rounded-[14px] border border-border-subtle bg-surface shadow-overlay max-sm:w-full ${modal?.fullscreen ? "h-[calc(100dvh-24px)] max-h-[calc(100dvh-24px)] w-[min(1440px,calc(100vw-24px))] max-sm:h-dvh max-sm:max-h-dvh max-sm:rounded-none max-sm:border-0" : modal?.wide ? "h-[min(760px,90dvh)] max-h-[90dvh] w-[min(980px,100%)] max-md:h-[92dvh] max-sm:max-h-[92dvh] max-sm:rounded-t-[14px] max-sm:rounded-b-none max-sm:border-x-0 max-sm:border-b-0" : "max-h-[90dvh] w-[min(760px,100%)] max-sm:max-h-[92dvh] max-sm:rounded-t-[14px] max-sm:rounded-b-none max-sm:border-x-0 max-sm:border-b-0"}`}
   >
-    <div class="flex flex-none items-center justify-between gap-2.5 border-b border-border-subtle px-4 py-3.5">
+    <div
+      class={modal?.fullscreen
+        ? "flex flex-none items-center justify-between gap-2 border-b border-border-subtle px-3 py-2 max-sm:pt-[max(8px,env(safe-area-inset-top))]"
+        : "flex flex-none items-center justify-between gap-2.5 border-b border-border-subtle px-4 py-3.5"}
+    >
       <h2 id="modal-title" class="m-0 min-w-0 text-base font-bold break-words">{modal?.title || ""}</h2>
       <button
         bind:this={closeBtnEl}
@@ -114,7 +122,7 @@
     <div
       bind:this={bodyEl}
       id="modal-body"
-      class={modal?.wide ? "flex min-h-0 flex-auto flex-col overflow-hidden p-0" : "min-h-0 flex-auto overflow-y-auto [-webkit-overflow-scrolling:touch] p-4 max-sm:px-3.5 max-sm:pt-3.5 max-sm:pb-[calc(18px+env(safe-area-inset-bottom))]"}
+      class={modal?.wide || modal?.fullscreen ? "flex min-h-0 flex-auto flex-col overflow-hidden p-0" : "min-h-0 flex-auto overflow-y-auto [-webkit-overflow-scrolling:touch] p-4 max-sm:px-3.5 max-sm:pt-3.5 max-sm:pb-[calc(18px+env(safe-area-inset-bottom))]"}
     >
       {#each appStore.modalStack as item, idx (item.id ?? `${idx}:${item.title}`)}
         {@const isTop = idx === appStore.modalStack.length - 1}

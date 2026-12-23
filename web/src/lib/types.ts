@@ -539,6 +539,7 @@ export interface NavContext {
 export interface ModalOptions {
   wide?: boolean;
   fullscreen?: boolean;
+  disableEscapeClose?: boolean;
   onClose?: () => void;
 }
 

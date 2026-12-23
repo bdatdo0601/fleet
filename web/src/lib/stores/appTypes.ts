@@ -58,6 +58,7 @@ export interface ModalDescriptor {
   onConfirmResolve?: (accepted: boolean) => void;
   wide?: boolean;
   fullscreen?: boolean;
+  disableEscapeClose?: boolean;
   onClose?: () => void;
 }
 
@@ -462,6 +463,7 @@ export function createComponentModalDescriptor<TProps extends Record<never, neve
     },
     wide: Boolean(opts.wide),
     fullscreen: Boolean(opts.fullscreen),
+    disableEscapeClose: Boolean(opts.disableEscapeClose),
     onClose: opts.onClose,
   } satisfies ModalDescriptor;
 }
