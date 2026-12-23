@@ -548,7 +548,8 @@ func (e *Engine) executeBriefingMutationCard(
 			SuggestedActions:        suggested,
 			ReplaceSuggestedActions: true,
 		}, "", ""); sErr == nil {
-			savedBrief = withActs
+			savedBrief = e.refreshAutoBriefingSurfaceWithActions(ctx, cfg, withActs)
+			e.maybeScheduleBriefingSurfaceUpgrade(ctx, savedBrief, nil)
 		}
 	}
 	role := BriefingDigestRoleCreated

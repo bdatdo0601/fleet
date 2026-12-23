@@ -7,6 +7,10 @@
     isRenderableBriefingSurface,
   } from "../../lib/chat/briefingDimensions";
   import {
+    collectSurfaceBoundEvents,
+    dispatchBriefingSurfaceEvent,
+  } from "../../lib/chat/briefingDirectActions";
+  import {
     type BriefingItem,
     briefLineForItem,
     formatBriefingExpiryHint,
@@ -83,7 +87,16 @@
 
   const cardBlocks = $derived(item.card_blocks ?? []);
   const hasVisualSurface = $derived(isRenderableBriefingSurface(item.ui_surface));
-  const vaultNoteBlocks = $derived(cardBlocks.filter((b) => b.kind === "vault_notes"));
+
+  const boundEvents = $derived(
+    collectSurfaceBoundEvents(hasVisualSurface ? item.ui_surface : null),
+  );
+
+  const vaultNoteBlocks = $derived(
+    hasVisualSurface && boundEvents.hasVaultOpen
+      ? []
+      : cardBlocks.filter((b) => b.kind === "vault_notes"),
+  );
 
   const ongoingLinkedTopics = $derived(
     (item.linked_topics ?? []).filter((lt) => lt.status === "ongoing"),
@@ -142,8 +155,32 @@
   );
 
   const structuredActions = $derived(item.suggested_actions ?? []);
+
+  const visibleStructuredActions = $derived(
+    hasVisualSurface
+      ? structuredActions.filter(
+          (a) =>
+            !(a.kind === "action" && a.action_id && boundEvents.actionIds.has(a.action_id)) &&
+            a.kind !== "investigate",
+        )
+      : structuredActions,
+  );
+
+  const visibleLinkGroups = $derived(
+    hasVisualSurface && boundEvents.urls.size > 0
+      ? linkGroups
+          .map((g) => ({
+            ...g,
+            entries: g.entries.filter((entry) => !boundEvents.urls.has(entry.link.url ?? '')),
+          }))
+          .filter((g) => g.entries.length > 0)
+      : linkGroups,
+  );
+
+  const pendingSuggestions = $derived((item.suggested_links ?? []).filter(isPendingSuggestion));
+  const showTracksSection = $derived(!hasVisualSurface || pendingSuggestions.length > 0);
   const actionsTaken = $derived(item.actions_taken ?? []);
-  const hasStructuredActions = $derived(structuredActions.length > 0);
+  const hasStructuredActions = $derived(visibleStructuredActions.length > 0);
 
   const showTopAction = $derived(
     !hasStructuredActions && (isNeedsInput || (isActionItem && Boolean(item.suggested_action))),
@@ -302,6 +339,13 @@
         <BriefingCustomSurface
           surface={item.ui_surface}
           title={line}
+          onSubmitEvent={(eventName, data, meta) =>
+            dispatchBriefingSurfaceEvent(eventName, data, meta, {
+              item,
+              onAction,
+              onFocusTopic,
+              onRefreshBoard,
+            })}
           onAction={(prompt) => onAction(item, "investigate", { prompt })}
         />
 
@@ -382,7 +426,7 @@
       {#if hasStructuredActions}
         <BriefingSuggestedActions
           {item}
-          actions={structuredActions}
+          actions={visibleStructuredActions}
           {busy}
           onInvestigate={(prompt) => onAction(item, "investigate", { prompt })}
           onChanged={onRefreshBoard}
@@ -403,33 +447,37 @@
         </div>
       {/if}
 
-      {#if showBottomNextStep}
+      {#if !hasVisualSurface && showBottomNextStep}
         <div class="text-[11px] text-text-soft wrap-anywhere break-words">
           Next: <span class="text-text">{item.suggested_action}</span>
         </div>
       {/if}
 
-      <BriefingLinkGroups
-        groups={linkGroups}
-        {busy}
-        onDropLink={isRolling ? dropLink : undefined}
-      />
+      {#if visibleLinkGroups.length > 0}
+        <BriefingLinkGroups
+          groups={visibleLinkGroups}
+          {busy}
+          onDropLink={isRolling ? dropLink : undefined}
+        />
+      {/if}
 
       <BriefingLinkedChips {item} {busy} {onFocusTopic} onChanged={onRefreshBoard} />
 
-      <BriefingTracksSection
-        briefingId={item.digest_id}
-        tracks={item.tracks ?? []}
-        suggestedLinks={item.suggested_links ?? []}
-        {busy}
-        onChanged={onRefreshBoard}
-      />
+      {#if showTracksSection}
+        <BriefingTracksSection
+          briefingId={item.digest_id}
+          tracks={item.tracks ?? []}
+          suggestedLinks={item.suggested_links ?? []}
+          {busy}
+          onChanged={onRefreshBoard}
+        />
+      {/if}
 
-      {#if (item.digest_count ?? 0) > 0}
+      {#if !hasVisualSurface && (item.digest_count ?? 0) > 0}
         <BriefingTimeline briefingId={item.digest_id} count={item.digest_count ?? 0} />
       {/if}
 
-      {#if showMetaRow}
+      {#if !hasVisualSurface && showMetaRow}
         <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] text-text-soft min-w-0">
           {#if isRolling}
             <Badge text="Rolling digest" variant="info" />

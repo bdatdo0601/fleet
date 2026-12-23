@@ -7,9 +7,14 @@
     surface: JsonObject | null | undefined;
     title?: string;
     onAction?: (prompt: string) => Promise<void> | void;
+    onSubmitEvent?: (
+      eventName: string,
+      data: JsonObject,
+      meta?: { label?: string; button_id?: string },
+    ) => Promise<void> | void;
   }
 
-  let { surface, title = '', onAction }: Props = $props();
+  let { surface, title = '', onAction, onSubmitEvent }: Props = $props();
 
   const renderable = $derived(isRenderableBriefingSurface(surface));
 </script>
@@ -25,6 +30,11 @@
           void onAction?.(prompt);
         }
       }}
+      onSubmitData={onSubmitEvent
+        ? (eventName, data, meta) => {
+            void onSubmitEvent(eventName, data, meta);
+          }
+        : undefined}
     />
   </div>
 {/if}

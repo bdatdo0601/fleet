@@ -1,11 +1,10 @@
 <script lang="ts">
+  import { runBriefingRegistryAction } from '../../lib/chat/briefingDirectActions';
   import type { BriefingItem } from '../../lib/chat/briefingGroups';
-  import { executeComposerAction, prepareComposerAction } from '../../lib/chat/composerActionTypes';
   import { readErrorMessage } from '../../lib/decode';
   import { appStore } from '../../lib/stores/app.svelte';
   import { recheckBriefingNow } from '../../lib/triageRulesApi';
   import type { BriefingSuggestedAction } from '../../lib/triageTypes';
-  import BriefingActionModal from './BriefingActionModal.svelte';
 
   interface Props {
     item: BriefingItem;
@@ -32,77 +31,6 @@
     }
   }
 
-  function openActionConfirmModal(
-    act: BriefingSuggestedAction,
-    actionId: string,
-    forceConfirm: boolean,
-    prep: Awaited<ReturnType<typeof prepareComposerAction>>,
-  ) {
-    if (!prep.ui_surface) {
-      return;
-    }
-
-    appStore.openModal(act.label, BriefingActionModal, {
-      actionId,
-      label: act.label,
-      description: prep.description || act.description,
-      reason: prep.reason || act.reason,
-      channelId: item.channel_id || 'general',
-      briefingId: item.digest_id,
-      forceConfirm,
-      uiSurface: prep.ui_surface,
-      onDone: onChanged,
-    });
-  }
-
-  async function runComposerAction(act: BriefingSuggestedAction) {
-    const actionId = act.action_id;
-
-    if (!actionId) {
-      return;
-    }
-
-    const forceConfirm = Boolean(act.requires_confirm || item.trusted === false);
-    const channel = item.channel_id || 'general';
-    runningId = act.id;
-
-    try {
-      const prep = await prepareComposerAction({
-        action_id: actionId,
-        channel,
-        content: act.label,
-        args: act.args,
-        briefing_id: item.digest_id,
-        force_confirm: forceConfirm,
-      });
-
-      if (!forceConfirm && prep.ready && !prep.requires_confirm) {
-        const res = await executeComposerAction({
-          action_id: actionId,
-          channel,
-          content: act.label,
-          args: prep.args,
-          skip_extract: true,
-          confirmed: true,
-          briefing_id: item.digest_id,
-        });
-
-        if (res.status === 'executed') {
-          appStore.toast(res.summary || `${act.label} completed`, 'ok');
-          await onChanged?.();
-
-          return;
-        }
-      }
-
-      openActionConfirmModal(act, actionId, forceConfirm, prep);
-    } catch (err) {
-      appStore.toast(readErrorMessage(err), 'error');
-    } finally {
-      runningId = '';
-    }
-  }
-
   async function runAction(act: BriefingSuggestedAction) {
     if (act.kind === 'investigate') {
       await onInvestigate(act.prompt);
@@ -116,7 +44,24 @@
       return;
     }
 
-    await runComposerAction(act);
+    if (!act.action_id) {
+      return;
+    }
+
+    runningId = act.id;
+
+    try {
+      await runBriefingRegistryAction(item, act.action_id, act.args, act.label, {
+        description: act.description,
+        reason: act.reason,
+        requiresConfirm: act.requires_confirm,
+        onChanged,
+      });
+    } catch (err) {
+      appStore.toast(readErrorMessage(err), 'error');
+    } finally {
+      runningId = '';
+    }
   }
 </script>
 

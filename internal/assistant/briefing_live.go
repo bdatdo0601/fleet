@@ -35,6 +35,7 @@ func (e *Engine) getLiveBriefingBoard(ctx context.Context, now time.Time) (LiveB
 	var counts LiveBriefingCounts
 	counts.Total = len(items)
 	upgraded := 0
+	cfg := e.Config()
 	for i := range items {
 		items[i].ExternalLinks = dedupeBriefingExternalLinks(items[i].ExternalLinks, maxDigestExternalLinks)
 		items[i].WatchCondition = polishBriefingWatchCondition(items[i].WatchCondition)
@@ -43,8 +44,10 @@ func (e *Engine) getLiveBriefingBoard(ctx context.Context, now time.Time) (LiveB
 		if items[i].WorkstreamKey == "" {
 			items[i].WorkstreamKey, items[i].WorkstreamLabel = fallbackWorkstreamForCategory(items[i].Category, "")
 		}
-		if !isValidBriefingA2UISurface(items[i].UISurface) {
-			surf := buildDefaultBriefingA2UISurface(items[i])
+		staleUnpinned := !isCurrentBriefingSurfaceRev(items[i].UISurfaceRev) && !briefingHasPinnedField(items[i].PinnedFields, "ui_surface")
+		if !isValidBriefingA2UISurface(items[i].UISurface) || staleUnpinned {
+			sctx := e.hydrateBriefingSurfaceContext(ctx, cfg, items[i])
+			surf := buildDefaultBriefingA2UISurfaceWithContext(sctx)
 			rev := briefingSurfacePrefixAuto + computeBriefingSurfaceRev(surf, items[i].UpdatedAt+"|default")
 			items[i].UISurface = surf
 			items[i].UISurfaceRev = rev
