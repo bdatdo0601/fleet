@@ -520,15 +520,7 @@ describe('App shell routing and admin console integration', () => {
       .getAllByRole('link')
       .map((el) => el.getAttribute('href'));
 
-    expect(navLabels).toEqual([
-      '#chat',
-      '#overview',
-      '#agent',
-      '#fleet',
-      '#tools',
-      '#plugins',
-      '#system',
-    ]);
+    expect(navLabels).toEqual(['#chat', '#overview', '#agent', '#fleet', '#plugins', '#system']);
 
     await fireEvent.click(screen.getByRole('tab', { name: 'Observability' }));
     await screen.findByRole('heading', { name: 'Observability' }, { timeout: 5000 });
@@ -542,6 +534,9 @@ describe('App shell routing and admin console integration', () => {
     await screen.findByText('fleet-deploy');
 
     const agentTabs = screen.getByRole('tablist', { name: 'Agent workspace sections' });
+    await fireEvent.click(within(agentTabs).getByRole('tab', { name: /^Tools$/i }));
+    expect(window.location.hash).toBe('#agent/tools');
+
     await fireEvent.click(within(agentTabs).getByRole('tab', { name: /^Memory/i }));
     await screen.findByText('test-mem');
 

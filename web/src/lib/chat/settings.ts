@@ -23,13 +23,13 @@ export type {
   TimerRecord,
 };
 
-export type SettingsTabId = 'general' | 'models' | 'integrations' | 'sandbox' | 'alerts' | 'timers';
+export type SettingsTabId = 'general' | 'models' | 'alerts' | 'timers';
+
+export type SettingsValidationSection = SettingsTabId | 'integrations' | 'sandbox';
 
 export const SETTINGS_TABS: readonly { readonly id: SettingsTabId; readonly label: string }[] = [
   { id: 'general', label: 'General' },
   { id: 'models', label: 'Models & AI' },
-  { id: 'integrations', label: 'Integrations' },
-  { id: 'sandbox', label: 'Sandbox & Host' },
   { id: 'alerts', label: 'Alerts & Discord' },
   { id: 'timers', label: 'Timers & Health' },
 ];
@@ -242,7 +242,7 @@ function tryParse<T>(fn: () => T) {
 
 function parseDraftJsonFields(d: SettingsDraft) {
   const fail = (
-    tab: SettingsTabId,
+    tab: SettingsValidationSection,
     field: SettingsJsonFieldKey,
     message: string,
     detailsKey?: 'mcp' | 'creds' | 'notifRefs' | 'discChannels'

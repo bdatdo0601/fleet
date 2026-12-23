@@ -50,6 +50,7 @@ export interface SkillRecord {
   files?: string[];
   tags?: string[];
   mcp_servers?: string[];
+  tool_packs?: string[];
   source?: {
     source?: string;
   };
