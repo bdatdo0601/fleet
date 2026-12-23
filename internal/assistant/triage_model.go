@@ -139,6 +139,10 @@ func classifyPriorBriefingClosure(prior *BriefingItem) string {
 	by := strings.ToLower(strings.TrimSpace(prior.ResolvedBy))
 	reason := strings.ToLower(strings.TrimSpace(prior.ResolutionReason))
 	switch {
+	case prior.State == BriefingStateAcknowledged || by == "user_ack":
+		return "user_acknowledged"
+	case by == "user_mute_thread":
+		return "user_muted_thread"
 	case by == "user_noise" || strings.HasPrefix(by, "rule:"):
 		return "user_noise"
 	case by == "user" || reason == "cleared_from_board":

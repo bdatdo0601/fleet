@@ -36,6 +36,7 @@ const (
 	metaKeySchemaV6StreamProfiles              = "schema_v6_stream_profiles"
 	metaKeySchemaV7RemoveNoiseAndSanitizeCards = "schema_v7_remove_noise_and_sanitize_briefings"
 	metaKeySchemaV8TriageWorkflowCutover       = "schema_v8_triage_workflow_cutover"
+	metaKeySchemaV9BriefingGenerativeRework    = "schema_v9_briefing_generative_rework"
 )
 
 const triageAndBriefingSchema = `
@@ -44,6 +45,11 @@ CREATE TABLE IF NOT EXISTS assistant_digests (
   trace_key           TEXT NOT NULL DEFAULT '',
   category            TEXT NOT NULL DEFAULT 'other',
   archetype           TEXT NOT NULL DEFAULT '',
+  card_kind           TEXT NOT NULL DEFAULT '',
+  workstream_key      TEXT NOT NULL DEFAULT '',
+  workstream_label    TEXT NOT NULL DEFAULT '',
+  goal_title          TEXT NOT NULL DEFAULT '',
+  due_at              TEXT NOT NULL DEFAULT '',
   rolling_key         TEXT NOT NULL DEFAULT '',
   subject             TEXT NOT NULL DEFAULT '',
   suggested_channel   TEXT NOT NULL DEFAULT 'general',
@@ -116,6 +122,12 @@ CREATE TABLE IF NOT EXISTS assistant_briefing_items (
   trace_key           TEXT NOT NULL DEFAULT '',
   category            TEXT NOT NULL DEFAULT 'other',
   archetype           TEXT NOT NULL DEFAULT '',
+  card_kind           TEXT NOT NULL DEFAULT '',
+  attention_kind      TEXT NOT NULL DEFAULT '',
+  workstream_key      TEXT NOT NULL DEFAULT '',
+  workstream_label    TEXT NOT NULL DEFAULT '',
+  goal_title          TEXT NOT NULL DEFAULT '',
+  due_at              TEXT NOT NULL DEFAULT '',
   rolling_key         TEXT NOT NULL DEFAULT '',
   subject             TEXT NOT NULL DEFAULT '',
   severity            TEXT NOT NULL DEFAULT 'info',
@@ -132,6 +144,11 @@ CREATE TABLE IF NOT EXISTS assistant_briefing_items (
   suggested_action    TEXT NOT NULL DEFAULT '',
   facts_json          TEXT NOT NULL DEFAULT '[]',
   open_loops_json     TEXT NOT NULL DEFAULT '[]',
+  card_blocks_json    TEXT NOT NULL DEFAULT '[]',
+  ui_surface_json     TEXT NOT NULL DEFAULT '',
+  ui_surface_rev      TEXT NOT NULL DEFAULT '',
+  pinned_fields_json  TEXT NOT NULL DEFAULT '[]',
+  acknowledged_at     TEXT NOT NULL DEFAULT '',
   external_links_json TEXT NOT NULL DEFAULT '[]',
   bindings_json       TEXT NOT NULL DEFAULT '[]',
   untrusted_events_json TEXT NOT NULL DEFAULT '[]',
@@ -161,6 +178,22 @@ CREATE INDEX IF NOT EXISTS idx_briefing_items_trace
   ON assistant_briefing_items(trace_key, state, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_briefing_items_watch
   ON assistant_briefing_items(state, next_check_at);
+
+CREATE TABLE IF NOT EXISTS assistant_workstreams (
+  key              TEXT PRIMARY KEY,
+  label            TEXT NOT NULL,
+  description      TEXT NOT NULL DEFAULT '',
+  match_rules_json TEXT NOT NULL DEFAULT '{}',
+  priority_bias    TEXT NOT NULL DEFAULT 'normal',
+  pinned           INTEGER NOT NULL DEFAULT 0,
+  position         INTEGER NOT NULL DEFAULT 0,
+  origin           TEXT NOT NULL DEFAULT 'user',
+  status           TEXT NOT NULL DEFAULT 'active',
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workstreams_order
+  ON assistant_workstreams(status, pinned DESC, position ASC);
 
 CREATE TABLE IF NOT EXISTS assistant_briefing_digests (
   briefing_id TEXT NOT NULL,
@@ -373,6 +406,11 @@ func migrateV3TriageBriefingReset(db *sql.DB) error {
 	}); err != nil {
 		return err
 	}
+	if err := runOnceMetaMigration(db, metaKeySchemaV9BriefingGenerativeRework, func() error {
+		return migrateV9BriefingGenerativeRework(db)
+	}); err != nil {
+		return err
+	}
 	return runOnceMetaMigration(db, metaKeyCleanHarnessTopicModels, func() error {
 		if _, err := db.Exec(`UPDATE assistant_topics SET model = '' WHERE LOWER(TRIM(model)) IN ('claude', 'codex', 'agy', 'antigravity')`); err != nil {
 			return err
@@ -464,6 +502,108 @@ func migrateV8TriageWorkflowCutover(db *sql.DB) error {
 		if _, err := db.Exec(stmt); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func migrateV9BriefingGenerativeRework(db *sql.DB) error {
+	for _, spec := range []struct{ table, col, def string }{
+		{"assistant_digests", "card_kind", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_digests", "workstream_key", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_digests", "workstream_label", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_digests", "goal_title", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_digests", "due_at", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_briefing_items", "card_kind", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_briefing_items", "attention_kind", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_briefing_items", "workstream_key", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_briefing_items", "workstream_label", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_briefing_items", "goal_title", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_briefing_items", "due_at", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_briefing_items", "card_blocks_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"assistant_briefing_items", "ui_surface_json", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_briefing_items", "ui_surface_rev", "TEXT NOT NULL DEFAULT ''"},
+		{"assistant_briefing_items", "pinned_fields_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"assistant_briefing_items", "acknowledged_at", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		hasCol, err := columnExistsInTable(db, spec.table, spec.col)
+		if err != nil {
+			return err
+		}
+		if hasCol {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE ` + spec.table + ` ADD COLUMN ` + spec.col + ` ` + spec.def); err != nil {
+			return err
+		}
+	}
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS assistant_workstreams (
+		key              TEXT PRIMARY KEY,
+		label            TEXT NOT NULL,
+		description      TEXT NOT NULL DEFAULT '',
+		match_rules_json TEXT NOT NULL DEFAULT '{}',
+		priority_bias    TEXT NOT NULL DEFAULT 'normal',
+		pinned           INTEGER NOT NULL DEFAULT 0,
+		position         INTEGER NOT NULL DEFAULT 0,
+		origin           TEXT NOT NULL DEFAULT 'user',
+		status           TEXT NOT NULL DEFAULT 'active',
+		created_at       TEXT NOT NULL,
+		updated_at       TEXT NOT NULL
+	)`); err != nil {
+		return err
+	}
+	return backfillV9BriefingFields(db)
+}
+
+func backfillV9BriefingFields(db *sql.DB) error {
+	rows, err := db.Query(
+		`SELECT id, category, archetype, rolling_key, group_key, group_label, state, urgency, priority_score, headline, live_status
+		 FROM assistant_briefing_items`,
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	type v9Row struct {
+		id, cat, arch, rk, gk, gl, state, urg, headline, liveStatus string
+		score                                                       int
+	}
+	var list []v9Row
+	for rows.Next() {
+		var r v9Row
+		if sErr := rows.Scan(&r.id, &r.cat, &r.arch, &r.rk, &r.gk, &r.gl, &r.state, &r.urg, &r.score, &r.headline, &r.liveStatus); sErr != nil {
+			return sErr
+		}
+		list = append(list, r)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	nowISO := registry.NowISO()
+	for _, r := range list {
+		ck := DeriveCardKind(r.cat, r.arch, r.rk)
+		ak := DeriveAttentionKind(BriefingItem{
+			Category: r.cat, CardKind: ck, State: r.state, Urgency: r.urg, PriorityScore: r.score, LiveStatus: r.liveStatus,
+		})
+		wsKey, wsLabel := fallbackWorkstreamForCategory(r.cat, "")
+		if after, ok := strings.CutPrefix(strings.ToLower(r.gk), "repo:"); ok {
+			repo := after
+			wsKey, wsLabel = fallbackWorkstreamForCategory(r.cat, repo)
+			_, _ = db.Exec(
+				`INSERT OR IGNORE INTO assistant_workstreams(key, label, description, match_rules_json, priority_bias, pinned, position, origin, status, created_at, updated_at)
+				 VALUES (?, ?, ?, ?, 'normal', 0, 10, 'repo', 'active', ?, ?)`,
+				wsKey, wsLabel, "Repository workstream for "+repo, `{"repos":["`+repo+`"]}`, nowISO, nowISO,
+			)
+		}
+		goalTitle := ""
+		if ck == "agent_work" {
+			goalTitle = truncateText(strings.TrimSpace(r.headline), 120)
+		}
+		_, _ = db.Exec(
+			`UPDATE assistant_briefing_items
+			 SET card_kind = ?, attention_kind = ?, workstream_key = ?, workstream_label = ?, goal_title = ?
+			 WHERE id = ?`,
+			ck, ak, wsKey, wsLabel, goalTitle, r.id,
+		)
 	}
 	return nil
 }

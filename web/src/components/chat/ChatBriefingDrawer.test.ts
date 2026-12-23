@@ -12,6 +12,7 @@ import ChatBriefingDrawer from './ChatBriefingDrawer.svelte';
 setupFleetTestServer();
 
 afterEach(() => {
+  window.localStorage.clear();
   appStore.closeModal();
   cleanup();
 
@@ -193,7 +194,8 @@ describe('ChatBriefingDrawer', () => {
       },
     });
 
-    await screen.findByText('Live · 2 action · 2 FYI · 1 deferred');
+    await screen.findByText('Live · 2 needs you · 2 FYI · 1 deferred');
+    await fireEvent.click(screen.getByRole('tab', { name: 'Source' }));
     await screen.findByText('Urgent (1)');
     await screen.findByText('Main CI failed on unit tests (#88)');
     expect(screen.getAllByText('Slack · #eng')).toHaveLength(1);
@@ -221,15 +223,15 @@ describe('ChatBriefingDrawer', () => {
     expect(screen.getByRole('button', { name: 'Thread' })).toBeTruthy();
 
     await fireEvent.click(screen.getByRole('button', { name: 'More briefing actions' }));
-    expect(screen.getByRole('menuitem', { name: 'Control / Add Rule…' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: 'Add rule…' })).toBeTruthy();
     expect(screen.getByRole('menuitem', { name: 'Manage Triage Rules →' })).toBeTruthy();
-    await fireEvent.click(screen.getByRole('menuitem', { name: 'Defer 4h' }));
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Snooze 2h' }));
     await waitFor(() => {
       expect(actionReqs).toContainEqual({
         id: 'lb-slack-warn',
         action: 'defer',
         scope: undefined,
-        hours: 4,
+        hours: 2,
       });
     });
 
@@ -244,14 +246,12 @@ describe('ChatBriefingDrawer', () => {
     });
     expect(onFocusTopic).toHaveBeenCalledWith('top-ci-88', 'work');
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Catch up' }));
     await waitFor(() => {
       expect(clearReqs).toContainEqual({ scope: 'group', group_key: 'conv:slack:t1:c9' });
     });
 
-    await screen.findByText(
-      'All clear — no active briefings. Action items stay live until resolved · FYI items clear automatically.'
-    );
+    await screen.findByText('All clear — no active briefings.');
     expect(onBadgeChange).toHaveBeenLastCalledWith({ count: 0, actionCount: 0 });
   });
 
@@ -552,7 +552,8 @@ describe('ChatBriefingDrawer', () => {
 
     const p1Badge = await screen.findByText('P1');
     expect(p1Badge.getAttribute('title')).toContain('P1 (88)');
-    await screen.findByText('P2');
+    const needsYouMatches = await screen.findAllByText('Needs you');
+    expect(needsYouMatches.some((el) => el.classList.contains('badge'))).toBe(true);
     await screen.findByText('Needs approval');
     await screen.findByText('Checking Slack');
 
@@ -562,7 +563,7 @@ describe('ChatBriefingDrawer', () => {
     await screen.findByText(/watching: PR #99 merged or deploy completed/);
 
     const clearedToggle = await screen.findByRole('button', {
-      name: /Recently auto-cleared \(1\)/,
+      name: /Caught up \/ Cleared \(1\)/,
     });
 
     expect(screen.queryByText('Staging deploy #412 verified')).toBeNull();
@@ -864,9 +865,10 @@ describe('ChatBriefingDrawer', () => {
     const { container } = render(ChatBriefingDrawer, { props: { active: true } });
 
     await screen.findByText('Urgent CI failure on main (#101)');
+    await fireEvent.click(screen.getByRole('tab', { name: 'Source' }));
     await screen.findByText('Morning catch-up · 1 overnight');
     await screen.findByText('Canary metrics green in #ops');
-    await screen.findByRole('button', { name: /Recently auto-cleared \(1\)/ });
+    await screen.findByRole('button', { name: /Caught up \/ Cleared \(1\)/ });
 
     const scrollPane = container.querySelector('div.overflow-y-auto');
     expect(scrollPane).toBeTruthy();
@@ -1290,7 +1292,7 @@ describe('ChatBriefingDrawer', () => {
 
     render(ChatBriefingDrawer, { props: { active: true } });
 
-    const toggle = await screen.findByRole('button', { name: /Recently auto-cleared \(2\)/ });
+    const toggle = await screen.findByRole('button', { name: /Caught up \/ Cleared \(2\)/ });
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     expect(screen.queryByText('Deploy #501 completed')).toBeNull();
     expect(screen.queryByText('PR #88 review reminder')).toBeNull();

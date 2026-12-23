@@ -197,6 +197,9 @@ func isNonResolutionSelfEcho(evType, payloadExcerpt string) bool {
 	if b, ok := payload["is_self"].(bool); ok && b {
 		return true
 	}
+	if isNestedSelfEchoPayload(evType, payloadExcerpt) {
+		return true
+	}
 	sig, _ := payload["signal"].(string)
 	return strings.EqualFold(strings.TrimSpace(sig), "self")
 }

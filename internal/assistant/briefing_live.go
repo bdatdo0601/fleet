@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"strings"
 	"time"
@@ -26,15 +27,26 @@ func (e *Engine) GetLiveBriefingBoard(now time.Time) (LiveBriefingBoard, error) 
 	}
 	hydrateBriefingCanonicalFields(items, e.ResolveStreamProfiles())
 	e.hydrateBriefingAttachedSessions(items)
+	workstreams, _ := e.store.ListWorkstreams(false)
 	var counts LiveBriefingCounts
 	counts.Total = len(items)
 	for i := range items {
 		items[i].ExternalLinks = dedupeBriefingExternalLinks(items[i].ExternalLinks, maxDigestExternalLinks)
 		items[i].WatchCondition = polishBriefingWatchCondition(items[i].WatchCondition)
-		switch strings.ToLower(strings.TrimSpace(items[i].Urgency)) {
-		case "action":
+		items[i].CardKind = cmp.Or(items[i].CardKind, DeriveCardKind(items[i].Category, items[i].Archetype, items[i].RollingKey))
+		items[i].AttentionKind = DeriveAttentionKind(items[i])
+		if items[i].WorkstreamKey == "" {
+			items[i].WorkstreamKey, items[i].WorkstreamLabel = fallbackWorkstreamForCategory(items[i].Category, "")
+		}
+		switch items[i].AttentionKind {
+		case AttentionNeedsYou:
+			counts.NeedsYou++
 			counts.Action++
-		case "low":
+		case AttentionUpcoming:
+			counts.Upcoming++
+		case AttentionInProgress, AttentionWaitingOther:
+			counts.Active++
+		case AttentionLow:
 			counts.Low++
 		default:
 			counts.FYI++
@@ -48,6 +60,7 @@ func (e *Engine) GetLiveBriefingBoard(now time.Time) (LiveBriefingBoard, error) 
 	tCfg := normalizeEventTriageConfig(e.Config().Events.Triage)
 	return LiveBriefingBoard{
 		Items:           items,
+		Workstreams:     workstreams,
 		RecentlyCleared: cleared,
 		ActiveWorkers:   activeWorkers,
 		DeferredDigests: deferred,
@@ -100,7 +113,8 @@ func (e *Engine) GetLiveBriefingCounts(now time.Time) LiveBriefingCounts {
 	return board.Counts
 }
 
-// ClearLiveBriefingBoard resolves (read-acknowledges) items matching scope (all | fyi | group) and returns the updated board.
+// ClearLiveBriefingBoard acknowledges (catches up) items matching scope (all | fyi | low | group | workstream)
+// without closing linked topics or penalizing future triage ranking.
 func (e *Engine) ClearLiveBriefingBoard(scope, groupKey string) (int, LiveBriefingBoard, error) {
 	if e == nil || e.store == nil {
 		return 0, LiveBriefingBoard{}, nil
@@ -109,30 +123,29 @@ func (e *Engine) ClearLiveBriefingBoard(scope, groupKey string) (int, LiveBriefi
 	if err != nil {
 		return 0, LiveBriefingBoard{}, err
 	}
+	nowISO := formatTimerUTC(e.nowUTC())
 	cleared := 0
 	for _, it := range items {
+		ak := DeriveAttentionKind(it)
 		match := false
 		switch scope {
 		case "fyi":
-			match = it.Urgency == "fyi"
+			match = ak == AttentionFYI || (it.Urgency == "fyi" && ak != AttentionNeedsYou && ak != AttentionLow)
 		case "low":
-			match = it.Urgency == "low"
+			match = ak == AttentionLow || it.Urgency == "low"
+		case "workstream":
+			match = strings.EqualFold(it.WorkstreamKey, strings.TrimSpace(groupKey))
 		case "group":
-			match = it.GroupKey == groupKey
+			match = it.GroupKey == groupKey || strings.EqualFold(it.WorkstreamKey, strings.TrimSpace(groupKey))
 		default:
 			match = true
 		}
 		if !match {
 			continue
 		}
-		if _, rErr := e.store.ResolveBriefingItem(it.ID, BriefingStateResolved, "user", "cleared_from_board", ""); rErr == nil {
+		if _, rErr := e.store.AcknowledgeBriefingItem(it.ID, "cleared_from_board", nowISO); rErr == nil {
 			cleared++
-			e.refreshBriefingSeedMessages(it.ID)
-			e.closeLinkedTopicsForBriefing(context.Background(), it.ID)
 		}
-	}
-	if cleared > 0 {
-		e.publishEvent(StreamEvent{Type: "session_owners_updated", Data: map[string]any{"action": "briefing_cleared", "count": cleared}})
 	}
 	e.publishEvent(StreamEvent{
 		Type: "attention_updated",

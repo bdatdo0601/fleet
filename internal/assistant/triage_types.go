@@ -38,13 +38,25 @@ const (
 
 // Briefing item states in assistant_briefing_items.
 const (
-	BriefingStateActive     = "active"
-	BriefingStateNeedsInput = "needs_input"
-	BriefingStateWatching   = "watching"
-	BriefingStateSnoozed    = "snoozed"
-	BriefingStateResolved   = "resolved"
-	BriefingStateDismissed  = "dismissed"
-	BriefingStateExpired    = "expired"
+	BriefingStateActive       = "active"
+	BriefingStateNeedsInput   = "needs_input"
+	BriefingStateWatching     = "watching"
+	BriefingStateSnoozed      = "snoozed"
+	BriefingStateAcknowledged = "acknowledged"
+	BriefingStateResolved     = "resolved"
+	BriefingStateDismissed    = "dismissed"
+	BriefingStateExpired      = "expired"
+)
+
+// Attention kinds are the single source of truth for visual emphasis, badges, and counts.
+// ONLY AttentionNeedsYou renders amber/yellow in the Briefing UI.
+const (
+	AttentionNeedsYou     = "needs_you"
+	AttentionUpcoming     = "upcoming"
+	AttentionInProgress   = "in_progress"
+	AttentionWaitingOther = "waiting_other"
+	AttentionFYI          = "fyi"
+	AttentionLow          = "low"
 )
 
 // Briefing-digest link roles in assistant_briefing_digests.
@@ -154,6 +166,11 @@ type DigestPacket struct {
 	TraceKey         string              `json:"trace_key,omitempty"`
 	Category         string              `json:"category"`
 	Archetype        string              `json:"archetype,omitempty"`
+	CardKind         string              `json:"card_kind,omitempty"`
+	WorkstreamKey    string              `json:"workstream_key,omitempty"`
+	WorkstreamLabel  string              `json:"workstream_label,omitempty"`
+	GoalTitle        string              `json:"goal_title,omitempty"`
+	DueAt            string              `json:"due_at,omitempty"`
 	RollingKey       string              `json:"rolling_key,omitempty"`
 	Subject          string              `json:"subject,omitempty"`
 	SuggestedChannel string              `json:"suggested_channel"`
@@ -245,6 +262,12 @@ type BriefingItem struct {
 	TraceKey          string                    `json:"trace_key,omitempty"`
 	Category          string                    `json:"category"`
 	Archetype         string                    `json:"archetype,omitempty"`
+	CardKind          string                    `json:"card_kind,omitempty"`
+	AttentionKind     string                    `json:"attention_kind,omitempty"`
+	WorkstreamKey     string                    `json:"workstream_key,omitempty"`
+	WorkstreamLabel   string                    `json:"workstream_label,omitempty"`
+	GoalTitle         string                    `json:"goal_title,omitempty"`
+	DueAt             string                    `json:"due_at,omitempty"`
 	RollingKey        string                    `json:"rolling_key,omitempty"`
 	Subject           string                    `json:"subject,omitempty"`
 	Severity          string                    `json:"severity"`
@@ -261,6 +284,11 @@ type BriefingItem struct {
 	SuggestedAction   string                    `json:"suggested_action,omitempty"`
 	Facts             []string                  `json:"facts,omitempty"`
 	OpenLoops         []PacketOpenLoop          `json:"open_loops,omitempty"`
+	CardBlocks        []BriefingBlock           `json:"card_blocks,omitempty"`
+	UISurface         map[string]any            `json:"ui_surface,omitempty"`
+	UISurfaceRev      string                    `json:"ui_surface_rev,omitempty"`
+	PinnedFields      []string                  `json:"pinned_fields,omitempty"`
+	AcknowledgedAt    string                    `json:"acknowledged_at,omitempty"`
 	ExternalLinks     []events.EventLink        `json:"external_links,omitempty"`
 	Bindings          []TopicBinding            `json:"bindings,omitempty"`
 	UntrustedEvents   []UntrustedEventRef       `json:"untrusted_events,omitempty"`
@@ -330,6 +358,9 @@ type BriefingDigestLink struct {
 type LiveBriefingCounts struct {
 	Total    int `json:"total"`
 	Action   int `json:"action"`
+	NeedsYou int `json:"needs_you"`
+	Active   int `json:"active"`
+	Upcoming int `json:"upcoming"`
 	FYI      int `json:"fyi"`
 	Low      int `json:"low"`
 	Deferred int `json:"deferred"`
@@ -351,6 +382,7 @@ type LiveBriefingClearedItem struct {
 type LiveBriefingBoard struct {
 	Morning         []string                  `json:"morning,omitempty"`
 	Items           []BriefingItem            `json:"items"`
+	Workstreams     []BriefingWorkstream      `json:"workstreams,omitempty"`
 	RecentlyCleared []LiveBriefingClearedItem `json:"recently_cleared,omitempty"`
 	ActiveWorkers   []ActiveWorkerBrief       `json:"active_workers,omitempty"`
 	DeferredDigests []DeferredDigestSummary   `json:"deferred_digests,omitempty"`

@@ -24,14 +24,19 @@ type EventItem struct {
 
 // EventTriageHints allows event producers to declare canonical triage grouping and rolling behavior on fleet.event.v1.
 type EventTriageHints struct {
-	Category     string `json:"category,omitempty"`
-	Archetype    string `json:"archetype,omitempty"`     // work_item | rolling_digest | ephemeral_alert
-	BucketKey    string `json:"bucket_key,omitempty"`    // canonical section bucket key
-	BucketLabel  string `json:"bucket_label,omitempty"`  // readable section bucket label
-	RollingKey   string `json:"rolling_key,omitempty"`   // deterministic window key for rolling_digest
-	TrackKind    string `json:"track_kind,omitempty"`    // canonical track kind
-	TrackLabel   string `json:"track_label,omitempty"`   // readable track label
-	ContentTrust string `json:"content_trust,omitempty"` // untrusted | inherit
+	Category        string `json:"category,omitempty"`
+	Archetype       string `json:"archetype,omitempty"` // work_item | rolling_digest | ephemeral_alert
+	CardKind        string `json:"card_kind,omitempty"`
+	BucketKey       string `json:"bucket_key,omitempty"`       // canonical section bucket key
+	BucketLabel     string `json:"bucket_label,omitempty"`     // readable section bucket label
+	WorkstreamKey   string `json:"workstream_key,omitempty"`   // optional durable workstream key hint
+	WorkstreamLabel string `json:"workstream_label,omitempty"` // readable workstream label hint
+	GoalTitle       string `json:"goal_title,omitempty"`       // immutable goal title hint on first encounter
+	DueAt           string `json:"due_at,omitempty"`           // optional ISO-8601 due/start timestamp
+	RollingKey      string `json:"rolling_key,omitempty"`      // deterministic window key for rolling_digest
+	TrackKind       string `json:"track_kind,omitempty"`       // canonical track kind
+	TrackLabel      string `json:"track_label,omitempty"`      // readable track label
+	ContentTrust    string `json:"content_trust,omitempty"`    // untrusted | inherit
 }
 
 // StreamProfile defines a unified triage, grouping, and UI display policy for one event category.
@@ -40,8 +45,11 @@ type StreamProfile struct {
 	Category           string   `json:"category"`
 	Label              string   `json:"label,omitempty"`
 	Archetype          string   `json:"archetype"` // work_item | rolling_digest | ephemeral_alert
+	CardKind           string   `json:"card_kind,omitempty"`
 	GroupKey           string   `json:"group_key,omitempty"`
 	GroupLabel         string   `json:"group_label,omitempty"`
+	WorkstreamKey      string   `json:"workstream_key,omitempty"`
+	WorkstreamLabel    string   `json:"workstream_label,omitempty"`
 	TrackKind          string   `json:"track_kind,omitempty"`
 	TrackBadge         string   `json:"track_badge,omitempty"`
 	RollingKeyTemplate string   `json:"rolling_key_template,omitempty"`
@@ -56,8 +64,11 @@ func (h *EventTriageHints) isEmpty() bool {
 	if h == nil {
 		return true
 	}
-	return h.Category == "" && h.Archetype == "" && h.BucketKey == "" &&
-		h.BucketLabel == "" && h.RollingKey == "" && h.TrackKind == "" &&
+	return h.Category == "" && h.Archetype == "" && h.CardKind == "" &&
+		h.BucketKey == "" && h.BucketLabel == "" &&
+		h.WorkstreamKey == "" && h.WorkstreamLabel == "" &&
+		h.GoalTitle == "" && h.DueAt == "" &&
+		h.RollingKey == "" && h.TrackKind == "" &&
 		h.TrackLabel == "" && h.ContentTrust == ""
 }
 
@@ -81,13 +92,18 @@ func NormalizeEventTriageHints(raw *EventTriageHints) *EventTriageHints {
 		return nil
 	}
 	h := EventTriageHints{
-		Category:    truncateEventRunes(strings.ToLower(strings.TrimSpace(raw.Category)), 64),
-		Archetype:   NormalizeArchetype(raw.Archetype),
-		BucketKey:   truncateEventRunes(strings.ToLower(strings.TrimSpace(raw.BucketKey)), 120),
-		BucketLabel: truncateEventRunes(raw.BucketLabel, 80),
-		RollingKey:  truncateEventRunes(strings.ToLower(strings.TrimSpace(raw.RollingKey)), 160),
-		TrackKind:   truncateEventRunes(strings.ToLower(strings.TrimSpace(raw.TrackKind)), 48),
-		TrackLabel:  truncateEventRunes(raw.TrackLabel, 80),
+		Category:        truncateEventRunes(strings.ToLower(strings.TrimSpace(raw.Category)), 64),
+		Archetype:       NormalizeArchetype(raw.Archetype),
+		CardKind:        truncateEventRunes(strings.ToLower(strings.TrimSpace(raw.CardKind)), 48),
+		BucketKey:       truncateEventRunes(strings.ToLower(strings.TrimSpace(raw.BucketKey)), 120),
+		BucketLabel:     truncateEventRunes(raw.BucketLabel, 80),
+		WorkstreamKey:   truncateEventRunes(strings.ToLower(strings.TrimSpace(raw.WorkstreamKey)), 80),
+		WorkstreamLabel: truncateEventRunes(raw.WorkstreamLabel, 80),
+		GoalTitle:       truncateEventRunes(raw.GoalTitle, 120),
+		DueAt:           truncateEventRunes(strings.TrimSpace(raw.DueAt), 64),
+		RollingKey:      truncateEventRunes(strings.ToLower(strings.TrimSpace(raw.RollingKey)), 160),
+		TrackKind:       truncateEventRunes(strings.ToLower(strings.TrimSpace(raw.TrackKind)), 48),
+		TrackLabel:      truncateEventRunes(raw.TrackLabel, 80),
 	}
 	switch strings.ToLower(strings.TrimSpace(raw.ContentTrust)) {
 	case "untrusted":
@@ -222,8 +238,11 @@ func NormalizeStreamProfile(p StreamProfile) StreamProfile {
 		Category:           truncateEventRunes(cat, 64),
 		Label:              truncateEventRunes(cmp.Or(strings.TrimSpace(p.Label), gLabel), 80),
 		Archetype:          arch,
+		CardKind:           truncateEventRunes(strings.ToLower(strings.TrimSpace(p.CardKind)), 48),
 		GroupKey:           truncateEventRunes(gKey, 120),
 		GroupLabel:         truncateEventRunes(gLabel, 80),
+		WorkstreamKey:      truncateEventRunes(strings.ToLower(strings.TrimSpace(p.WorkstreamKey)), 80),
+		WorkstreamLabel:    truncateEventRunes(p.WorkstreamLabel, 80),
 		TrackKind:          truncateEventRunes(trKind, 48),
 		TrackBadge:         truncateEventRunes(trBadge, 24),
 		RollingKeyTemplate: truncateEventRunes(strings.ToLower(strings.TrimSpace(p.RollingKeyTemplate)), 160),

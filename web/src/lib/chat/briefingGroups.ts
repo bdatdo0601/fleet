@@ -1,16 +1,28 @@
-import { getStringProp, isJsonObject, type JsonObject, type JsonValue } from '../decode';
+import { getStringProp, type JsonObject } from '../decode';
 import { type ExternalLink, readExternalLinksProp } from '../externalLinks';
 import type {
   AttachedSessionSummary,
   BriefingActionTaken,
+  BriefingBlock,
+  BriefingDimension,
   BriefingLinkedTopic,
   BriefingLinkSuggestion,
   BriefingSuggestedAction,
   BriefingTrack,
+  BriefingWorkstream,
   LiveBriefingItem,
   PacketOpenLoop,
 } from '../triageTypes';
-import { normalizeGroupFields } from './briefingGroupNormalize';
+import {
+  attentionBucketMeta,
+  bucketForTimeDimension,
+  decodeCardBlocks,
+  decodeUISurface,
+  isNeedsYou,
+  resolveAttentionKind,
+  workstreamOrderMap,
+} from './briefingDimensions';
+import { buildBriefingItem, decodeLinkedTopics, finiteOrZero } from './briefingItemBuilder';
 import {
   compareBriefingPriority,
   decodeOpenLoops,
@@ -34,6 +46,17 @@ export interface BriefingItem {
   digest_id: string;
   category: string;
   archetype?: string;
+  card_kind?: string;
+  attention_kind?: string;
+  workstream_key?: string;
+  workstream_label?: string;
+  goal_title?: string;
+  due_at?: string;
+  card_blocks?: BriefingBlock[];
+  ui_surface?: JsonObject | null;
+  ui_surface_rev?: string;
+  pinned_fields?: string[];
+  acknowledged_at?: string;
   rolling_key?: string;
   severity: string;
   subject: string;
@@ -84,10 +107,15 @@ export interface BriefingItem {
 export interface BriefingGroup {
   key: string;
   label: string;
+  clearScope: 'workstream' | 'group';
   items: BriefingItem[];
   openCount: number;
   actionCount: number;
+  needsYouCount: number;
   maxPriority: number;
+  order?: number;
+  pinned?: boolean;
+  workstream?: BriefingWorkstream;
 }
 
 export interface PartitionedBriefing {
@@ -100,129 +128,6 @@ export interface PartitionedBriefing {
 
 export function isBriefingItemActed(item: BriefingItem) {
   return Boolean(item.topic_id) || item.status.toLowerCase() !== 'open';
-}
-
-function finiteOrZero(raw: JsonValue | undefined) {
-  const num = Number(raw ?? 0);
-
-  return Number.isFinite(num) ? num : 0;
-}
-
-function nonEmptyArray<T>(arr: T[] | undefined) {
-  return Array.isArray(arr) && arr.length > 0 ? arr : undefined;
-}
-
-function decodeLinkedTopics(raw: JsonValue | undefined) {
-  if (!Array.isArray(raw)) {
-    return [];
-  }
-
-  return raw.filter(isJsonObject).map((t) => ({
-    topic_id: getStringProp(t, 'topic_id'),
-    channel_id: getStringProp(t, 'channel_id'),
-    slug: getStringProp(t, 'slug'),
-    title: getStringProp(t, 'title'),
-    status: getStringProp(t, 'status'),
-    needs_user: Boolean(t.needs_user),
-  }));
-}
-
-interface NormalizeBriefingInput extends Partial<BriefingItem> {
-  digest_id: string;
-  headline?: string;
-  state?: string;
-}
-
-function buildBriefingStatus(src: NormalizeBriefingInput, override?: Partial<BriefingItem>) {
-  return {
-    status: override?.status ?? (src.status || 'open'),
-    channel_id: override?.channel_id ?? (src.channel_id || 'general'),
-    topic_id: override?.topic_id ?? src.topic_id ?? '',
-    topic_slug: override?.topic_slug ?? src.topic_slug ?? '',
-    linked_topics: src.linked_topics ?? [],
-    attached_sessions: src.attached_sessions,
-    hold_until: override?.hold_until ?? src.hold_until ?? '',
-    expires_at: src.expires_at ?? '',
-    expiry_condition: src.expiry_condition ?? '',
-    trusted: src.trusted,
-    worker_status: src.worker_status ?? '',
-    worker_step: src.worker_step ?? '',
-    worker_run_id: src.worker_run_id ?? '',
-    actions_taken: nonEmptyArray(src.actions_taken),
-    suggested_actions: nonEmptyArray(src.suggested_actions),
-  };
-}
-
-function buildBriefingWatch(src: NormalizeBriefingInput) {
-  return {
-    briefing_state: src.briefing_state || src.state || '',
-    priority_score: src.priority_score ?? 0,
-    priority_reason: src.priority_reason ?? '',
-    live_status: src.live_status ?? '',
-    watch_condition: src.watch_condition ?? '',
-    watch_max_checks: src.watch_max_checks ?? 0,
-    next_check_at: src.next_check_at ?? '',
-    check_count: src.check_count ?? 0,
-  };
-}
-
-function buildBriefingContent(src: NormalizeBriefingInput, title: string, subject: string) {
-  return {
-    archetype: src.archetype || undefined,
-    rolling_key: src.rolling_key || undefined,
-    subject,
-    title,
-    brief_line: src.brief_line || title,
-    summary: src.summary ?? '',
-    suggested_action: src.suggested_action ?? '',
-    facts: nonEmptyArray(src.facts),
-    open_loops: nonEmptyArray(src.open_loops),
-    event_count: src.event_count ?? 0,
-    digest_count: src.digest_count ?? 0,
-    tracks: nonEmptyArray(src.tracks),
-    suggested_links: nonEmptyArray(src.suggested_links),
-    entity_keys: nonEmptyArray(src.entity_keys),
-    trace_key: src.trace_key ?? '',
-    external_links: src.external_links,
-    ignore_item_target: src.ignore_item_target ?? '',
-    ignore_stream_target: src.ignore_stream_target ?? '',
-    ignore_source_target: src.ignore_source_target ?? '',
-  };
-}
-
-function buildBriefingItem(
-  src: NormalizeBriefingInput,
-  defaults: {
-    category: string;
-    severity: string;
-    groupKey: string;
-    groupLabel: string;
-    urgency: string;
-  },
-  override?: Partial<BriefingItem>
-) {
-  const title = src.headline || src.title || src.digest_id;
-  const subject = src.subject ?? '';
-
-  const norm = normalizeGroupFields({
-    category: src.category || defaults.category,
-    title,
-    subject,
-    groupKey: src.group_key || defaults.groupKey,
-    groupLabel: src.group_label || defaults.groupLabel,
-  });
-
-  return {
-    digest_id: src.digest_id,
-    category: norm.category,
-    severity: src.severity || defaults.severity,
-    group_key: norm.groupKey || defaults.groupKey,
-    group_label: norm.groupLabel || defaults.groupLabel,
-    urgency: src.urgency || defaults.urgency,
-    ...buildBriefingContent(src, title, subject),
-    ...buildBriefingWatch(src),
-    ...buildBriefingStatus(src, override),
-  } satisfies BriefingItem;
 }
 
 export function decodeBriefingItem(
@@ -240,6 +145,17 @@ export function decodeBriefingItem(
       digest_id: digestId,
       category: getStringProp(raw, 'category'),
       archetype: getStringProp(raw, 'archetype'),
+      card_kind: getStringProp(raw, 'card_kind'),
+      attention_kind: getStringProp(raw, 'attention_kind'),
+      workstream_key: getStringProp(raw, 'workstream_key'),
+      workstream_label: getStringProp(raw, 'workstream_label'),
+      goal_title: getStringProp(raw, 'goal_title'),
+      due_at: getStringProp(raw, 'due_at'),
+      card_blocks: decodeCardBlocks(raw.card_blocks),
+      ui_surface: decodeUISurface(raw.ui_surface),
+      ui_surface_rev: getStringProp(raw, 'ui_surface_rev'),
+      pinned_fields: decodeStringArray(raw.pinned_fields),
+      acknowledged_at: getStringProp(raw, 'acknowledged_at'),
       rolling_key: getStringProp(raw, 'rolling_key'),
       severity: getStringProp(raw, 'severity'),
       subject: getStringProp(raw, 'subject'),
@@ -309,22 +225,6 @@ function isPinnedUrgent(item: BriefingItem) {
   return sev === 'critical' || sev === 'error';
 }
 
-function isActionOrNeedsInput(item: BriefingItem) {
-  const urg = item.urgency.trim().toLowerCase();
-  const sev = item.severity.trim().toLowerCase();
-  const bst = item.briefing_state.trim().toLowerCase();
-
-  return (
-    urg === 'action' ||
-    sev === 'critical' ||
-    sev === 'error' ||
-    sev === 'warn' ||
-    sev === 'warning' ||
-    sev === 'high' ||
-    bst === 'needs_input'
-  );
-}
-
 function fallbackGroupKey(item: BriefingItem) {
   return (item.group_key || item.category || 'general').trim().toLowerCase() || 'general';
 }
@@ -351,13 +251,7 @@ function mergeableGroupBucketKey(item: BriefingItem) {
 }
 
 function isLowPriorityItem(item: BriefingItem) {
-  const urg = item.urgency.trim().toLowerCase();
-
-  if (urg === 'low') {
-    return true;
-  }
-
-  return !isActionOrNeedsInput(item) && item.priority_score > 0 && item.priority_score < 30;
+  return resolveAttentionKind(item) === 'low';
 }
 
 function splitLowPriority(items: BriefingItem[]) {
@@ -377,27 +271,120 @@ function splitLowPriority(items: BriefingItem[]) {
   return { lowPriorityItems, mainItems };
 }
 
+function groupSpecForDimension(
+  item: BriefingItem,
+  dimension: BriefingDimension,
+  wsMap: Map<string, BriefingWorkstream>,
+  nowMs: number
+) {
+  if (dimension === 'attention') {
+    const meta = attentionBucketMeta(resolveAttentionKind(item));
+
+    return {
+      bucket: meta.key,
+      clearKey: meta.key,
+      label: meta.label,
+      clearScope: 'group' as const,
+      order: meta.order,
+    };
+  }
+
+  if (dimension === 'time') {
+    const meta = bucketForTimeDimension(item.due_at, nowMs);
+
+    return {
+      bucket: meta.key,
+      clearKey: meta.key,
+      label: meta.label,
+      clearScope: 'group' as const,
+      order: meta.order,
+    };
+  }
+
+  if (dimension === 'workstream') {
+    const key = (item.workstream_key || item.group_key || item.category || 'general')
+      .trim()
+      .toLowerCase();
+
+    const ws = wsMap.get(key);
+
+    return {
+      bucket: `ws:${key}`,
+      clearKey: key,
+      label: ws?.label || item.workstream_label || fallbackGroupLabel(item),
+      clearScope: 'workstream' as const,
+      order: ws ? ws.position : 999,
+      pinned: Boolean(ws?.pinned),
+      workstream: ws,
+    };
+  }
+
+  const bucket = mergeableGroupBucketKey(item);
+  const clearKey = fallbackGroupKey(item);
+
+  return {
+    bucket,
+    clearKey,
+    label: fallbackGroupLabel(item),
+    clearScope: 'group' as const,
+    order: 999,
+  };
+}
+
 function hasMultiItemBucket(items: BriefingItem[]) {
-  const counts = new Map<string, number>();
+  const seen = new Set<string>();
 
   for (const item of items) {
-    const bucket = mergeableGroupBucketKey(item);
-    const next = (counts.get(bucket) || 0) + 1;
+    const key = mergeableGroupBucketKey(item);
 
-    if (next >= 2) {
+    if (seen.has(key)) {
       return true;
     }
 
-    counts.set(bucket, next);
+    seen.add(key);
   }
 
   return false;
 }
 
-export function partitionBriefingItems(items: BriefingItem[]) {
-  const { lowPriorityItems, mainItems } = splitLowPriority(items);
+function compareGroupsForDimension(
+  a: BriefingGroup,
+  b: BriefingGroup,
+  dimension: BriefingDimension
+) {
+  if (dimension === 'attention' || dimension === 'time') {
+    return (a.order ?? 99) - (b.order ?? 99);
+  }
 
-  if (mainItems.length <= 2 && !hasMultiItemBucket(mainItems)) {
+  if (Boolean(b.pinned) !== Boolean(a.pinned)) {
+    return b.pinned ? 1 : -1;
+  }
+
+  if (b.needsYouCount !== a.needsYouCount) {
+    return b.needsYouCount - a.needsYouCount;
+  }
+
+  if (dimension === 'workstream') {
+    const orderDiff = (a.order ?? 999) - (b.order ?? 999);
+
+    if (orderDiff !== 0) {
+      return orderDiff;
+    }
+  }
+
+  return b.maxPriority - a.maxPriority || a.label.localeCompare(b.label);
+}
+
+export function partitionBriefingItems(
+  items: BriefingItem[],
+  dimension: BriefingDimension = 'workstream',
+  workstreams?: readonly BriefingWorkstream[],
+  nowMs = Date.now()
+) {
+  const { lowPriorityItems, mainItems } = splitLowPriority(items);
+  const wsMap = workstreamOrderMap(workstreams);
+
+  if (dimension === 'source' && mainItems.length <= 2 && !hasMultiItemBucket(mainItems)) {
     return {
       mode: 'flat',
       flatItems: mainItems,
@@ -411,25 +398,29 @@ export function partitionBriefingItems(items: BriefingItem[]) {
   const groupMap = new Map<string, BriefingGroup>();
 
   for (const item of mainItems) {
-    if (isPinnedUrgent(item)) {
+    if (dimension === 'source' && isPinnedUrgent(item)) {
       actionItems.push(item);
       continue;
     }
 
-    const bucket = mergeableGroupBucketKey(item);
-    const clearKey = fallbackGroupKey(item);
-    let group = groupMap.get(bucket);
+    const spec = groupSpecForDimension(item, dimension, wsMap, nowMs);
+    let group = groupMap.get(spec.bucket);
 
     if (!group) {
       group = {
-        key: clearKey,
-        label: fallbackGroupLabel(item),
+        key: spec.clearKey,
+        label: spec.label,
+        clearScope: spec.clearScope,
         items: [],
         openCount: 0,
         actionCount: 0,
+        needsYouCount: 0,
         maxPriority: 0,
+        order: spec.order,
+        pinned: spec.pinned,
+        workstream: spec.workstream,
       };
-      groupMap.set(bucket, group);
+      groupMap.set(spec.bucket, group);
     }
 
     group.items.push(item);
@@ -438,8 +429,9 @@ export function partitionBriefingItems(items: BriefingItem[]) {
       group.openCount += 1;
     }
 
-    if (isActionOrNeedsInput(item)) {
+    if (isNeedsYou(item)) {
       group.actionCount += 1;
+      group.needsYouCount += 1;
     }
   }
 
@@ -455,25 +447,7 @@ export function partitionBriefingItems(items: BriefingItem[]) {
     };
   });
 
-  groups.sort((a, b) => {
-    if (b.actionCount !== a.actionCount) {
-      return b.actionCount - a.actionCount;
-    }
-
-    if (b.maxPriority !== a.maxPriority) {
-      return b.maxPriority - a.maxPriority;
-    }
-
-    if (b.openCount !== a.openCount) {
-      return b.openCount - a.openCount;
-    }
-
-    if (b.items.length !== a.items.length) {
-      return b.items.length - a.items.length;
-    }
-
-    return a.label.localeCompare(b.label);
-  });
+  groups.sort((a, b) => compareGroupsForDimension(a, b, dimension));
 
   return {
     mode: 'grouped',

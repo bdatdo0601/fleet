@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -203,6 +202,13 @@ func (e *Engine) applySingleTriageCard(
 
 	case "resolve_briefing":
 		target := e.findBriefingTargetForCard(*card)
+		if target == nil && pkt.TraceKey != "" && e.store != nil {
+			if closed, err := e.store.FindRecentClosedBriefing(pkt.TraceKey, 14, e.nowUTC()); err == nil && closed != nil && closed.State == BriefingStateAcknowledged {
+				if reopened, rErr := e.store.ReopenBriefingItem(closed.ID, formatTimerUTC(e.nowUTC())); rErr == nil {
+					target = &reopened
+				}
+			}
+		}
 		if target != nil {
 			reason := cmp.Or(dec.ResolutionReason, dec.Reason, "Resolved from Digest "+pkt.ID)
 			resolved, rErr := e.store.ResolveBriefingItem(target.ID, BriefingStateResolved, actorType+":"+actorID, reason, pkt.ID)
@@ -395,6 +401,7 @@ func applyAgentBriefingOverrides(pkt DigestPacket, targetState, urgency *string)
 }
 
 func (e *Engine) persistBriefingMutation(
+	ctx context.Context,
 	tCfg EventTriageConfig,
 	target *BriefingItem,
 	pkt DigestPacket,
@@ -403,6 +410,7 @@ func (e *Engine) persistBriefingMutation(
 	chID, nowISO string,
 ) (BriefingItem, string, error) {
 	keptLinks := filterPacketExternalLinksByKeptItems(pkt, dec.KeepItemIndices)
+	v9 := e.prepareV9BriefingFields(ctx, pkt, dec, target, prep)
 	if target != nil {
 		role := BriefingDigestRoleUpdated
 		outcome := TriageOutcomeUpdatedBriefing
@@ -427,6 +435,15 @@ func (e *Engine) persistBriefingMutation(
 		saved, err := e.store.UpdateBriefingFromTriage(target.ID, BriefingUpdatePatch{
 			ChannelID:       chID,
 			Archetype:       pkt.Archetype,
+			CardKind:        v9.cardKind,
+			AttentionKind:   v9.attentionKind,
+			WorkstreamKey:   v9.workstreamKey,
+			WorkstreamLabel: v9.workstreamLabel,
+			GoalTitle:       v9.goalTitle,
+			DueAt:           v9.dueAt,
+			CardBlocks:      v9.cardBlocks,
+			UISurface:       v9.uiSurface,
+			UISurfaceRev:    v9.uiSurfaceRev,
 			RollingKey:      pkt.RollingKey,
 			Urgency:         prep.urgency,
 			State:           prep.targetState,
@@ -464,6 +481,15 @@ func (e *Engine) persistBriefingMutation(
 		TraceKey:        pkt.TraceKey,
 		Category:        pkt.Category,
 		Archetype:       pkt.Archetype,
+		CardKind:        v9.cardKind,
+		AttentionKind:   v9.attentionKind,
+		WorkstreamKey:   v9.workstreamKey,
+		WorkstreamLabel: v9.workstreamLabel,
+		GoalTitle:       v9.goalTitle,
+		DueAt:           v9.dueAt,
+		CardBlocks:      v9.cardBlocks,
+		UISurface:       v9.uiSurface,
+		UISurfaceRev:    v9.uiSurfaceRev,
 		RollingKey:      pkt.RollingKey,
 		Subject:         pkt.Subject,
 		Severity:        pkt.Severity,
@@ -511,7 +537,7 @@ func (e *Engine) executeBriefingMutationCard(
 	prep := prepareBriefingMutation(pkt, dec, tCfg, now)
 	applyAgentBriefingOverrides(pkt, &prep.targetState, &prep.urgency)
 
-	savedBrief, outcome, err := e.persistBriefingMutation(tCfg, target, pkt, dec, prep, chID, nowISO)
+	savedBrief, outcome, err := e.persistBriefingMutation(ctx, tCfg, target, pkt, dec, prep, chID, nowISO)
 	if err != nil {
 		return
 	}
@@ -554,22 +580,39 @@ func (e *Engine) executeBriefingMutationCard(
 	e.stageBriefingDelivery(cfg, tCfg, chID, savedBrief, pkt.ID, dec, notifyByChannel, now)
 }
 
-func (e *Engine) resolveMutationTargetWithGuardrails(card *resolvedTriageCard, tCfg EventTriageConfig) *BriefingItem {
+func (e *Engine) tryFallbackBriefingTarget(card *resolvedTriageCard) *BriefingItem {
 	pkt := card.Packet
-	dec := card.Decision
-	target := e.findBriefingTargetForCard(*card)
-	if target == nil && pkt.Archetype == events.ArchetypeRollingDigest && pkt.RollingKey != "" && e.store != nil {
-		if board, bErr := e.store.ListLiveBriefingItems(""); bErr == nil {
-			if hit := FindRollingDigestBriefing(board, pkt.RollingKey, pkt.Category); hit != nil && (pkt.Trusted || !hit.Trusted) {
-				target = hit
-				dec.TargetBriefingID = hit.ID
-				dec.Action = "update_briefing"
-				card.Decision = dec
-				card.Correlation.LinkSource = LinkSourceDeterministic
-				card.Correlation.TargetBriefing = hit
+	if e.store == nil {
+		return nil
+	}
+	if pkt.TraceKey != "" {
+		if closed, err := e.store.FindRecentClosedBriefing(pkt.TraceKey, 14, e.nowUTC()); err == nil && closed != nil && closed.State == BriefingStateAcknowledged {
+			if reopened, rErr := e.store.ReopenBriefingItem(closed.ID, formatTimerUTC(e.nowUTC())); rErr == nil {
+				return &reopened
 			}
 		}
 	}
+	if pkt.Archetype == events.ArchetypeRollingDigest && pkt.RollingKey != "" {
+		if board, bErr := e.store.ListLiveBriefingItems(""); bErr == nil {
+			if hit := FindRollingDigestBriefing(board, pkt.RollingKey, pkt.Category); hit != nil && (pkt.Trusted || !hit.Trusted) {
+				card.Decision.TargetBriefingID = hit.ID
+				card.Decision.Action = "update_briefing"
+				card.Correlation.LinkSource = LinkSourceDeterministic
+				card.Correlation.TargetBriefing = hit
+				return hit
+			}
+		}
+	}
+	return nil
+}
+
+func (e *Engine) resolveMutationTargetWithGuardrails(card *resolvedTriageCard, tCfg EventTriageConfig) *BriefingItem {
+	pkt := card.Packet
+	target := e.findBriefingTargetForCard(*card)
+	if target == nil {
+		target = e.tryFallbackBriefingTarget(card)
+	}
+	dec := card.Decision
 	isDeterministicTarget := target != nil &&
 		card.Correlation.LinkSource == LinkSourceDeterministic &&
 		card.Correlation.TargetBriefing != nil &&
@@ -736,6 +779,13 @@ func (e *Engine) executeEscalateTopicCard(
 	}
 
 	target := e.findBriefingTargetForCard(*card)
+	if target == nil && pkt.TraceKey != "" && e.store != nil {
+		if closed, err := e.store.FindRecentClosedBriefing(pkt.TraceKey, 14, e.nowUTC()); err == nil && closed != nil && closed.State == BriefingStateAcknowledged {
+			if reopened, rErr := e.store.ReopenBriefingItem(closed.ID, formatTimerUTC(e.nowUTC())); rErr == nil {
+				target = &reopened
+			}
+		}
+	}
 	brief := e.upsertEscalationBriefing(target, ch, top, pkt, dec, nowISO)
 	if brief.ID != "" {
 		_ = e.store.LinkBriefingTopic(brief.ID, top.ID)
@@ -862,94 +912,5 @@ func (e *Engine) stageBriefingDelivery(
 	}
 	if nd.Action == NotifyActionUrgent {
 		sum.Decision = nd
-	}
-}
-
-func (e *Engine) recordTriageDecisionTrace(
-	pkt DigestPacket,
-	dec triageDecisionItem,
-	outcome, chID, briefingID, topicID string,
-	inboxID int64,
-	nowISO string,
-) {
-	if e == nil || e.store == nil {
-		return
-	}
-	rawIDs := collectPacketRawEventIDs(pkt)
-	trustVerdict := TrustVerdictTrusted
-	if !pkt.Trusted {
-		trustVerdict = TrustVerdictUntrusted
-	}
-	if len(rawIDs) == 0 {
-		_, _ = e.store.RecordEventDecision(EventDecision{
-			DigestID:     pkt.ID,
-			BriefingID:   briefingID,
-			TopicID:      topicID,
-			InboxID:      inboxID,
-			RuleID:       dec.RuleID,
-			Stage:        DecisionStageTriage,
-			Outcome:      outcome,
-			ActorType:    cmp.Or(dec.ActorType, ActorTypeSystem),
-			ActorID:      cmp.Or(dec.ActorID, "triage"),
-			Reason:       cmp.Or(dec.Reason, outcome),
-			TrustVerdict: trustVerdict,
-			ChannelID:    chID,
-			CreatedAt:    nowISO,
-		})
-		return
-	}
-	for _, eid := range rawIDs {
-		_, _ = e.store.RecordEventDecision(EventDecision{
-			RawEventID:   eid,
-			DigestID:     pkt.ID,
-			BriefingID:   briefingID,
-			TopicID:      topicID,
-			InboxID:      inboxID,
-			RuleID:       dec.RuleID,
-			Stage:        DecisionStageTriage,
-			Outcome:      outcome,
-			ActorType:    cmp.Or(dec.ActorType, ActorTypeSystem),
-			ActorID:      cmp.Or(dec.ActorID, "triage"),
-			Reason:       cmp.Or(dec.Reason, outcome),
-			TrustVerdict: trustVerdict,
-			ChannelID:    chID,
-			CreatedAt:    nowISO,
-		})
-	}
-}
-
-func collectPacketRawEventIDs(pkt DigestPacket) []int64 {
-	var out []int64
-	seen := make(map[int64]bool, len(pkt.RawEvents))
-	for _, re := range pkt.RawEvents {
-		if re.RawEventID > 0 && !seen[re.RawEventID] {
-			seen[re.RawEventID] = true
-			out = append(out, re.RawEventID)
-		}
-	}
-	if pkt.LatestEventID > 0 && !seen[pkt.LatestEventID] {
-		out = append(out, pkt.LatestEventID)
-	}
-	slices.Sort(out)
-	return out
-}
-
-func derivePacketGroupLabel(pkt DigestPacket) string {
-	cat := strings.ToLower(strings.TrimSpace(pkt.Category))
-	switch cat {
-	case "github":
-		if pkt.Repo != "" {
-			return "GitHub · " + pkt.Repo
-		}
-		return "GitHub"
-	case "slack":
-		for _, b := range pkt.Bindings {
-			if b.Provider == "slack" && b.ChannelName != "" {
-				return "Slack · #" + strings.TrimPrefix(b.ChannelName, "#")
-			}
-		}
-		return "Slack"
-	default:
-		return deriveCategoryGroupLabel(cat)
 	}
 }

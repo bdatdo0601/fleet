@@ -65,7 +65,7 @@
   });
 
   const openItems = $derived(items.filter((item) => !isBriefingItemActed(item)));
-  const partition = $derived(partitionBriefingItems(items));
+  const partition = $derived(partitionBriefingItems(items, 'source'));
 
   function focusTopic(item: BriefingItem) {
     if (!item.topic_id) {

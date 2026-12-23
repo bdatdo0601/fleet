@@ -70,6 +70,14 @@ type triageDecisionItem struct {
 	MatchedTopicID    string           `json:"matched_topic_id,omitempty"`
 	GroupKey          string           `json:"group_key,omitempty"`
 	GroupLabel        string           `json:"group_label,omitempty"`
+	CardKind          string           `json:"card_kind,omitempty"`
+	AttentionKind     string           `json:"attention_kind,omitempty"`
+	WorkstreamKey     string           `json:"workstream_key,omitempty"`
+	WorkstreamLabel   string           `json:"workstream_label,omitempty"`
+	GoalTitle         string           `json:"goal_title,omitempty"`
+	DueAt             string           `json:"due_at,omitempty"`
+	CardBlocks        []BriefingBlock  `json:"card_blocks,omitempty"`
+	UIDSL             string           `json:"ui_dsl,omitempty"`
 	Card              any              `json:"-"`
 	InvestigatePrompt string           `json:"investigate_prompt,omitempty"`
 	Headline          string           `json:"headline,omitempty"`
