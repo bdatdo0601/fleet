@@ -104,3 +104,24 @@ func TestCheckLocalDeviceHealthDisconnected(t *testing.T) {
 		t.Fatalf("unexpected issue codes: %+v", rep.Issues)
 	}
 }
+
+func TestCheckLocalDeviceHealthRetriesTransientDisconnect(t *testing.T) {
+	deps := baseHealthyDeps()
+	attempts := 0
+	deps.ProbeSocket = func(string) (bool, error) {
+		attempts++
+		return attempts >= 3, nil
+	}
+
+	rep := checkLocalDeviceHealth(deviceHealthOpts{
+		Device:            "mbp",
+		AutoRepair:        true,
+		NodeJustRestarted: false,
+	}, deps)
+	if rep.Status != "ok" || len(rep.Issues) != 0 {
+		t.Fatalf("expected transient disconnect to recover within retries, got %+v", rep)
+	}
+	if attempts != 3 {
+		t.Fatalf("expected 3 probe attempts, got %d", attempts)
+	}
+}

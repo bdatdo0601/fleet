@@ -145,3 +145,33 @@ func TestVNCAgentTicketIsolationAndBridge(t *testing.T) {
 		t.Fatalf("expected 0 active tunnels after close, got %d", remaining)
 	}
 }
+
+func TestVNCAgentRequestHeadersIncludesLocalEdgeHeaders(t *testing.T) {
+	t.Setenv("FLEET_EDGE_TOKEN", "vnc-edge-tok")
+
+	agent, err := NewVNCAgent(VNCAgentOpts{
+		Device:     "mini",
+		APIURL:     "http://127.0.0.1:7443",
+		AdminToken: "vnc-admin-tok",
+	})
+	if err != nil {
+		t.Fatalf("NewVNCAgent mini: %v", err)
+	}
+	hdrs := agent.requestHeaders()
+	if hdrs["X-Fleet-Admin-Token"] != "vnc-admin-tok" ||
+		hdrs["X-Fleet-Edge-Token"] != "vnc-edge-tok" ||
+		hdrs["X-Fleet-Client-IP"] != "127.0.0.1" {
+		t.Fatalf("unexpected vnc-agent headers: %+v", hdrs)
+	}
+
+	remote, err := NewVNCAgent(VNCAgentOpts{
+		Device: "mbp",
+		APIURL: "https://fleet.example.test",
+	})
+	if err != nil {
+		t.Fatalf("NewVNCAgent mbp: %v", err)
+	}
+	if got := remote.requestHeaders(); got != nil {
+		t.Fatalf("expected nil headers for remote https APIURL without admin token, got %+v", got)
+	}
+}
