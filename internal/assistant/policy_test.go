@@ -70,6 +70,7 @@ func TestEvaluateEventTrustPrecedenceAndBatch(t *testing.T) {
 		Actor:  "UADMIN",
 		Payload: map[string]any{
 			"origin_plugin": "slacker",
+			"stream_source": "events",
 			"conversation": map[string]any{
 				"provider":              "slack",
 				"signal":                "delegation",

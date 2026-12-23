@@ -34,8 +34,7 @@ func isAllowedVMUIProxyPath(subpath string) bool {
 		strings.HasPrefix(subpath, "/api/v1/status/"):
 		return true
 	case strings.HasPrefix(subpath, "/prometheus/") ||
-		strings.HasPrefix(subpath, "/metrics-ql/") ||
-		subpath == "/flags":
+		strings.HasPrefix(subpath, "/metrics-ql/"):
 		return true
 	default:
 		return false
@@ -53,6 +52,11 @@ func registerVMUIProxyRoutes(
 	}))
 
 	mux.HandleFunc(vmuiProxyPrefix+"/", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead, http.MethodPost:
+		default:
+			return &core.FleetError{Msg: "method not allowed on vmui proxy", Status: http.StatusMethodNotAllowed}
+		}
 		if fleet == nil {
 			return &core.FleetError{Msg: "fleet unavailable", Status: http.StatusServiceUnavailable}
 		}
@@ -86,13 +90,13 @@ func registerVMUIProxyRoutes(
 				pr.SetURL(targetURL)
 				pr.Out.URL.Path = subpath
 				pr.Out.URL.RawPath = ""
-				pr.Out.Header.Del("Cookie")
-				pr.Out.Header.Del(adminTokenHeader)
+				stripHubProxyHeaders(pr.Out.Header)
 				if tok != "" {
 					pr.Out.Header.Set(auth.HeaderIdentity, tok)
 				}
 			},
 			ModifyResponse: func(resp *http.Response) error {
+				resp.Header.Del("Set-Cookie")
 				resp.Header.Set("X-Frame-Options", "SAMEORIGIN")
 				resp.Header.Set("Content-Security-Policy", vmuiProxyCSP)
 				resp.Header.Set("X-Content-Type-Options", "nosniff")

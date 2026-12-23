@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -134,11 +135,51 @@ func isIssuerHostRequest(hostHeader, issuer string) bool {
 	return strings.EqualFold(strings.Trim(reqHost, "[]."), strings.Trim(issHost, "[]."))
 }
 
-func isMachineLaneRequest(r *http.Request, isPlugin bool, route pluginRoute) bool {
-	if r == nil {
+func hasDotDotSegment(raw string) bool {
+	if raw == "" {
 		return false
 	}
-	path := r.URL.Path
+	unescaped, err := url.PathUnescape(raw)
+	if err != nil {
+		return true
+	}
+	for _, candidate := range []string{raw, unescaped} {
+		for seg := range strings.SplitSeq(strings.ReplaceAll(candidate, `\`, "/"), "/") {
+			if seg == ".." {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func matchesMachinePathPrefix(cleanPath, rawPref string) bool {
+	trimmed := strings.TrimSpace(rawPref)
+	if trimmed == "" {
+		return false
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		trimmed = "/" + trimmed
+	}
+	cleanPref := path.Clean(trimmed)
+	if cleanPref == "/" {
+		return true
+	}
+	return cleanPath == cleanPref || strings.HasPrefix(cleanPath, cleanPref+"/")
+}
+
+func isMachineLaneRequest(r *http.Request, isPlugin bool, route pluginRoute) bool {
+	if r == nil || hasDotDotSegment(r.URL.Path) || hasDotDotSegment(r.URL.RawPath) {
+		return false
+	}
+	rawPath := r.URL.Path
+	if rawPath == "" {
+		rawPath = "/"
+	}
+	cleanPath := path.Clean(rawPath)
+	if !strings.HasPrefix(cleanPath, "/") {
+		cleanPath = "/" + cleanPath
+	}
 	if isPlugin {
 		if strings.EqualFold(strings.TrimSpace(route.pluginName), plugins.PocketIDPluginName) {
 			return true
@@ -148,18 +189,20 @@ func isMachineLaneRequest(r *http.Request, isPlugin bool, route pluginRoute) boo
 			case plugins.EdgeAuthModeNone, plugins.EdgeAuthModeNativeOIDC:
 				return true
 			}
-			for _, pref := range route.authCfg.MachinePaths {
-				if pref != "" && (path == pref || strings.HasPrefix(path, pref)) {
-					return true
+			if !isBrowserClientRequest(r) {
+				for _, pref := range route.authCfg.MachinePaths {
+					if matchesMachinePathPrefix(cleanPath, pref) {
+						return true
+					}
 				}
 			}
 		}
 		return false
 	}
-	if isCoreMachineEndpoint(path) {
+	if isCoreMachineEndpoint(cleanPath) {
 		return true
 	}
-	if strings.HasPrefix(path, "/v1/") && !isBrowserClientRequest(r) {
+	if strings.HasPrefix(cleanPath, "/v1/") && !isBrowserClientRequest(r) {
 		return true
 	}
 	return false

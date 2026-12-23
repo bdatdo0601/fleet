@@ -85,17 +85,11 @@ func ValidateACLPath(stateRoot, ownerHome, rawPath string) (string, error) {
 		return "", fmt.Errorf("ACL path must be an absolute path (got %q)", rawPath)
 	}
 	clean := filepath.Clean(expanded)
-	resolved := clean
-	if r, err := filepath.EvalSymlinks(clean); err == nil && r != "" {
-		resolved = r
-	} else if dr, dErr := filepath.EvalSymlinks(filepath.Dir(clean)); dErr == nil && dr != "" {
-		resolved = filepath.Join(dr, filepath.Base(clean))
-	}
-
+	resolved := resolveACLPath(clean)
 	homeClean := filepath.Clean(strings.TrimSpace(ownerHome))
 	homeResolved := homeClean
 	if homeClean != "" {
-		if r, err := filepath.EvalSymlinks(homeClean); err == nil && r != "" {
+		if r := resolveACLPath(homeClean); r != "" {
 			homeResolved = r
 		}
 	}
@@ -413,13 +407,13 @@ func (m *ACLManager) grantLinuxPathACL(ctx context.Context, username, ownerHome,
 	}
 	spec := fmt.Sprintf("u:%s:%s", username, perms)
 	if !isDir {
-		if out, cErr := m.run(ctx, "setfacl", "-m", spec, "--", target); cErr != nil {
-			return "", fmt.Errorf("setfacl -m %s %s failed: %w (%s)", spec, target, cErr, strings.TrimSpace(string(out)))
+		if out, cErr := m.run(ctx, "setfacl", "-P", "-m", spec, "--", target); cErr != nil {
+			return "", fmt.Errorf("setfacl -P -m %s %s failed: %w (%s)", spec, target, cErr, strings.TrimSpace(string(out)))
 		}
 		return target, nil
 	}
-	if out, cErr := m.run(ctx, "setfacl", "-R", "-m", spec, "--", target); cErr != nil {
-		return "", fmt.Errorf("setfacl -R -m %s %s failed: %w (%s)", spec, target, cErr, strings.TrimSpace(string(out)))
+	if out, cErr := m.run(ctx, "setfacl", "-P", "-R", "-m", spec, "--", target); cErr != nil {
+		return "", fmt.Errorf("setfacl -P -R -m %s %s failed: %w (%s)", spec, target, cErr, strings.TrimSpace(string(out)))
 	}
 	defSpec := "d:" + spec
 	err = filepath.WalkDir(target, func(p string, d fs.DirEntry, wErr error) error {
@@ -432,8 +426,8 @@ func (m *ACLManager) grantLinuxPathACL(ctx context.Context, username, ownerHome,
 		if d == nil || !d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
 			return nil
 		}
-		if out, cErr := m.run(ctx, "setfacl", "-m", defSpec, "--", p); cErr != nil {
-			return fmt.Errorf("setfacl -m %s %s failed: %w (%s)", defSpec, p, cErr, strings.TrimSpace(string(out)))
+		if out, cErr := m.run(ctx, "setfacl", "-P", "-m", defSpec, "--", p); cErr != nil {
+			return fmt.Errorf("setfacl -P -m %s %s failed: %w (%s)", defSpec, p, cErr, strings.TrimSpace(string(out)))
 		}
 		return nil
 	})
@@ -484,7 +478,7 @@ func (m *ACLManager) ensureParentTraverse(ctx context.Context, username, ownerHo
 			continue
 		}
 		if isLinux {
-			if out, cErr := m.run(ctx, "setfacl", "-m", linuxSpec, "--", dir); cErr != nil {
+			if out, cErr := m.run(ctx, "setfacl", "-P", "-m", linuxSpec, "--", dir); cErr != nil {
 				return fmt.Errorf("grant search traverse on %s failed: %w (%s)", dir, cErr, strings.TrimSpace(string(out)))
 			}
 			continue
@@ -549,13 +543,13 @@ func (m *ACLManager) RevokePathACL(ctx context.Context, username, targetPath str
 func (m *ACLManager) revokeLinuxPathACL(ctx context.Context, username, clean string, isDir bool) error {
 	spec := "u:" + username
 	if !isDir {
-		if out, cErr := m.run(ctx, "setfacl", "-x", spec, "--", clean); cErr != nil {
-			return fmt.Errorf("setfacl -x %s %s failed: %w (%s)", spec, clean, cErr, strings.TrimSpace(string(out)))
+		if out, cErr := m.run(ctx, "setfacl", "-P", "-x", spec, "--", clean); cErr != nil {
+			return fmt.Errorf("setfacl -P -x %s %s failed: %w (%s)", spec, clean, cErr, strings.TrimSpace(string(out)))
 		}
 		return nil
 	}
-	if out, cErr := m.run(ctx, "setfacl", "-R", "-x", spec, "--", clean); cErr != nil {
-		return fmt.Errorf("setfacl -R -x %s %s failed: %w (%s)", spec, clean, cErr, strings.TrimSpace(string(out)))
+	if out, cErr := m.run(ctx, "setfacl", "-P", "-R", "-x", spec, "--", clean); cErr != nil {
+		return fmt.Errorf("setfacl -P -R -x %s %s failed: %w (%s)", spec, clean, cErr, strings.TrimSpace(string(out)))
 	}
 	defSpec := "d:" + spec
 	return filepath.WalkDir(clean, func(p string, d fs.DirEntry, wErr error) error {
@@ -568,7 +562,7 @@ func (m *ACLManager) revokeLinuxPathACL(ctx context.Context, username, clean str
 		if d == nil || !d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
 			return nil
 		}
-		_, _ = m.run(ctx, "setfacl", "-x", defSpec, "--", p)
+		_, _ = m.run(ctx, "setfacl", "-P", "-x", defSpec, "--", p)
 		return nil
 	})
 }

@@ -411,7 +411,7 @@
   <div
     class="relative flex flex-col flex-1 basis-0 min-h-0 w-full h-full bg-bg overflow-clip"
     data-drawer-open={s.drawerOpen ? '' : undefined}
-    style={`--chat-drawer-w: ${drawerWidth}px;`}
+    style:--chat-drawer-w={`${drawerWidth}px`}
   >
     <ChatTopbar
       viewState={s} {drawerSummary} briefingBadge={effectiveBriefingBadge} schedulesBadgeCount={effectiveSchedulesBadge.count}

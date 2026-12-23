@@ -399,7 +399,8 @@ func defaultEventTrust(ev events.Event, evType string, trustedDeviceFn func(stri
 		return false, "default:untrusted_device"
 	default:
 		if conv, ok := extractConversationPayload(ev); ok && conv.IsDelegation && conv.AuthorizedDelegation {
-			if strings.TrimSpace(strVal(ev.Payload["origin_plugin"])) != "" {
+			if strings.TrimSpace(strVal(ev.Payload["origin_plugin"])) != "" &&
+				strings.TrimSpace(strVal(ev.Payload["stream_source"])) != "" {
 				return true, "default:authorized_conversation_delegation"
 			}
 		}

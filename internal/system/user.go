@@ -296,9 +296,39 @@ func (m *UserManager) Inspect(ctx context.Context, opts UserOptions) (UserStatus
 	return st, nil
 }
 
+func validateCleanUserPath(label, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if !filepath.IsAbs(trimmed) || strings.ContainsAny(trimmed, "\r\n\t ") {
+		return fmt.Errorf("invalid %s path %q", label, raw)
+	}
+	return nil
+}
+
 // EnsureUser creates or updates the assistant group/user, shared socket dir, tokens, venv, and models.
 func (m *UserManager) EnsureUser(ctx context.Context, opts UserOptions) (UserStatus, error) {
 	opts = resolveUserOptsForOS(opts, m.targetOS())
+	if _, err := ValidateACLUsername(opts.Username); err != nil {
+		return UserStatus{}, err
+	}
+	if opts.Groupname != "" {
+		if _, err := ValidateACLUsername(opts.Groupname); err != nil {
+			return UserStatus{}, err
+		}
+	}
+	if opts.Owner != "" {
+		if _, err := ValidateACLUsername(opts.Owner); err != nil {
+			return UserStatus{}, err
+		}
+	}
+	if err := validateCleanUserPath("home_dir", opts.HomeDir); err != nil {
+		return UserStatus{}, err
+	}
+	if err := validateCleanUserPath("run_dir", opts.RunDir); err != nil {
+		return UserStatus{}, err
+	}
 	gid, err := m.ensureGroupMembership(ctx, opts)
 	if err != nil {
 		return UserStatus{}, err
@@ -684,17 +714,26 @@ func (m *UserManager) provisionSecrets(ctx context.Context, owner, ownerStateDir
 		}
 	}
 
-	// Stage assistant rpc.token via temp file + sudo install into assistantStateDir (0640 fleet-assistant:fleet-assistant).
-	astRPCTokPath := paths.AssistantRPCTokenPath(assistantStateDir)
+	return m.installAssistantRPCToken(ctx, rpcTok, paths.AssistantRPCTokenPath(assistantStateDir), uid, gid)
+}
+
+func (m *UserManager) installAssistantRPCToken(ctx context.Context, rpcTok, astRPCTokPath string, uid, gid int) error {
+	if err := rejectSymlinkAtPath(filepath.Dir(astRPCTokPath)); err != nil {
+		return err
+	}
 	tmpFile, err := os.CreateTemp("", "fleet-rpc-tok-*")
 	if err != nil {
 		return err
 	}
 	tmpPath := tmpFile.Name()
-	_, _ = tmpFile.WriteString(rpcTok + "\n")
-	_ = tmpFile.Close()
 	defer func() { _ = os.Remove(tmpPath) }()
-
+	if _, err := tmpFile.WriteString(rpcTok + "\n"); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
 	if out, cErr := m.runSudo(ctx, "install", "-m", "0640", "-o", strconv.Itoa(uid), "-g", strconv.Itoa(gid), tmpPath, astRPCTokPath); cErr != nil {
 		return fmt.Errorf("install rpc.token: %w (%s)", cErr, strings.TrimSpace(string(out)))
 	}

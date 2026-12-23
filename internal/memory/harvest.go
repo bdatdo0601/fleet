@@ -288,13 +288,17 @@ func ParseClaudeMemoryFile(path string) (*ParsedMemory, error) {
 }
 
 func cwdFromJSONL(path string) string {
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return ""
 	}
 	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return ""
+	}
 
-	r := bufio.NewReader(f)
+	r := bufio.NewReader(io.LimitReader(f, 1<<20))
 	for range 40 {
 		ln, err := r.ReadBytes('\n')
 		if bytes.Contains(ln, []byte(`"cwd"`)) {

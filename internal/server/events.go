@@ -167,6 +167,8 @@ func handlePublishEvent(fleet *core.Fleet) func(http.ResponseWriter, *http.Reque
 				delete(req.Payload, "origin_plugin")
 				delete(req.Payload, "stream_source")
 				delete(req.Payload, "pull_plugin")
+				delete(req.Payload, "conversation")
+				delete(req.Payload, "origin_trusted")
 			}
 		}
 		ev, created, err := fleet.Events.Publish(events.Event{
@@ -391,14 +393,32 @@ func handleReplayDeadEvent(fleet *core.Fleet) func(http.ResponseWriter, *http.Re
 				ev = parsed
 				ev.ID = 0
 				ev.CreatedAt = ""
-				ev.Type = cmp.Or(ev.Type, row.EventType, "external.replayed")
-				ev.Source = cmp.Or(ev.Source, row.Source, "dlq_replay")
+				ev.Trust = nil
+				rawType := strings.ToLower(strings.TrimSpace(cmp.Or(ev.Type, row.EventType)))
+				if !strings.HasPrefix(rawType, "external.") {
+					rawType = "external.replayed"
+				}
+				ev.Type = rawType
+				ev.Source = "dlq_replay:" + cmp.Or(strings.TrimSpace(row.Source), "unknown")
 				ev.Title = cmp.Or(ev.Title, row.EventType, "Replayed dead event")
+				ev.Links = events.StripAppURLs(ev.Links)
+				if ev.Payload != nil {
+					delete(ev.Payload, "origin_trusted")
+					delete(ev.Payload, "origin_plugin")
+					delete(ev.Payload, "stream_source")
+					delete(ev.Payload, "pull_plugin")
+					delete(ev.Payload, "conversation")
+				}
 				ev.DedupeKey = fmt.Sprintf("dlq-replay:%d:%d", row.ID, time.Now().UTC().UnixNano())
 			} else {
 				var rawMap map[string]any
 				_ = json.Unmarshal([]byte(row.RawPayloadJSON), &rawMap)
 				if rawMap != nil {
+					delete(rawMap, "origin_trusted")
+					delete(rawMap, "origin_plugin")
+					delete(rawMap, "stream_source")
+					delete(rawMap, "pull_plugin")
+					delete(rawMap, "conversation")
 					ev.Payload = rawMap
 				}
 			}

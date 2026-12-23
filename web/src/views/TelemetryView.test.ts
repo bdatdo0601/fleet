@@ -667,7 +667,7 @@ describe('TelemetryView', () => {
     );
   });
 
-  it('falls back to same-origin VMUI proxy when external URL is absent', async () => {
+  it('refuses same-origin VMUI iframe embedding when cross-origin external URL is absent', async () => {
     testServer.use(
       http.get('/v1/telemetry/observability/status', () =>
         HttpResponse.json({
@@ -686,10 +686,7 @@ describe('TelemetryView', () => {
     render(TelemetryView);
 
     await fireEvent.click(await screen.findByRole('tab', { name: 'Explorer' }));
-    const vmuiFrame = await screen.findByTitle('VictoriaMetrics VMUI Explorer');
-    expect(vmuiFrame.getAttribute('src')).toBe('/v1/telemetry/vmui/vmui/');
-    expect(vmuiFrame.getAttribute('sandbox')).toBe(
-      'allow-scripts allow-same-origin allow-forms allow-downloads'
-    );
+    expect(await screen.findByText('Isolated Subdomain Required')).toBeTruthy();
+    expect(screen.queryByTitle('VictoriaMetrics VMUI Explorer')).toBeNull();
   });
 });

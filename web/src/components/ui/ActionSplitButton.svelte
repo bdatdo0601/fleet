@@ -48,7 +48,7 @@
 
   let open = $state(false);
   let isMobileSheet = $state(false);
-  let menuStyle = $state("");
+  let menuPos = $state<{ top: number; left: number; maxHeight: number } | null>(null);
   let rootEl = $state<HTMLDivElement | null>(null);
   let caretEl = $state<HTMLButtonElement | null>(null);
   let menuEl = $state<HTMLDivElement | null>(null);
@@ -95,7 +95,7 @@
     isMobileSheet = mobile;
 
     if (mobile || !rootEl || !menuEl) {
-      menuStyle = "";
+      menuPos = null;
 
       return;
     }
@@ -116,7 +116,7 @@
       align,
     );
 
-    menuStyle = `top:${pos.top}px;left:${pos.left}px;max-height:${pos.maxHeight}px;`;
+    menuPos = { top: pos.top, left: pos.left, maxHeight: pos.maxHeight };
   }
 
   $effect(() => {
@@ -127,7 +127,7 @@
 
   $effect(() => {
     if (!(open && 'document' in globalThis)) {
-      menuStyle = "";
+      menuPos = null;
 
       return;
     }
@@ -327,7 +327,9 @@
         aria-label={resolvedMenuLabel}
         tabindex="-1"
         onkeydown={handleMenuKeydown}
-        style={!isMobileSheet && menuStyle ? menuStyle : undefined}
+        style:top={!isMobileSheet && menuPos ? `${menuPos.top}px` : undefined}
+        style:left={!isMobileSheet && menuPos ? `${menuPos.left}px` : undefined}
+        style:max-height={!isMobileSheet && menuPos ? `${menuPos.maxHeight}px` : undefined}
         class={isMobileSheet
           ? "fixed inset-x-0 bottom-0 z-[75] max-h-[75dvh] overflow-y-auto rounded-t-[16px] border-t border-border bg-surface shadow-2xl p-3 pb-[max(14px,env(safe-area-inset-bottom))] flex flex-col gap-1"
           : "fixed z-[75] overflow-y-auto min-w-[220px] max-w-[min(320px,calc(100vw-16px))] rounded-[10px] border border-border bg-surface shadow-lg p-1 flex flex-col gap-0.5"}

@@ -148,7 +148,10 @@ export async function handleImmutableAssetFetch(
   try {
     const resp = await fetch(req);
 
-    if (resp.ok) {
+    if (
+      isCacheableAppShellResponse(resp) &&
+      !(resp.headers.get('content-type') || '').toLowerCase().includes('text/html')
+    ) {
       const copy = resp.clone();
       event.waitUntil(writeCacheEntry(cacheName, req, copy));
     }
@@ -180,6 +183,24 @@ export function isCacheableAppShellResponse(resp: Response) {
   return true;
 }
 
+function isHTMLContentType(resp: Response) {
+  return (resp.headers.get('content-type') || '').toLowerCase().includes('text/html');
+}
+
+function shouldCacheAppShellResponse(url: URL, resp: Response, appShellSet?: ReadonlySet<string>) {
+  const allowedPath =
+    !appShellSet ||
+    url.pathname === '/' ||
+    appShellSet.has(url.pathname) ||
+    url.pathname.startsWith('/assets/');
+
+  if (!(allowedPath && isCacheableAppShellResponse(resp))) {
+    return false;
+  }
+
+  return !(url.pathname.startsWith('/assets/') && isHTMLContentType(resp));
+}
+
 export async function handleAppShellFetch(
   event: SwFetchEvent,
   req: Request,
@@ -190,13 +211,7 @@ export async function handleAppShellFetch(
   try {
     const resp = await fetch(req);
 
-    const allowedPath =
-      !appShellSet ||
-      url.pathname === '/' ||
-      appShellSet.has(url.pathname) ||
-      url.pathname.startsWith('/assets/');
-
-    if (allowedPath && isCacheableAppShellResponse(resp)) {
+    if (shouldCacheAppShellResponse(url, resp, appShellSet)) {
       const copy = resp.clone();
       event.waitUntil(writeCacheEntry(cacheName, req, copy));
     }
@@ -230,6 +245,7 @@ function useNetworkOnly(req: Request, url: URL, origin: string) {
     url.origin !== origin ||
     (url.pathname === '/' && req.cache === 'no-store') ||
     url.pathname.startsWith('/_fleet/') ||
+    url.pathname.startsWith('/auth/') ||
     url.pathname === '/assistant-widget' ||
     url.pathname.startsWith('/assistant-widget/') ||
     url.pathname === '/v1/assistant/stream' ||

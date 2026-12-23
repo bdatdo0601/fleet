@@ -59,21 +59,21 @@ func copyCompressedLogTail(srcPath string, origInfo os.FileInfo, maxBytes int64)
 		_ = tmpFile.Close()
 		return "", err
 	}
-	if err := tmpFile.Close(); err != nil {
-		return "", err
-	}
-
 	mode := origInfo.Mode().Perm()
 	if mode == 0 {
 		mode = 0o644
 	}
-	if err := os.Chmod(tmpName, mode); err != nil {
+	if err := tmpFile.Chmod(mode); err != nil {
+		_ = tmpFile.Close()
 		return "", err
 	}
 	if IsRoot() {
 		if st, ok := origInfo.Sys().(*syscall.Stat_t); ok {
-			_ = os.Chown(tmpName, int(st.Uid), int(st.Gid))
+			_ = tmpFile.Chown(int(st.Uid), int(st.Gid))
 		}
+	}
+	if err := tmpFile.Close(); err != nil {
+		return "", err
 	}
 	cleanup = false
 	return tmpName, nil

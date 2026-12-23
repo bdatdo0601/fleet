@@ -127,4 +127,46 @@ func TestObsPluginProxyRejectsUnsignedLoopbackWhenAuthRequired(t *testing.T) {
 	if csp := recVMUI.Header().Get("Content-Security-Policy"); csp != "frame-ancestors 'self' https://fleet.example.com" {
 		t.Fatalf("unexpected VMUI CSP: %q", csp)
 	}
+
+	// 5. Work/managed JWT gets 403 on all non-/healthz HTTP routes, not just /mcp.
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/query?query=up"},
+		{http.MethodGet, "/vmui/"},
+		{http.MethodGet, "/flags"},
+		{http.MethodGet, "/select/logsql/query?query=*"},
+	} {
+		wReq := httptest.NewRequest(tc.method, tc.path, nil)
+		wReq.Header.Set("X-Forwarded-Proto", "https")
+		wReq.Header.Set(auth.HeaderIdentity, workTok)
+		wRec := httptest.NewRecorder()
+		h.ServeHTTP(wRec, wReq)
+		if wRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for work/managed device on %s %s, got %d", tc.method, tc.path, wRec.Code)
+		}
+	}
+
+	// 6. Lighthouse service JWT works on /api/v1/query and direct /insert/jsonline, but proxied ingest is forbidden.
+	lhTok, err := auth.SignIdentityJWT(priv, auth.IdentityClaims{
+		ActorType: "machine",
+		Sub:       "fleet-vmui",
+		Device:    auth.DeviceClaims{Name: "lighthouse", Group: "lighthouse"},
+	}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lhReq := httptest.NewRequest(http.MethodGet, "/api/v1/query?query=up", nil)
+	lhReq.Header.Set(auth.HeaderIdentity, lhTok)
+	lhRec := httptest.NewRecorder()
+	h.ServeHTTP(lhRec, lhReq)
+	if lhRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for lighthouse service JWT on /api/v1/query, got %d", lhRec.Code)
+	}
+	pxIngest := httptest.NewRequest(http.MethodPost, "/insert/jsonline", strings.NewReader(`{"_msg":"x"}`+"\n"))
+	pxIngest.Header.Set("X-Forwarded-Proto", "https")
+	pxIngest.Header.Set(auth.HeaderIdentity, tok)
+	pxIngestRec := httptest.NewRecorder()
+	h.ServeHTTP(pxIngestRec, pxIngest)
+	if pxIngestRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for proxied /insert/jsonline, got %d", pxIngestRec.Code)
+	}
 }

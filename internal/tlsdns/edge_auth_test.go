@@ -1583,3 +1583,33 @@ func TestEdgeAuthServiceWorkerNavigationRedirectsToLogin(t *testing.T) {
 		t.Fatalf("expected fetch('/') probe 401 JSON with login_url, got %d %q", probeRec.Code, probeRec.Body.String())
 	}
 }
+
+func TestIsMachineLaneRequestBoundariesAndDotDot(t *testing.T) {
+	route := pluginRoute{
+		pluginName: "obs",
+		authCfg: &plugins.EdgeAuthConfig{
+			Mode:         plugins.EdgeAuthModeSSO,
+			MachinePaths: []string{"/healthz"},
+		},
+	}
+	for _, tc := range []struct {
+		path    string
+		browser bool
+		want    bool
+	}{
+		{"/healthz", false, true},
+		{"/healthz/live", false, true},
+		{"/healthz-admin", false, false},
+		{"/healthz/../admin", false, false},
+		{"/healthz/%2e%2e/admin", false, false},
+		{"/healthz", true, false},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "https://obs.fleet.example.com"+tc.path, nil)
+		if tc.browser {
+			req.Header.Set("Sec-Fetch-Mode", "navigate")
+		}
+		if got := isMachineLaneRequest(req, true, route); got != tc.want {
+			t.Errorf("isMachineLaneRequest(%q, browser=%v) = %v, want %v", tc.path, tc.browser, got, tc.want)
+		}
+	}
+}

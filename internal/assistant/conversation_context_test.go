@@ -28,7 +28,11 @@ func makeConvPayload(provider, account, channelID, channelType, threadID, rootID
 		"signal":       signal,
 	}
 	maps.Copy(conv, extra)
-	return map[string]any{"conversation": conv}
+	return map[string]any{
+		"origin_plugin": "slacker",
+		"stream_source": "events",
+		"conversation":  conv,
+	}
 }
 
 func startTestConversationReadMCPServer(t *testing.T, onRead func(args map[string]any) map[string]any) (*httptest.Server, []plugins.Manifest) {
@@ -781,6 +785,7 @@ func TestConversationDelegationRoutingTrustAndImmediateWake(t *testing.T) {
 		"send_tool":             "mcp__slacker__send_message",
 	})
 	delegPayload["origin_plugin"] = "slacker"
+	delegPayload["stream_source"] = "events"
 	delegPayload["reply_thread_ts"] = "800.1"
 	delegPayload["request"] = "check staging deploy"
 
@@ -836,6 +841,7 @@ func TestConversationDelegationRoutingTrustAndImmediateWake(t *testing.T) {
 		"read_tool": "mcp__slacker__read_messages", "send_tool": "mcp__slacker__send_message",
 	})
 	deleg2.Payload["origin_plugin"] = "slacker"
+	deleg2.Payload["stream_source"] = "events"
 	deleg2.Payload["reply_thread_ts"] = "900.1"
 	deleg2.Payload["request"] = "also check logs"
 	eng.HandleBusEvent(t.Context(), deleg2)
@@ -858,6 +864,7 @@ func TestConversationDelegationRoutingTrustAndImmediateWake(t *testing.T) {
 		"is_self": true, "is_delegation": true, "authorized_delegation": true,
 	})
 	deleg3.Payload["origin_plugin"] = "slacker"
+	deleg3.Payload["stream_source"] = "events"
 	deleg3.Payload["request"] = "untrusted request"
 	eng.HandleBusEvent(t.Context(), deleg3)
 	eng.RunTriageSweep(t.Context(), time.Now().UTC().Add(3*time.Minute), TriageSweepOptions{Force: true})

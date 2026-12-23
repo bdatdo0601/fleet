@@ -201,10 +201,10 @@
   {#if items.length === 0}
     {@render empty()}
   {:else}
-    <div class="relative w-full min-w-0" style={`height: ${virtualWindow.totalHeight}px`}>
+    <div class="relative w-full min-w-0" style:height={`${virtualWindow.totalHeight}px`}>
       <ul
         class="m-0 w-full min-w-0 list-none p-0 will-change-transform"
-        style={`transform: translateY(${virtualWindow.offsetTop}px)`}
+        style:transform={`translateY(${virtualWindow.offsetTop}px)`}
       >
         {#each visibleEntries as entry (entry.key)}
           {@render row(entry.item, entry.key, measureRowHeight)}

@@ -204,7 +204,7 @@ func (h *RexHub) failedAuthCount(device string, now time.Time) int {
 	return n
 }
 
-// RecordDeviceRevoked records a recent revocation and terminates active leases involving device.
+// RecordDeviceRevoked records a recent revocation and terminates active leases and VNC agents involving device.
 func (h *RexHub) RecordDeviceRevoked(device string) {
 	key := strings.ToLower(strings.TrimSpace(device))
 	if key == "" {
@@ -219,9 +219,22 @@ func (h *RexHub) RecordDeviceRevoked(device string) {
 			toClose = append(toClose, id)
 		}
 	}
+	ag := h.vncAgents[key]
+	delete(h.vncAgents, key)
 	h.mu.Unlock()
 	for _, id := range toClose {
 		h.revokeLease(id, "device_revoked", "rex.lease_revoked")
+		h.broadcastVNCAgentClose(id, "device_revoked")
+	}
+	if ag != nil {
+		_ = ag.sendFrame(map[string]any{
+			"type":     "vnc_lease_close",
+			"lease_id": "",
+			"reason":   "device_revoked",
+		})
+		if ag.ws != nil {
+			_ = ag.ws.Close()
+		}
 	}
 	if h.fleet != nil && h.fleet.Registry != nil {
 		_, _ = h.fleet.Registry.RevokeRexLeasesForDevice(device, "device_revoked")

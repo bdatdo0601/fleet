@@ -400,7 +400,7 @@
       sandbox="allow-scripts"
       src="/assistant-widget"
       title={title || "Interactive widget"}
-      style={frameHeight ? `height: ${frameHeight}px` : undefined}
+      style:height={frameHeight ? `${frameHeight}px` : undefined}
       onload={handleFrameLoad}
     ></iframe>
     {#if pendingConfirm}

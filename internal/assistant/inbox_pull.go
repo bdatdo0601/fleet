@@ -307,11 +307,7 @@ func (e *Engine) pollPluginPull(ctx context.Context, ps PullSourceConfig, token 
 		if !keep {
 			continue
 		}
-		var meta struct {
-			Source string `json:"source"`
-		}
-		_ = json.Unmarshal(raw, &meta)
-		ev.Source = cmp.Or(strings.TrimSpace(meta.Source), fallbackSource)
+		ev.Source = fallbackSource
 		if cleanPlugin := strings.ToLower(strings.TrimSpace(ps.PluginName)); cleanPlugin != "" {
 			if ev.Payload == nil {
 				ev.Payload = make(map[string]any)

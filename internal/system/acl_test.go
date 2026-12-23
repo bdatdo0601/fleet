@@ -212,11 +212,11 @@ func TestACLManagerLinuxGrantInspectRevoke(t *testing.T) {
 	for _, c := range calls {
 		joined := strings.Join(c, " ")
 		switch {
-		case strings.Contains(joined, "setfacl -R -m u:fleet-assistant:rwX --"):
+		case strings.Contains(joined, "setfacl -P -R -m u:fleet-assistant:rwX --"):
 			sawRecursiveSet = true
-		case strings.Contains(joined, "setfacl -m d:u:fleet-assistant:rwX --"):
+		case strings.Contains(joined, "setfacl -P -m d:u:fleet-assistant:rwX --"):
 			sawDefaultSet = true
-		case strings.Contains(joined, "setfacl -m u:fleet-assistant:--x --") && strings.Contains(joined, "owner"):
+		case strings.Contains(joined, "setfacl -P -m u:fleet-assistant:--x --") && strings.Contains(joined, "owner"):
 			sawSearchHome = true
 		}
 	}
@@ -236,10 +236,10 @@ func TestACLManagerLinuxGrantInspectRevoke(t *testing.T) {
 	var sawRevoke, sawRevokeDefault bool
 	for _, c := range calls {
 		joined := strings.Join(c, " ")
-		if strings.Contains(joined, "setfacl -R -x u:fleet-assistant --") {
+		if strings.Contains(joined, "setfacl -P -R -x u:fleet-assistant --") {
 			sawRevoke = true
 		}
-		if strings.Contains(joined, "setfacl -x d:u:fleet-assistant --") {
+		if strings.Contains(joined, "setfacl -P -x d:u:fleet-assistant --") {
 			sawRevokeDefault = true
 		}
 	}

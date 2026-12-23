@@ -16,10 +16,16 @@ import (
 
 var (
 	fleetMeshCIDR       = netip.MustParsePrefix("10.213.0.0/16")
+	linkLocalV4CIDR     = netip.MustParsePrefix("169.254.0.0/16")
+	linkLocalV6CIDR     = netip.MustParsePrefix("fe80::/10")
 	blockedLoopbackPort = map[int]bool{
-		443:  true,
-		1411: true,
-		7443: true,
+		443:   true,
+		1411:  true,
+		7443:  true,
+		18421: true, // slacker plugin
+		18428: true, // VictoriaMetrics
+		18429: true, // observability plugin proxy
+		18431: true, // VictoriaLogs
 	}
 )
 
@@ -118,21 +124,13 @@ func (p *browserFilterProxy) Close() error {
 	return nil
 }
 
-func (p *browserFilterProxy) resolveIPs(ctx context.Context, host string) []netip.Addr {
+func (p *browserFilterProxy) resolveIPs(ctx context.Context, host string) ([]netip.Addr, error) {
 	if p.lookupIP != nil {
-		addrs, err := p.lookupIP(ctx, host)
-		if err != nil {
-			return nil
-		}
-		return addrs
+		return p.lookupIP(ctx, host)
 	}
 	lCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	addrs, err := net.DefaultResolver.LookupNetIP(lCtx, "ip", host)
-	if err != nil {
-		return nil
-	}
-	return addrs
+	return net.DefaultResolver.LookupNetIP(lCtx, "ip", host)
 }
 
 func parseTargetHostPort(rawHost string, defaultPort int) (host string, port int, ok bool) {
@@ -167,32 +165,47 @@ func isBlockedIPAddr(addr netip.Addr, port int) (string, bool) {
 	if fleetMeshCIDR.Contains(u) {
 		return fmt.Sprintf("agent browser blocked mesh address %s (%s)", u, fleetMeshCIDR), true
 	}
+	if linkLocalV4CIDR.Contains(u) || linkLocalV6CIDR.Contains(u) {
+		return fmt.Sprintf("agent browser blocked link-local address %s", u), true
+	}
 	if u.IsLoopback() && blockedLoopbackPort[port] {
 		return fmt.Sprintf("agent browser blocked lighthouse loopback port %s:%d", u, port), true
 	}
 	return "", false
 }
 
-func (p *browserFilterProxy) checkDestination(ctx context.Context, host string, port int) (string, bool) {
+func (p *browserFilterProxy) resolveAllowedAddrs(ctx context.Context, host string, port int) ([]netip.Addr, error) {
 	meshDomain := p.getMeshDomain()
 	if isMeshDomainHost(host, meshDomain) {
-		return fmt.Sprintf("agent browser blocked mesh domain %s", host), true
-	}
-	if host == "localhost" && blockedLoopbackPort[port] {
-		return fmt.Sprintf("agent browser blocked lighthouse loopback port localhost:%d", port), true
-	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return isBlockedIPAddr(addr, port)
+		return nil, &blockedProxyError{reason: fmt.Sprintf("agent browser blocked mesh domain %s", host)}
 	}
 	if host == "localhost" {
-		return "", false
-	}
-	for _, addr := range p.resolveIPs(ctx, host) {
-		if reason, blocked := isBlockedIPAddr(addr, port); blocked {
-			return fmt.Sprintf("%s (resolved from %s)", reason, host), true
+		if blockedLoopbackPort[port] {
+			return nil, &blockedProxyError{reason: fmt.Sprintf("agent browser blocked lighthouse loopback port localhost:%d", port)}
 		}
+		return []netip.Addr{netip.AddrFrom4([4]byte{127, 0, 0, 1}), netip.IPv6Loopback()}, nil
 	}
-	return "", false
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if reason, blocked := isBlockedIPAddr(addr, port); blocked {
+			return nil, &blockedProxyError{reason: reason}
+		}
+		return []netip.Addr{addr.Unmap()}, nil
+	}
+	addrs, err := p.resolveIPs(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("agent browser DNS lookup failed for %s: %w", host, err)
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("agent browser DNS lookup returned no addresses for %s", host)
+	}
+	allowed := make([]netip.Addr, 0, len(addrs))
+	for _, addr := range addrs {
+		if reason, blocked := isBlockedIPAddr(addr, port); blocked {
+			return nil, &blockedProxyError{reason: fmt.Sprintf("%s (resolved from %s)", reason, host)}
+		}
+		allowed = append(allowed, addr.Unmap())
+	}
+	return allowed, nil
 }
 
 func (p *browserFilterProxy) dialFilteredContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -200,10 +213,20 @@ func (p *browserFilterProxy) dialFilteredContext(ctx context.Context, network, a
 	if !ok {
 		return nil, fmt.Errorf("invalid destination address %q", addr)
 	}
-	if reason, blocked := p.checkDestination(ctx, host, port); blocked {
-		return nil, &blockedProxyError{reason: reason}
+	addrs, err := p.resolveAllowedAddrs(ctx, host, port)
+	if err != nil {
+		return nil, err
 	}
-	return p.dialer.DialContext(ctx, network, net.JoinHostPort(host, strconv.Itoa(port)))
+	portStr := strconv.Itoa(port)
+	var lastErr error
+	for _, ip := range addrs {
+		conn, dErr := p.dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), portStr))
+		if dErr == nil {
+			return conn, nil
+		}
+		lastErr = dErr
+	}
+	return nil, lastErr
 }
 
 type blockedProxyError struct {
@@ -224,10 +247,6 @@ func (p *browserFilterProxy) handleConnect(w http.ResponseWriter, r *http.Reques
 	host, port, ok := parseTargetHostPort(r.Host, 443)
 	if !ok {
 		http.Error(w, "invalid CONNECT target", http.StatusBadRequest)
-		return
-	}
-	if reason, blocked := p.checkDestination(r.Context(), host, port); blocked {
-		http.Error(w, reason, http.StatusForbidden)
 		return
 	}
 	upstream, err := p.dialFilteredContext(r.Context(), "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
@@ -291,11 +310,6 @@ func (p *browserFilterProxy) handleHTTP(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "invalid target host", http.StatusBadRequest)
 		return
 	}
-	if reason, blocked := p.checkDestination(r.Context(), host, port); blocked {
-		http.Error(w, reason, http.StatusForbidden)
-		return
-	}
-
 	outReq := r.Clone(r.Context())
 	outReq.RequestURI = ""
 	if outReq.URL.Scheme == "" {

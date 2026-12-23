@@ -51,6 +51,11 @@ func EnsureSymlink(target, linkPath string) error {
 		return nil
 	}
 	dir := filepath.Dir(linkPath)
+	if IsRoot() {
+		if fi, lErr := os.Lstat(dir); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to create symlink inside symlinked directory %s", dir)
+		}
+	}
 	if err := os.MkdirAll(dir, 0o755); err == nil {
 		tmp := filepath.Join(dir, fmt.Sprintf(".%s.%s.sym", filepath.Base(linkPath), randomSuffix()))
 		_ = os.Remove(tmp)
