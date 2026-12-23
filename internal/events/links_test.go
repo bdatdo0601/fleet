@@ -42,6 +42,15 @@ func TestSanitizeExternalLinksSecurityAllowlist(t *testing.T) {
 		"googlegmail://",
 		"message://",
 		"slack://channel?team=T1\n",
+		"intent://evil.example.com/mail/#Intent;scheme=https;package=com.google.android.gm;end",
+		"intent://mail.google.com/mail/#Intent;scheme=https;package=com.evil.app;end",
+		"intent://mail.google.com/mail/#Intent;scheme=javascript;package=com.google.android.gm;end",
+		"intent://mail.google.com/mail/#Intent;scheme=https;package=com.google.android.gm;action=android.intent.action.VIEW;end",
+		"intent://mail.google.com/mail/#Intent;scheme=https;package=com.google.android.gm;component=com.google.android.gm/.Main;end",
+		"intent://mail.google.com/mail/#Intent;scheme=https;package=com.google.android.gm;S.browser_fallback_url=https%3A%2F%2Fevil.example.com%2Fphish;end",
+		"intent://mail.google.com/mail/#Intent;scheme=https;package=com.google.android.gm;S.browser_fallback_url=javascript%3Aalert(1);end",
+		"intent://mail.google.com/mail/#Intent;scheme=https;package=com.google.android.gm",
+		"intent://mail.google.com/other/#Intent;scheme=https;package=com.google.android.gm;end",
 	} {
 		if got := SanitizeExternalAppURL(badApp); got != "" {
 			t.Fatalf("SanitizeExternalAppURL(%q) = %q, want empty", badApp, got)
@@ -57,7 +66,10 @@ func TestSanitizeExternalLinksSecurityAllowlist(t *testing.T) {
 		"sms:+15550100100",
 		"sgnl://signal.me/#p/%2B15550100100",
 		"obsidian://open?vault=notes&file=inbox",
+		"googlegmail:///",
 		"googlegmail:///co?to=user@example.com",
+		"intent://mail.google.com/mail/?authuser=user%40example.com#Intent;scheme=https;package=com.google.android.gm;end",
+		"intent://mail.google.com/mail/?authuser=user%40example.com#Intent;scheme=https;package=com.google.android.gm;S.browser_fallback_url=https%3A%2F%2Fmail.google.com%2Fmail%2F%3Fauthuser%3Duser%2540example.com%23all%2Fthr-100;end",
 		"rex://",
 		"rexpocket://open?host=10.0.0.2&session=dev",
 	} {
@@ -162,6 +174,14 @@ func TestNormalizeAndMergeEventLinksAndSQLiteRoundTrip(t *testing.T) {
 	}})
 	if len(mailOnly) != 1 || mailOnly[0].Provider != "mail" || mailOnly[0].Label != "Mail" {
 		t.Fatalf("expected inferred mail provider/label, got %+v", mailOnly)
+	}
+
+	// Android Gmail intent link should infer provider "gmail".
+	androidGmailOnly := MergeLinks(5, []EventLink{{
+		AppURLs: map[string]string{"android": "intent://mail.google.com/mail/u/0/#Intent;scheme=https;package=com.google.android.gm;end"},
+	}})
+	if len(androidGmailOnly) != 1 || androidGmailOnly[0].Provider != "gmail" || androidGmailOnly[0].Label != "Gmail" {
+		t.Fatalf("expected inferred gmail provider/label for Android intent link, got %+v", androidGmailOnly)
 	}
 
 	// Backfill top-level URL when event sets links[] without url.

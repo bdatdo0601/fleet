@@ -42,6 +42,7 @@ type AppendDigestEventInput struct {
 	Repo                         string
 	Trusted                      bool
 	PreserveVerifiedSlackAppURLs bool
+	PreserveVerifiedGmailAppURLs bool
 	UntrustedEvents              []UntrustedEventRef
 	Bindings                     []TopicBinding
 	ExternalLinks                []events.EventLink
@@ -336,7 +337,10 @@ func appendToExistingDigestPacketTx(tx *sql.Tx, existing DigestPacket, in Append
 	existing.Bindings = mergeDigestBindings(existing.Bindings, in.Bindings)
 	existing.ExternalLinks = events.MergeLinks(maxDigestExternalLinks, append(existing.ExternalLinks, in.ExternalLinks...))
 	if !existing.Trusted {
-		existing.ExternalLinks = stripUntrustedAppURLs(existing.ExternalLinks, in.PreserveVerifiedSlackAppURLs)
+		existing.ExternalLinks = stripUntrustedAppURLs(existing.ExternalLinks, verifiedAppURLPolicy{
+			allowSlack: in.PreserveVerifiedSlackAppURLs,
+			allowGmail: in.PreserveVerifiedGmailAppURLs,
+		})
 	}
 	existing.Severity = higherSeverity(existing.Severity, sev)
 	existing.SessionID = cmp.Or(existing.SessionID, strings.TrimSpace(in.SessionID))

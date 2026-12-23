@@ -161,6 +161,7 @@ func (e *Engine) routeEventIntoDigestPacket(ctx context.Context, cfg EventsConfi
 		Repo:                         repo,
 		Trusted:                      ec.Trusted,
 		PreserveVerifiedSlackAppURLs: isBuiltInSlackerStreamEvent(ev),
+		PreserveVerifiedGmailAppURLs: isVerifiedGSuiteEmailEvent(ev),
 		UntrustedEvents:              ec.UntrustedRefs,
 		Bindings:                     bindings,
 		ExternalLinks:                links,

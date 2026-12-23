@@ -17,6 +17,11 @@ func extractRawEventURL(ev events.Event) string {
 	)
 }
 
+type verifiedAppURLPolicy struct {
+	allowSlack bool
+	allowGmail bool
+}
+
 func isBuiltInSlackerStreamEvent(ev events.Event) bool {
 	if ev.Payload == nil {
 		return false
@@ -25,8 +30,29 @@ func isBuiltInSlackerStreamEvent(ev events.Event) bool {
 		strings.TrimSpace(strVal(ev.Payload["stream_source"])) != ""
 }
 
-func stripUntrustedAppURLs(links []events.EventLink, keepSlackerNative bool) []events.EventLink {
-	if !keepSlackerNative {
+func isVerifiedGSuiteEmailEvent(ev events.Event) bool {
+	if !strings.EqualFold(strings.TrimSpace(ev.Type), "bigboi.gsuite.email.received") {
+		return false
+	}
+	src := strings.ToLower(strings.TrimSpace(ev.Source))
+	if src == "gsuite" || src == "plugin:big-boi" {
+		return true
+	}
+	if ev.Payload != nil && strings.EqualFold(strings.TrimSpace(strVal(ev.Payload["pull_plugin"])), "big-boi") {
+		return true
+	}
+	return false
+}
+
+func isAllowedVerifiedGmailAppURL(cleanApp string) bool {
+	lower := strings.ToLower(cleanApp)
+	return strings.HasPrefix(lower, "googlegmail:") ||
+		strings.HasPrefix(lower, "message:") ||
+		strings.HasPrefix(lower, "intent://mail.google.com/")
+}
+
+func stripUntrustedAppURLs(links []events.EventLink, policy verifiedAppURLPolicy) []events.EventLink {
+	if !policy.allowSlack && !policy.allowGmail {
 		return events.StripAppURLs(links)
 	}
 	if len(links) == 0 {
@@ -35,11 +61,17 @@ func stripUntrustedAppURLs(links []events.EventLink, keepSlackerNative bool) []e
 	out := make([]events.EventLink, 0, len(links))
 	for _, l := range links {
 		webURL := events.SanitizeExternalWebURL(l.URL)
+		prov := strings.ToLower(strings.TrimSpace(l.Provider))
 		var keptApp map[string]string
-		if strings.EqualFold(strings.TrimSpace(l.Provider), "slack") && len(l.AppURLs) > 0 {
+		if len(l.AppURLs) > 0 {
 			for plat, rawApp := range l.AppURLs {
 				cleanApp := events.SanitizeExternalAppURL(rawApp)
-				if strings.HasPrefix(strings.ToLower(cleanApp), "slack://") {
+				if cleanApp == "" {
+					continue
+				}
+				keep := (policy.allowSlack && prov == "slack" && strings.HasPrefix(strings.ToLower(cleanApp), "slack://")) ||
+					(policy.allowGmail && prov == "gmail" && isAllowedVerifiedGmailAppURL(cleanApp))
+				if keep {
 					if keptApp == nil {
 						keptApp = make(map[string]string)
 					}
@@ -106,7 +138,10 @@ func extractDigestLinksFromEvents(evs []events.Event, trusted bool) []events.Eve
 			continue
 		}
 		if !trusted {
-			norm = stripUntrustedAppURLs(norm, isBuiltInSlackerStreamEvent(ev))
+			norm = stripUntrustedAppURLs(norm, verifiedAppURLPolicy{
+				allowSlack: isBuiltInSlackerStreamEvent(ev),
+				allowGmail: isVerifiedGSuiteEmailEvent(ev),
+			})
 		}
 		collected = append(collected, norm...)
 	}
