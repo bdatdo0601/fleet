@@ -2247,8 +2247,8 @@ func TestDiscordSuggestPingsConditionalBriefingAndDismiss(t *testing.T) {
 
 	cfg := eng.Config()
 	cfg.Events.Timezone = "UTC"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Events.Alerting.DefaultPolicy.DiscordPing = "smart"
 	cfg.Discord.Channels["work"] = "666666666666666666"
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
@@ -2392,6 +2392,9 @@ func TestDiscordPingEventRulesAndSnoozeMuteButtons(t *testing.T) {
 	cfg.Events.QuietHoursEnd = "03:01"
 	cfg.Events.Alerting.DefaultPolicy.DiscordPing = "smart"
 	cfg.Discord.Enabled = true
+	cfg.Events.Timezone = "UTC"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Discord.AuthorizedUserID = "222222222222222222"
 	cfg.Discord.Channels = map[string]string{"work": "666666666666666666"}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
