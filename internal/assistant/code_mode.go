@@ -46,9 +46,9 @@ func codeModeToolSpecs() []ToolSpec {
 		),
 		makeToolSpec(
 			"code_exec",
-			"Execute Python 3 or Bun TypeScript inside the channel's isolated sandbox micro-VM (/work) with direct programmatic access to Fleet, Vault, MCP, Host, Config, Skill, Credential, UI, and Sandbox file tools. Batch independent calls with tools.parallel (Python) or await Promise.all (TS) in one call instead of sequential loops or multiple round trips; supports live human approval pause/resume.",
+			"Execute Python 3 or Bun TypeScript inside the channel's isolated sandbox micro-VM (/work) with direct programmatic access to Fleet, Vault, MCP, Host, Config, Skill, Credential, UI, and Sandbox file tools. In Python, all namespaces (`fleet`, `mcp`, `mcp_admin`, `skill`, `sandbox`, `creds`, `tools`, etc.) and `tools.parallel(...)` are pre-imported and synchronous (do NOT use `await` or `import tools`). In TypeScript, use `await` and `await Promise.all(...)`. Supports live human approval pause/resume.",
 			schemaObj(map[string]any{
-				"code":        strProp("Python or TypeScript code to execute. In Python, the final expression (or RESULT variable) is returned; in TypeScript, use await and return ..."),
+				"code":        strProp("Python or TypeScript code to execute. In Python, call pre-imported namespaces synchronously (no await, no import tools) and the final expression (or RESULT variable) is returned; in TypeScript, use await and return ..."),
 				"lang":        strProp("Execution language: python (default) or ts"),
 				"workdir":     strProp("Relative working directory inside /work (default .)"),
 				"timeout_sec": intProp("Script execution timeout in seconds (default 60, max 300; paused while waiting on bridged tool calls and human approvals, capped at 15m wall clock)"),
@@ -74,7 +74,7 @@ func buildCodeModePromptSectionForTurn(cfg Config, mode string, disableHostTools
 		hostNs = ""
 	}
 	fmt.Fprintf(&b, "- Namespaces: `fleet.*`, `vault.*`, %s`sandbox.*`, `skill.*`, `custom.*`, `custom_admin.*`, `action_admin.*`, `config.*`, `mcp_admin.*`, `mcp.<server>.<tool>`, `creds.*`, `timer.*`, `ui.*`, `util.*`, `tools.<name>(...)`. Hot-reloads apply next line.\n", hostNs)
-	fmt.Fprintf(&b, "- Batch discovery, reads, and UI in one `code_exec` (`tools.parallel` Py/`RESULT`; `Promise.all` TS/`return`; `session.*` commits on exit 0; 15m wall cap; <=3 rounds; HITL %ds; include `reason`).\n",
+	fmt.Fprintf(&b, "- Batch discovery, reads, and UI in one `code_exec` (Python: pre-imported sync namespaces + sync `tools.parallel(...)` + `RESULT`, NEVER `await` or `import tools`; TS: `await Promise.all` + `return`; `session.*` commits on exit 0; 15m wall cap; <=3 rounds; HITL %ds; include `reason`).\n",
 		normalizeSandboxConfig(cfg.Sandbox).CodeApprovalTimeoutSec)
 	return b.String()
 }

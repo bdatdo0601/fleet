@@ -37,6 +37,7 @@ type CleanupRef struct {
 type PendingCleanupStep struct {
 	ID            int64      `json:"id"`
 	RunID         string     `json:"run_id"`
+	InboxEventID  int64      `json:"inbox_event_id,omitempty"`
 	Round         int        `json:"round"`
 	CallID        string     `json:"call_id"`
 	ToolName      string     `json:"tool_name"`
@@ -200,11 +201,12 @@ func (s *Store) ListPendingCleanupSteps(nowISO string, limit int) ([]PendingClea
 		return nil, errStoreClosed()
 	}
 	rows, err := s.db.Query(
-		`SELECT id, run_id, round, call_id, tool_name, outcome, cleanup_status, cleanup_ref_json
-		 FROM assistant_run_steps
-		 WHERE kind = ? AND cleanup_status = 'unconfirmed'
-		   AND (cleanup_not_before = '' OR cleanup_not_before <= ?)
-		 ORDER BY id ASC LIMIT ?`,
+		`SELECT st.id, st.run_id, COALESCE(r.inbox_event_id, 0), st.round, st.call_id, st.tool_name, st.outcome, st.cleanup_status, st.cleanup_ref_json
+		 FROM assistant_run_steps st
+		 LEFT JOIN assistant_runs r ON r.id = st.run_id
+		 WHERE st.kind = ? AND st.cleanup_status = 'unconfirmed'
+		   AND (st.cleanup_not_before = '' OR st.cleanup_not_before <= ?)
+		 ORDER BY st.id ASC LIMIT ?`,
 		RunStepToolIntent, nowISO, limit,
 	)
 	if err != nil {
@@ -215,7 +217,7 @@ func (s *Store) ListPendingCleanupSteps(nowISO string, limit int) ([]PendingClea
 	for rows.Next() {
 		var p PendingCleanupStep
 		var rawRef string
-		if err := rows.Scan(&p.ID, &p.RunID, &p.Round, &p.CallID, &p.ToolName, &p.Outcome, &p.CleanupStatus, &rawRef); err != nil {
+		if err := rows.Scan(&p.ID, &p.RunID, &p.InboxEventID, &p.Round, &p.CallID, &p.ToolName, &p.Outcome, &p.CleanupStatus, &rawRef); err != nil {
 			return nil, err
 		}
 		if strings.TrimSpace(rawRef) != "" {

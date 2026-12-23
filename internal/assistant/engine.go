@@ -152,6 +152,7 @@ type Engine struct {
 	geoCache                    map[string]geoCacheEntry
 	runMu                       sync.Mutex
 	activeRuns                  map[string]*activeRunEntry
+	inFlightSteps               map[string]struct{}
 	activeMCPMu                 sync.RWMutex
 	activeMCP                   map[string]map[string]bool
 	userSpaceMode               bool
