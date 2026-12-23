@@ -206,6 +206,7 @@ func setupTestAssistantServer(t *testing.T) (*core.Fleet, *assistant.Engine, *As
 		t.Fatal(err)
 	}
 	f.ReleaseDir = filepath.Join(tmp, "release")
+	t.Cleanup(func() { observability.DefaultHose(f.Root).Close() })
 	t.Cleanup(func() { _ = f.Close() })
 	eng, bridge, _ := startTestAssistant(t, f, tmp)
 

@@ -255,8 +255,8 @@ func TestPendingBatchConversationDebounceCancelAndContext(t *testing.T) {
 	cfg := eng.Config()
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}

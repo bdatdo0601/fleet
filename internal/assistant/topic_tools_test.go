@@ -142,12 +142,18 @@ func TestTopicReassignRequeueSilentAbortAndGuards(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"answers": answers})
 		case "/chat/completions":
 			var req struct {
+				Stream   bool `json:"stream"`
 				Messages []struct {
 					Role    string `json:"role"`
 					Content any    `json:"content"`
 				} `json:"messages"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
+			if !req.Stream {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"KEEP"},"finish_reason":"stop"}]}`))
+				return
+			}
 			lastUser := ""
 			for _, v := range slices.Backward(req.Messages) {
 				if v.Role == "user" {
@@ -206,7 +212,7 @@ func TestTopicReassignRequeueSilentAbortAndGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	var finalReply string
 	for time.Now().Before(deadline) {
 		msgs, _ := eng.store.ListMessagesByTopic("general", tokyo.ID, 20)

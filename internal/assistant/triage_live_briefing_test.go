@@ -166,8 +166,8 @@ func TestSinglePassTriagePrioritizesAllPackets(t *testing.T) {
 	cfg.APIKey = "sk-test"
 	cfg.Events.Alerting.SmartPingGate = new(false)
 	cfg.Events.Timezone = "UTC"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Events.Triage.CompactionMode = CompactionModeOff
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
@@ -302,8 +302,8 @@ func TestTriageUpdateIntoActiveBriefingAndSemanticAutoClear(t *testing.T) {
 	cfg.BaseURL = llmSrv.URL + "/api/v1"
 	cfg.APIKey = "sk-test"
 	cfg.Events.Timezone = "UTC"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Events.Triage.CompactionMode = CompactionModeOff
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
@@ -427,8 +427,8 @@ func TestResearchBriefingActionAndSchedulerDrivenRecurringWatch(t *testing.T) {
 	cfg.BaseURL = llmSrv.URL + "/api/v1"
 	cfg.APIKey = "sk-test"
 	cfg.Events.Timezone = "UTC"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Events.Triage.WatchMaxChecks = 2
 	cfg.Events.Triage.CompactionMode = CompactionModeOff
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {

@@ -64,8 +64,8 @@ func TestTriageTransientRetryBackoffAndSeverityFallback(t *testing.T) {
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
 	cfg.Events.Timezone = "UTC"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Events.Triage.CompactionMode = CompactionModeOff
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
@@ -160,8 +160,8 @@ func TestTriageNeverReopensRecentDoneTopicAndBatchesDirectNotify(t *testing.T) {
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
 	cfg.Events.Timezone = "UTC"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Events.Triage.CompactionMode = CompactionModeOff
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
@@ -204,8 +204,8 @@ func TestDeliveryPolicyAppliesTriageNotifyModeAndLoudTracking(t *testing.T) {
 	eng := openInboxTestEngine(t, &fakeDeps{})
 	cfg := eng.Config()
 	cfg.Events.Timezone = "UTC"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Discord.Enabled = true
 	cfg.Discord.BotTokenOPRef = "op://Vault/Discord/token"
 	cfg.Discord.AuthorizedUserID = "111222333444555666"
@@ -322,8 +322,8 @@ func TestTriageMaxPendingPacketsRespectsRetryBackoff(t *testing.T) {
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
 	cfg.Events.Timezone = "UTC"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Events.Triage.MaxPendingPackets = DefaultTriageMaxPendingPackets
 	cfg.Events.Triage.CompactionMode = CompactionModeOff
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {

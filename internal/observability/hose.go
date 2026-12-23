@@ -131,6 +131,7 @@ type Hose struct {
 	flushCh   chan chan struct{}
 	stopOnce  sync.Once
 	doneCh    chan struct{}
+	wg        sync.WaitGroup
 
 	manifestMu        sync.Mutex
 	manifestCheckedAt time.Time
@@ -141,6 +142,7 @@ type Hose struct {
 	identityPriv      ed25519.PrivateKey
 
 	deliveryMu          sync.Mutex
+	closing             bool
 	lastPushOK          bool
 	lastPushAt          time.Time
 	lastPushStatus      int
@@ -306,7 +308,7 @@ func NewHose(opts HoseOpts) *Hose {
 		storeDurSec:    map[string]float64{},
 		lastCounterTS:  map[string]int64{},
 	}
-	go h.runLoop()
+	h.wg.Go(h.runLoop)
 	return h
 }
 
@@ -365,7 +367,7 @@ func (h *Hose) Flush(ctx context.Context) error {
 	}
 }
 
-// Close flushes buffered telemetry items and stops the background worker.
+// Close flushes buffered telemetry items, stops background workers, and waits for them to exit.
 func (h *Hose) Close() {
 	if h == nil || h.noop {
 		return
@@ -373,9 +375,18 @@ func (h *Hose) Close() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = h.Flush(ctx)
+	h.deliveryMu.Lock()
+	h.closing = true
+	h.deliveryMu.Unlock()
 	h.stopOnce.Do(func() {
 		close(h.doneCh)
 	})
+	h.wg.Wait()
+	defaultHoseMu.Lock()
+	if defaultHoses[h.stateDir] == h {
+		delete(defaultHoses, h.stateDir)
+	}
+	defaultHoseMu.Unlock()
 }
 
 func (h *Hose) runLoop() {

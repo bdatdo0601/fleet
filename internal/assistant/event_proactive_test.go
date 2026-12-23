@@ -224,8 +224,8 @@ func TestProactiveBatchRoutingDebounceBudgetsAndDecision(t *testing.T) {
 	cfg := eng.Config()
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Events.Triage.CompactionMode = CompactionModeOff
 	cfg.Events.Triage.SettleTiers = []SettleTierConfig{{
 		ID: "fast", Label: "Fast", MatchExpr: "true", DebounceSeconds: 30, MaxWaitSeconds: 120, MaxEventsPerPacket: 25,
@@ -385,8 +385,8 @@ func TestSinglePathRoutingBuiltinRulesAndFlushSlots(t *testing.T) {
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
 	cfg.Events.Timezone = "UTC"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Events.Triage.CompactionMode = CompactionModeOff
 	on := true
 	cfg.Events.Triage.ScheduledFlushEnabled = &on
@@ -517,8 +517,8 @@ func TestSinglePathSettleDelayAndSoloActionableTriage(t *testing.T) {
 	cfg := eng.Config()
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Events.Triage.CompactionMode = CompactionModeOff
 	cfg.Events.Triage.SettleTiers = []SettleTierConfig{{
 		ID: "fast", Label: "Fast", MatchExpr: "true", DebounceSeconds: 30, MaxWaitSeconds: 60, MaxEventsPerPacket: 25,
@@ -813,8 +813,8 @@ func TestUnifiedAgentTransitionTopicMatchingAndTriage(t *testing.T) {
 	cfg := eng.Config()
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Events.Triage.CompactionMode = CompactionModeOff
 	cfg.Events.Triage.TriageInstructions = "Treat auth-api PR updates as urgent."
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
@@ -1073,8 +1073,8 @@ func TestProactiveBatchPartitioningAndTopicIsolation(t *testing.T) {
 	cfg := eng.Config()
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Events.ChannelRoutes = []EventChannelRoute{
 		{EventPrefix: "slack.", ChannelID: "work"},
 		{Repo: "iron-fillet", ChannelID: "work"},
@@ -1269,8 +1269,8 @@ func TestFlushProactiveBatchWakeCapDefersToDigest(t *testing.T) {
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
 	cfg.Events.Timezone = "UTC"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -1341,8 +1341,8 @@ func TestSubThresholdBatchJevCatchesActionableMergedPRAndHaikuSummary(t *testing
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
 	cfg.Events.Timezone = "UTC"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -1431,8 +1431,8 @@ func TestBatchReopensRecentDoneTopicAndSkipsStaleDone(t *testing.T) {
 	cfg := eng.Config()
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
@@ -1777,8 +1777,8 @@ func TestPerPartitionTimersTrustIsolationAndBiasPreservation(t *testing.T) {
 	cfg := eng.Config()
 	cfg.BaseURL = llmSrv.URL + "/v1"
 	cfg.APIKey = "test-key"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Events.TrustRules = []EventTrustRule{{Source: "trusted-ci", Type: "*", Trust: "trusted"}}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)

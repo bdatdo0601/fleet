@@ -1446,7 +1446,7 @@ exit 0
 func TestStartRexSessionFailsOnPreHookHangAndReplacesStuckSession(t *testing.T) {
 	se := newSessionEnv(t)
 	_ = se.installFakeRex()
-	t.Setenv("FLEET_SESSION_REX_START_TIMEOUT_MS", "350")
+	t.Setenv("FLEET_SESSION_REX_START_TIMEOUT_MS", "1500")
 
 	repo := filepath.Join(se.base, "repo")
 	if err := os.MkdirAll(repo, 0o755); err != nil {

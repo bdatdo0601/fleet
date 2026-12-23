@@ -2388,8 +2388,8 @@ func TestDiscordPingEventRulesAndSnoozeMuteButtons(t *testing.T) {
 	}, disc)
 	cfg := eng.Config()
 	cfg.Events.Timezone = "UTC"
-	cfg.Events.QuietHoursStart = "03:00"
-	cfg.Events.QuietHoursEnd = "03:01"
+	cfg.Events.QuietHoursStart = "00:00"
+	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Events.Alerting.DefaultPolicy.DiscordPing = "smart"
 	cfg.Discord.Enabled = true
 	cfg.Events.Timezone = "UTC"

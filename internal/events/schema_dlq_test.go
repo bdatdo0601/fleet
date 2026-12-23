@@ -113,6 +113,18 @@ func TestConsumerDLQIsolatesPoisonPillAndAdvancesCursor(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for healthy event after poison pill")
 	}
+
+	var cur int64
+	var ok bool
+	var curErr error
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, ok, curErr = bus.GetConsumerCursor("test_consumer")
+		if curErr == nil && ok && cur >= ev2.ID {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	cancel()
 	select {
 	case <-consumerDone:
@@ -130,9 +142,8 @@ func TestConsumerDLQIsolatesPoisonPillAndAdvancesCursor(t *testing.T) {
 	if dead[0].RawEventID != ev1.ID || dead[0].Attempts != 2 || dead[0].ErrorCode != DeadEventErrHandlerError {
 		t.Fatalf("unexpected dead event record: %+v", dead[0])
 	}
-	cur, ok, err := bus.GetConsumerCursor("test_consumer")
-	if err != nil || !ok || cur < ev2.ID {
-		t.Fatalf("expected cursor >= %d, got cur=%d ok=%v err=%v", ev2.ID, cur, ok, err)
+	if curErr != nil || !ok || cur < ev2.ID {
+		t.Fatalf("expected cursor >= %d, got cur=%d ok=%v err=%v", ev2.ID, cur, ok, curErr)
 	}
 
 	updated, err := bus.MarkDeadEventStatus(dead[0].ID, DeadEventStatusReplayed, "replayed in test")

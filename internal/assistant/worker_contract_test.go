@@ -183,10 +183,25 @@ func TestWorkerContractRepairNudgePartialRetryAndEvidenceEmission(t *testing.T) 
 
 	var step atomic.Int32
 	mockLLM2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/alpha/decisions" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{}}`))
+			return
+		}
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
 		var body struct {
+			Stream   bool             `json:"stream"`
 			Messages []map[string]any `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !body.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{}"},"finish_reason":"stop"}]}`))
+			return
+		}
 		n := step.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
 
@@ -228,6 +243,11 @@ func TestWorkerContractRepairNudgePartialRetryAndEvidenceEmission(t *testing.T) 
 			writeStop("Stopped prematurely before reporting br-w2")
 		case 3:
 			// Verify repair nudge names missing briefing_id and report_triage_evidence fields (not legacy digest_id).
+			if len(body.Messages) == 0 {
+				t.Errorf("expected non-empty messages in repair nudge request")
+				writeStop("missing messages")
+				return
+			}
 			last := fmt.Sprint(body.Messages[len(body.Messages)-1]["content"])
 			if !strings.Contains(last, "br-w2") || !strings.Contains(last, "briefing_id") || !strings.Contains(last, "resolve_briefing") || strings.Contains(last, "digest_id") {
 				t.Errorf("expected report_triage_evidence repair nudge naming br-w2, briefing_id, and resolve_briefing (no digest_id), got %q", last)
@@ -522,10 +542,25 @@ func TestBriefingRecheckAutoPolicyNarrowingAndIntentSummary(t *testing.T) {
 
 	var step atomic.Int32
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/alpha/decisions" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{}}`))
+			return
+		}
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
 		var body struct {
+			Stream   bool             `json:"stream"`
 			Messages []map[string]any `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !body.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{}"},"finish_reason":"stop"}]}`))
+			return
+		}
 		n := step.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
 		writeToolCall := func(id, name, args string) {
@@ -752,10 +787,25 @@ func TestWorkerTruncatedToolCallSanitizedOnRetry(t *testing.T) {
 
 	var llmCalls atomic.Int32
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/alpha/decisions" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{}}`))
+			return
+		}
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
 		var body struct {
+			Stream   bool             `json:"stream"`
 			Messages []map[string]any `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !body.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{}"},"finish_reason":"stop"}]}`))
+			return
+		}
 		n := llmCalls.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
 
@@ -884,7 +934,25 @@ func TestWorkerTruncatedToolCallSanitizedOnRetry(t *testing.T) {
 func TestSilentTriageWorkerSuppressesChatStreamEventsAndMismatchedRunID(t *testing.T) {
 	t.Parallel()
 	var callNum atomic.Int32
-	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/alpha/decisions" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{}}`))
+			return
+		}
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var body struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !body.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{}"},"finish_reason":"stop"}]}`))
+			return
+		}
 		n := callNum.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
 		if n == 1 {
