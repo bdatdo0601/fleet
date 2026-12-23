@@ -9,6 +9,7 @@ import (
 )
 
 func TestSyncMacResolver(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	// Create a non-fleet user resolver file; it must never be touched.
@@ -75,6 +76,7 @@ func TestSyncMacResolver(t *testing.T) {
 }
 
 func TestSyncLinuxResolver(t *testing.T) {
+	t.Parallel()
 	// Unavailable systemd-resolved is a clean no-op.
 	changed, action, err := syncLinuxResolver("fleet.example.com", "10.213.0.1",
 		func() string { return "nebula1" },

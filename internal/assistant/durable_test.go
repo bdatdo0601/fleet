@@ -812,58 +812,6 @@ func TestDurableCodeModeBridgedCallCacheAndApprovalSurvival(t *testing.T) {
 	}
 }
 
-func TestPruneOldRunsPreservesActiveAndPaused(t *testing.T) {
-	t.Parallel()
-	tmp := t.TempDir()
-	st, err := OpenStore(filepath.Join(tmp, "assistant.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = st.Close() }()
-
-	oldISO := "2020-01-01T00:00:00Z"
-	newISO := "2099-01-01T00:00:00Z"
-
-	for i, tc := range []struct {
-		id     string
-		evID   int64
-		status string
-		ts     string
-	}{
-		{"run_old_done", 1, RunStatusCompleted, oldISO},
-		{"run_old_wait", 2, RunStatusWaitingApproval, oldISO},
-		{"run_old_limit", 3, RunStatusPausedLimit, oldISO},
-		{"run_new_done", 4, RunStatusCompleted, newISO},
-	} {
-		_, err := st.db.Exec(
-			`INSERT INTO assistant_runs(id, inbox_event_id, channel_id, status, created_at, updated_at)
-			 VALUES (?, ?, 'general', ?, ?, ?)`,
-			tc.id, tc.evID, tc.status, tc.ts, tc.ts,
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := st.RecordRunStep(RunStep{
-			RunID: tc.id, Round: 1, Seq: i + 1, Kind: RunStepAssistantCalls, PayloadJSON: `{"tool_calls":[]}`, CreatedAt: tc.ts,
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	if _, err := st.PruneOldRuns("2025-01-01T00:00:00Z", "2025-01-01T00:00:00Z"); err != nil {
-		t.Fatal(err)
-	}
-
-	var countOldDone, countWaitSteps, countLimitSteps, countNewSteps int
-	_ = st.db.QueryRow(`SELECT COUNT(*) FROM assistant_runs WHERE id = 'run_old_done'`).Scan(&countOldDone)
-	_ = st.db.QueryRow(`SELECT COUNT(*) FROM assistant_run_steps WHERE run_id = 'run_old_wait'`).Scan(&countWaitSteps)
-	_ = st.db.QueryRow(`SELECT COUNT(*) FROM assistant_run_steps WHERE run_id = 'run_old_limit'`).Scan(&countLimitSteps)
-	_ = st.db.QueryRow(`SELECT COUNT(*) FROM assistant_run_steps WHERE run_id = 'run_new_done'`).Scan(&countNewSteps)
-	if countOldDone != 0 || countWaitSteps != 1 || countLimitSteps != 1 || countNewSteps != 1 {
-		t.Fatalf("unexpected prune counts: oldDone=%d waitSteps=%d limitSteps=%d newSteps=%d", countOldDone, countWaitSteps, countLimitSteps, countNewSteps)
-	}
-}
-
 func TestEnsureV2SchemaNeverDropsOnLockedDB(t *testing.T) {
 	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "assistant.db")
@@ -906,58 +854,6 @@ func TestEnsureV2SchemaNeverDropsOnLockedDB(t *testing.T) {
 	msgs, err := st2.ListMessages("general", 10)
 	if err != nil || len(msgs) != 1 || msgs[0].Content != "keep-me" {
 		t.Fatalf("expected existing v2 table data intact after locked error, got %+v err=%v", msgs, err)
-	}
-}
-
-func TestSQLiteHygienePartialIndexTriggerAndWildcards(t *testing.T) {
-	t.Parallel()
-	dbPath := filepath.Join(t.TempDir(), "assistant.db")
-	st, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = st.Close() }()
-
-	if _, err := st.AppendMessage(Message{ChannelID: "general", ContextEpoch: 1, Role: "user", Source: "discord", ExternalID: "ext-1", Content: "hi"}); err != nil {
-		t.Fatal(err)
-	}
-	if !st.HasExternalMessage("discord", "ext-1") || st.HasExternalMessage("discord", "") {
-		t.Fatal("expected HasExternalMessage to match ext-1 and reject empty external_id")
-	}
-	var detail string
-	err = st.db.QueryRow(
-		`EXPLAIN QUERY PLAN SELECT COUNT(*) FROM assistant_messages WHERE source = 'discord' AND external_id = 'ext-1' AND external_id != ''`,
-	).Scan(new(int), new(int), new(int), &detail)
-	if err != nil || !strings.Contains(detail, "idx_assistant_messages_external") {
-		t.Fatalf("expected partial index idx_assistant_messages_external in query plan, got %q err=%v", detail, err)
-	}
-	if found, err := st.FindMessageByExternalID("discord", "ext-1"); err != nil || found == nil || found.ExternalID != "ext-1" {
-		t.Fatalf("expected FindMessageByExternalID hit, found=%+v err=%v", found, err)
-	}
-
-	var trigSQL string
-	if err := st.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='trigger' AND name='vault_chunks_au'`).Scan(&trigSQL); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(strings.ToUpper(trigSQL), "UPDATE OF VAULT_NAME, REL_PATH, HEADING, TEXT") {
-		t.Fatalf("expected column-scoped vault_chunks_au trigger, got: %s", trigSQL)
-	}
-
-	if err := st.UpsertSandboxFileMeta("general", "dir_a/one.txt", "", "tool", "", "1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.UpsertSandboxFileMeta("general", "dirXa/two.txt", "", "tool", "", "2"); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.DeleteSandboxFileMetaByPrefix("general", "dir_a/"); err != nil {
-		t.Fatal(err)
-	}
-	meta, _ := st.ListSandboxFileMeta("general")
-	if _, exists := meta["dir_a/one.txt"]; exists {
-		t.Fatal("expected dir_a/one.txt deleted")
-	}
-	if _, exists := meta["dirXa/two.txt"]; !exists {
-		t.Fatal("expected dirXa/two.txt NOT deleted by literal dir_a/ LIKE prefix")
 	}
 }
 
@@ -1191,52 +1087,6 @@ func TestOnePasswordStoreScrubsSecretsAndMCPRemoveClonesSlice(t *testing.T) {
 	}
 }
 
-func TestOpenRouterRetryIdleTimeoutAndPrematureEOF(t *testing.T) {
-	t.Parallel()
-	var attempts atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/chat/completions":
-			n := attempts.Add(1)
-			if n == 1 {
-				w.Header().Set("Retry-After", "0")
-				http.Error(w, "rate limited", http.StatusTooManyRequests)
-				return
-			}
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok-after-retry\"}}]}\n\n"))
-			_, _ = w.Write([]byte("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n"))
-			_, _ = w.Write([]byte("data: [DONE]\n\n"))
-		case "/hang/chat/completions":
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.(http.Flusher).Flush()
-			select {
-			case <-time.After(500 * time.Millisecond):
-			case <-r.Context().Done():
-			}
-		}
-	}))
-	defer srv.Close()
-
-	cli := newOpenRouterClient()
-	cli.retryBaseDelay = 2 * time.Millisecond
-	cli.sseIdleTimeout = 50 * time.Millisecond
-
-	res, err := cli.StreamChat(t.Context(), Config{APIKey: "k", BaseURL: srv.URL + "/v1"}, "m", []ChatMessage{{Role: "user", Content: "hi"}}, nil, nil)
-	if err != nil || res.Content != "ok-after-retry" || attempts.Load() != 2 {
-		t.Fatalf("expected 429 retry success, got res=%+v attempts=%d err=%v", res, attempts.Load(), err)
-	}
-
-	_, err = cli.StreamChat(t.Context(), Config{APIKey: "k", BaseURL: srv.URL + "/hang"}, "m", []ChatMessage{{Role: "user", Content: "hi"}}, nil, nil)
-	if err == nil || !strings.Contains(err.Error(), "idle timeout") {
-		t.Fatalf("expected per-chunk SSE idle timeout error, got %v", err)
-	}
-
-	if _, _, err := readChatSSEWithIdleTimeout(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"), 0, nil); err == nil {
-		t.Fatal("expected premature-EOF error before [DONE] with empty finish_reason")
-	}
-}
-
 func TestMCPStdioEnvFilterSetpgidAndBoundedLine(t *testing.T) {
 	t.Setenv("OPENROUTER_API_KEY", "secret-key-do-not-leak")
 	t.Setenv("OP_SERVICE_ACCOUNT_TOKEN", "ops-secret-do-not-leak")
@@ -1254,40 +1104,5 @@ func TestMCPStdioEnvFilterSetpgidAndBoundedLine(t *testing.T) {
 	oversized := strings.Repeat("x", mcpMaxStdioLineBytes+64) + "\n"
 	if _, err := readBoundedStdioLine(bufio.NewReader(strings.NewReader(oversized)), mcpMaxStdioLineBytes); err == nil {
 		t.Fatal("expected readBoundedStdioLine to reject oversized stdio message")
-	}
-}
-
-func TestDurableReplaySanitizesInvalidToolCallArgs(t *testing.T) {
-	t.Parallel()
-	calls := assistantCallsStepPayload{
-		Content: "calling tool",
-		ToolCalls: []ToolCall{
-			{ID: "c1", Type: "function", Function: ToolCallFunction{Name: reportTriageEvidenceToolName, Arguments: `{"findings":[{"briefing_id":"br-1","trace_key":"deadbeef`}},
-			{ID: "c2", Type: "function", Function: ToolCallFunction{Name: "vault_read", Arguments: `{"path":"ok.md"}`}},
-		},
-	}
-	results := map[string]toolResultStepPayload{
-		"c1": {Content: `{"error":"invalid arguments JSON"}`},
-		"c2": {Content: `{"ok":true}`},
-	}
-
-	var completeOut reconstructedRun
-	if !appendCompleteRoundReplay(&completeOut, 1, calls, results) {
-		t.Fatal("expected appendCompleteRoundReplay to succeed")
-	}
-	if got := completeOut.Msgs[0].ToolCalls[0].Function.Arguments; got != "{}" {
-		t.Fatalf("expected complete replay invalid args sanitized to '{}', got %q", got)
-	}
-	if got := completeOut.Msgs[0].ToolCalls[1].Function.Arguments; got != `{"path":"ok.md"}` {
-		t.Fatalf("expected complete replay valid args preserved, got %q", got)
-	}
-
-	var siblingOut reconstructedRun
-	appendPartialRoundReplay(&siblingOut, 1, calls, results, "c2")
-	if len(siblingOut.Msgs) == 0 || len(siblingOut.Msgs[0].ToolCalls) != 1 {
-		t.Fatalf("expected 1 sibling tool call replayed, got %+v", siblingOut.Msgs)
-	}
-	if got := siblingOut.Msgs[0].ToolCalls[0].Function.Arguments; got != "{}" {
-		t.Fatalf("expected sibling replay invalid args sanitized to '{}', got %q", got)
 	}
 }

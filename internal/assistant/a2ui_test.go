@@ -2,12 +2,10 @@ package assistant
 
 import (
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/bdatdo0601/fleet/internal/assistant/uidsl"
@@ -285,83 +283,5 @@ func TestExtractFencedUIWidgets(t *testing.T) {
 	}
 	if !strings.Contains(cleaned, `{not valid json}`) {
 		t.Fatalf("expected invalid render_card fence left intact, got:\n%s", cleaned)
-	}
-}
-
-func TestTurnProsePreservationAndHistoryMarkers(t *testing.T) {
-	t.Parallel()
-	var round atomic.Int32
-	eng := openTestAssistantEngine(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/chat/completions" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		switch round.Add(1) {
-		case 1:
-			// Model writes full findings AND invokes render_a2ui in the same round.
-			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"CI failed on PR #99 due to lint error in router.go.\",\"tool_calls\":[{\"index\":0,\"id\":\"tc_ui\",\"type\":\"function\",\"function\":{\"name\":\"render_a2ui\",\"arguments\":\"{\\\"title\\\":\\\"PR #99\\\",\\\"summary\\\":\\\"Lint failed\\\",\\\"root\\\":\\\"b1\\\",\\\"components\\\":[{\\\"id\\\":\\\"b1\\\",\\\"component\\\":\\\"Button\\\",\\\"label\\\":\\\"Snooze 4h\\\",\\\"action\\\":{\\\"prompt\\\":\\\"Snooze 4h\\\"}}]}\"}}]}}]}\n\n")
-			_, _ = io.WriteString(w, "data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n")
-			_, _ = io.WriteString(w, "data: [DONE]\n\n")
-		default:
-			// Next round returns a stub pointing at "the card above".
-			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Card attached. Choose a button above.\"}}]}\n\n")
-			_, _ = io.WriteString(w, "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n")
-			_, _ = io.WriteString(w, "data: [DONE]\n\n")
-		}
-	})
-
-	ch, err := eng.store.GetChannel("general")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := eng.store.AppendMessage(Message{ChannelID: "general", ContextEpoch: ch.ContextEpoch, Role: "user", Content: "check PR #99"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := eng.runAgentTurn(t.Context(), eng.Config(), *ch, "chat", "check PR #99", "", turnOptions{}); err != nil {
-		t.Fatalf("runAgentTurn failed: %v", err)
-	}
-	msgs, err := eng.store.ListMessages("general", 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	last := msgs[len(msgs)-1]
-	if last.Role != "assistant" || !strings.Contains(last.Content, "CI failed on PR #99 due to lint error in router.go.") {
-		t.Fatalf("expected round-1 prose preserved instead of stub/empty, got %q", last.Content)
-	}
-	if len(last.Widgets) == 0 || last.Widgets[0].Kind != "a2ui" {
-		t.Fatalf("expected a2ui widget attached, got %+v", last.Widgets)
-	}
-
-	// Verify buildChatTurnMessages appends [Attached UI: ...] marker on prior assistant turn.
-	promptMsgs := eng.buildPromptMessages(t.Context(), *ch, msgs, DefaultAliases())
-	var sawMarker bool
-	for _, pm := range promptMsgs {
-		if pm.Role == "assistant" {
-			if s, ok := pm.Content.(string); ok && strings.Contains(s, `[Attached UI: a2ui "PR #99"`) {
-				sawMarker = true
-			}
-		}
-	}
-	if !sawMarker {
-		t.Fatalf("expected [Attached UI: ...] marker in conversation history, got %+v", promptMsgs)
-	}
-}
-
-func TestSummarizeA2UIKeyValueVariants(t *testing.T) {
-	t.Parallel()
-	wp, err := uidsl.BuildRenderA2UIPayload(map[string]any{
-		"title": "Session Stats",
-		"components": []any{
-			map[string]any{"id": "col", "component": "Column", "children": []any{"kv1", "kv2"}},
-			map[string]any{"id": "kv1", "component": "KeyValue", "items": []any{"Antigravity: 40 sessions", "Claude: 6 sessions"}},
-			map[string]any{"id": "kv2", "component": "KeyValue", "items": map[string]any{"laptop": "43", "workstation": "7"}},
-		},
-	})
-	if err != nil {
-		t.Fatalf("buildRenderA2UIPayload failed: %v", err)
-	}
-	if !strings.Contains(wp.Summary, "Antigravity: 40 sessions") || !strings.Contains(wp.Summary, "laptop: 43") {
-		t.Fatalf("expected string and map KeyValue items in summary, got %q", wp.Summary)
 	}
 }

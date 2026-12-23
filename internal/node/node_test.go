@@ -72,12 +72,14 @@ func TestDaemonAgyArchiveReconcilerAndArtifacts(t *testing.T) {
 	sockPath := filepath.Join(os.TempDir(), "fn-test-"+t.Name()[:12]+".sock")
 	t.Cleanup(func() { _ = os.Remove(sockPath) })
 	d, err := New(Opts{
-		Device:            "lighthouse",
-		APIURL:            srv.URL,
-		SocketPath:        sockPath,
-		ReconcileInterval: 50 * time.Millisecond,
-		AgentAPIBin:       "/bin/echo",
-		ProbeProvidersFn:  agents.DefaultProviderProfiles,
+		Device:              "lighthouse",
+		APIURL:              srv.URL,
+		SocketPath:          sockPath,
+		ReconcileInterval:   50 * time.Millisecond,
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		AgentAPIBin:         "/bin/echo",
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
 		ListAgyAppFn: func() []session.AgyAppSessionInfo {
 			mu.Lock()
 			defer mu.Unlock()
@@ -301,12 +303,14 @@ func TestDaemonFiltersAndPurgesAgySubagentSessions(t *testing.T) {
 	defer srv.Close()
 
 	d, err := New(Opts{
-		Device:            "laptop",
-		APIURL:            srv.URL,
-		SocketPath:        testNodeSocketPath(t),
-		ProbeProvidersFn:  agents.DefaultProviderProfiles,
-		ListAgyAppFn:      func() []session.AgyAppSessionInfo { return nil },
-		ReconcileInterval: time.Hour,
+		Device:              "laptop",
+		APIURL:              srv.URL,
+		SocketPath:          testNodeSocketPath(t),
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+		ListAgyAppFn:        func() []session.AgyAppSessionInfo { return nil },
+		ReconcileInterval:   time.Hour,
 		CheckAgyStatusFn: func(_ string) (session.AgyConversationStatus, error) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -459,13 +463,15 @@ func TestDaemonSendsHeartbeatAndTurnNumberOnToolError(t *testing.T) {
 	defer srv.Close()
 
 	d, err := New(Opts{
-		Device:            "laptop",
-		APIURL:            srv.URL,
-		SocketPath:        testNodeSocketPath(t),
-		ProbeProvidersFn:  agents.DefaultProviderProfiles,
-		ListAgyAppFn:      func() []session.AgyAppSessionInfo { return nil },
-		ReconcileInterval: time.Hour,
-		HeartbeatInterval: 40 * time.Millisecond,
+		Device:              "laptop",
+		APIURL:              srv.URL,
+		SocketPath:          testNodeSocketPath(t),
+		DisableCodexAppSrv:  true,
+		DisableStreamTailer: true,
+		ProbeProvidersFn:    agents.DefaultProviderProfiles,
+		ListAgyAppFn:        func() []session.AgyAppSessionInfo { return nil },
+		ReconcileInterval:   time.Hour,
+		HeartbeatInterval:   40 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)

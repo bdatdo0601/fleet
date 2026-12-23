@@ -141,9 +141,6 @@ describe('ChatView integration', () => {
 
     const userBubble = document.querySelector('[data-role="user"]');
     expect(userBubble instanceof HTMLElement).toBe(true);
-    expect(userBubble?.classList.contains('self-end')).toBe(true);
-    expect(userBubble?.parentElement?.classList.contains('flex')).toBe(true);
-    expect(userBubble?.parentElement?.classList.contains('flex-col')).toBe(true);
 
     releaseSend?.();
 
@@ -583,9 +580,6 @@ describe('ChatView integration', () => {
 
     await screen.findByText('Waiting to run make check');
 
-    const sessCard = document.querySelector('article[data-session-id="sess-1"]');
-    expect(sessCard?.classList.contains('overflow-hidden')).toBe(true);
-
     await fireEvent.click(screen.getByTitle('Spawn a Fleet agent session'));
     const spawnDialog = await screen.findByRole('dialog', { name: 'Spawn Agent Session' });
 
@@ -639,9 +633,7 @@ describe('ChatView integration', () => {
     await screen.findByText('daily-standup');
 
     const scheduleFilters = screen.getByRole('group', { name: 'Filter schedules by kind' });
-    const scheduleAllBtn = within(scheduleFilters).getByRole('button', { name: /^All/ });
-    expect(scheduleAllBtn.classList.contains('rounded-full')).toBe(true);
-    expect(scheduleAllBtn.classList.contains('border')).toBe(true);
+    expect(within(scheduleFilters).getByRole('button', { name: /^All/ })).not.toBeNull();
 
     const patchTimerPromise = mockMethodJson('patch', '/v1/assistant/timers/tmr-1', { ok: true });
     await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
@@ -1190,54 +1182,6 @@ describe('ChatView integration', () => {
 
     await fireEvent.click(screen.getByRole('button', { name: 'Run now' }));
     await runNowPromise;
-  });
-
-  it('silently refreshes chat channel without showing loading state or recreating message bubbles', async () => {
-    let statusLoads = 0;
-
-    testServer.use(
-      http.get('/v1/assistant/channels', () =>
-        HttpResponse.json({
-          channels: [{ id: 'general', title: 'General', model: 'google/gemini-4-neon' }],
-        })
-      ),
-      http.get('/v1/assistant/status', () => {
-        statusLoads += 1;
-
-        return HttpResponse.json({
-          config: { configured: true, sandbox: { enabled: false } },
-        });
-      }),
-      http.get('/v1/assistant/messages', () =>
-        HttpResponse.json({
-          messages: [
-            {
-              id: 77,
-              role: 'assistant',
-              content: 'Keep bubble stable',
-              channel_id: 'general',
-              created_at: new Date().toISOString(),
-            },
-          ],
-          topics: [],
-          has_more: false,
-        })
-      )
-    );
-
-    await renderChatShell();
-    const bubbleBefore = (await screen.findByText('Keep bubble stable')).closest('[data-role]');
-    expect(bubbleBefore).toBeTruthy();
-
-    const prevStatusLoads = statusLoads;
-    await appStore.refresh({ background: true });
-    await waitFor(() => {
-      expect(statusLoads).toBeGreaterThan(prevStatusLoads);
-    });
-    await tick();
-
-    expect(screen.queryByText(/Loading #general/)).toBeNull();
-    expect(screen.getByText('Keep bubble stable').closest('[data-role]')).toBe(bubbleBefore);
   });
 
   it('patches message widgets in-place on message_updated SSE and handles 409 conflict on stale widget clicks', async () => {

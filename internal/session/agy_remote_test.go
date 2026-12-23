@@ -13,6 +13,7 @@ import (
 )
 
 func TestBuildAntigravityRemoteURL(t *testing.T) {
+	t.Parallel()
 	convID := "74bf2893-9a8f-4f6b-ab24-e3de5a7d9cbc"
 
 	if got := BuildAntigravityRemoteURL("", "inst-v2", convID, false); got != "https://antigravity.google.com/r/inst-v2?p=c%2F"+convID {
@@ -39,6 +40,7 @@ func TestBuildAntigravityRemoteURL(t *testing.T) {
 }
 
 func TestNormalizeAntigravityRemoteURL(t *testing.T) {
+	t.Parallel()
 	convID := "74bf2893-9a8f-4f6b-ab24-e3de5a7d9cbc"
 	otherConv := "11111111-2222-3333-4444-555555555555"
 

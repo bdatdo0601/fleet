@@ -218,6 +218,8 @@ func TestNormalizeDeviceTagsAndSetTags(t *testing.T) {
 }
 
 func TestOpenSQLiteDSNPragmasAndImmediateTransactions(t *testing.T) {
+	prev := forceWALInTests.Swap(true)
+	t.Cleanup(func() { forceWALInTests.Store(prev) })
 	reg, err := Open(filepath.Join(t.TempDir(), "pragmas.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)

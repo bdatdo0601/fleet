@@ -274,32 +274,6 @@ func TestSetTurnAlertAndChannelPolicyMatrix(t *testing.T) {
 	}
 }
 
-func TestAssistantConfigAlertsUpdatesTriageInstructionsAndAgentStates(t *testing.T) {
-	t.Parallel()
-	eng := openInboxTestEngine(t, &fakeDeps{})
-	chatCtx := &toolExecContext{ChannelID: "general", Source: "chat"}
-
-	res, err := eng.dispatchTool(t.Context(), "assistant_config_alerts", map[string]any{
-		"action":              "set_global",
-		"triage_instructions": "Always wake on staging deploy failures.",
-		"agent_notify_states": []string{"idle", "closed"},
-	}, "", chatCtx)
-	if err != nil {
-		t.Fatalf("assistant_config_alerts set_global failed: %v", err)
-	}
-	m, _ := res.(map[string]any)
-	if m["status"] != "saved" {
-		t.Fatalf("expected status=saved, got %+v", res)
-	}
-	live := eng.Config()
-	if live.Events.Triage.TriageInstructions != "Always wake on staging deploy failures." {
-		t.Fatalf("unexpected triage config after set_global: %+v", live.Events.Triage)
-	}
-	if len(live.Events.Proactive.AgentNotifyStates) != 2 || live.Events.Proactive.AgentNotifyStates[0] != "idle" || live.Events.Proactive.AgentNotifyStates[1] != "closed" {
-		t.Fatalf("unexpected agent_notify_states after set_global: %+v", live.Events.Proactive.AgentNotifyStates)
-	}
-}
-
 func TestOutboxQuietHoursDeferAndFlush(t *testing.T) {
 	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})

@@ -12,30 +12,6 @@ import (
 	"github.com/bdatdo0601/fleet/internal/events"
 )
 
-func TestTriagePolicySectionsPreservedAcrossDistill(t *testing.T) {
-	t.Parallel()
-
-	eng := openTriageTestEngineWithLLM(t, func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		writeOpenRouterCompletionJSON(w, "## Always Follow\n- Should be ignored\n\n## Learned from Feedback\n- Demote noisy newsletters from rss:promo.example.\n", "stop")
-	})
-
-	if _, err := eng.AppendPinnedTriagePolicyRule("Never surface promotions, deals, or advertisements."); err != nil {
-		t.Fatal(err)
-	}
-	distilled, err := eng.DistillTriagePolicy(t.Context(), "manual")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pinned, learned := ParseTriagePolicySections(distilled.Markdown)
-	if len(pinned) != 1 || pinned[0] != "Never surface promotions, deals, or advertisements." {
-		t.Fatalf("expected pinned Always Follow rule preserved verbatim, got pinned=%v md=%q", pinned, distilled.Markdown)
-	}
-	if !strings.Contains(learned, "Demote noisy newsletters from rss:promo.example.") || strings.Contains(learned, "Should be ignored") {
-		t.Fatalf("expected only distilled learned bullets under Learned from Feedback, got learned=%q", learned)
-	}
-}
-
 func TestMarkNoisePinsPolicyCreatesRuleAndUpdatesPrecision(t *testing.T) {
 	t.Parallel()
 

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { marked } from 'marked';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {

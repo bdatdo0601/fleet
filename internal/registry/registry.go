@@ -16,6 +16,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"testing"
 	"time"
 
 	_ "modernc.org/sqlite" // pure-Go SQLite driver
@@ -141,9 +143,17 @@ type ColumnMigration struct {
 	Def string
 }
 
+var forceWALInTests atomic.Bool
+
 func sqliteDSN(path string) (string, error) {
 	pragmas := url.Values{}
-	pragmas.Add("_pragma", "journal_mode(WAL)")
+	if testing.Testing() && !forceWALInTests.Load() && path != ":memory:" {
+		pragmas.Add("_pragma", "journal_mode(MEMORY)")
+		pragmas.Add("_pragma", "synchronous(OFF)")
+		pragmas.Add("_pragma", "temp_store(MEMORY)")
+	} else {
+		pragmas.Add("_pragma", "journal_mode(WAL)")
+	}
 	pragmas.Add("_pragma", "busy_timeout(5000)")
 	pragmas.Add("_pragma", "foreign_keys(ON)")
 	q := pragmas.Encode()

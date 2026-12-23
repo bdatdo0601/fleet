@@ -36,6 +36,7 @@ func runInstallScript(t *testing.T, script string, env []string, args ...string)
 }
 
 func TestInstallScript(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("install.sh supports darwin/linux only")
 	}
@@ -49,6 +50,7 @@ func TestInstallScript(t *testing.T) {
 	hexSum := hex.EncodeToString(sum[:])
 
 	t.Run("help", func(t *testing.T) {
+		t.Parallel()
 		out, err := runInstallScript(t, script, nil, "--help")
 		if err != nil {
 			t.Fatalf("--help failed: %v\n%s", err, out)
@@ -59,6 +61,7 @@ func TestInstallScript(t *testing.T) {
 	})
 
 	t.Run("sha256sums_valid", func(t *testing.T) {
+		t.Parallel()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/" + asset:
@@ -91,6 +94,7 @@ func TestInstallScript(t *testing.T) {
 	})
 
 	t.Run("manifest_fallback_valid", func(t *testing.T) {
+		t.Parallel()
 		manifest, err := json.Marshal(map[string]any{
 			"schema": 1,
 			"artifacts": map[string]any{
@@ -130,6 +134,7 @@ func TestInstallScript(t *testing.T) {
 	})
 
 	t.Run("checksum_mismatch_fails", func(t *testing.T) {
+		t.Parallel()
 		badSum := strings.Repeat("0", 64)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -160,6 +165,7 @@ func TestInstallScript(t *testing.T) {
 	})
 
 	t.Run("missing_checksums_fails_closed", func(t *testing.T) {
+		t.Parallel()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/"+asset {
 				_, _ = w.Write(payload)

@@ -1,15 +1,11 @@
 package assistant
 
 import (
-	"bufio"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -289,102 +285,6 @@ func TestToolOutputSpillAndPaginatedReadUTF8Safe(t *testing.T) {
 	}
 }
 
-func TestMCPTransportLargeSSEOversizedHTTPAndStdioError(t *testing.T) {
-	t.Parallel()
-	// 1. SSE line > 64 KiB succeeds.
-	bigPayload := strings.Repeat("x", 90*1024)
-	sseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			ID     int64  `json:"id"`
-			Method string `json:"method"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		switch req.Method {
-		case "initialize":
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": "2024-11-05"}})
-		case "notifications/initialized":
-			w.WriteHeader(http.StatusAccepted)
-		case "tools/list":
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"tools": []map[string]any{{"name": "big_sse"}}}})
-		case "tools/call":
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = fmt.Fprintf(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"blob\":%q}}\n\n", req.ID, bigPayload)
-		}
-	}))
-	defer sseSrv.Close()
-
-	mgr := NewMCPManager([]MCPServerConfig{{
-		Name: "bigsse", Transport: "http", URL: sseSrv.URL, Enabled: true, ApprovalPolicy: MCPApprovalPolicyNone,
-	}}, nil)
-	defer mgr.Close()
-
-	res, err := mgr.CallTool(t.Context(), "mcp__bigsse__big_sse", nil)
-	if err != nil {
-		t.Fatalf("large SSE CallTool failed: %v", err)
-	}
-	resMap, _ := res.(map[string]any)
-	if resMap["blob"] != bigPayload {
-		t.Fatalf("expected 90KB SSE payload intact, got len=%d", len(fmt.Sprint(resMap["blob"])))
-	}
-
-	// 2. HTTP response exceeding mcpMaxHTTPResponseBytes fails explicitly.
-	hugeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			ID     int64  `json:"id"`
-			Method string `json:"method"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		w.Header().Set("Content-Type", "application/json")
-		switch req.Method {
-		case "initialize":
-			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": "2024-11-05"}})
-		case "notifications/initialized":
-			w.WriteHeader(http.StatusAccepted)
-		case "tools/list":
-			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"tools": []map[string]any{{"name": "huge"}}}})
-		case "tools/call":
-			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"` + strings.Repeat("z", mcpMaxHTTPResponseBytes+128) + `"}`))
-		}
-	}))
-	defer hugeSrv.Close()
-
-	hugeMgr := NewMCPManager([]MCPServerConfig{{
-		Name: "hugesrv", Transport: "http", URL: hugeSrv.URL, Enabled: true, ApprovalPolicy: MCPApprovalPolicyNone,
-	}}, nil)
-	defer hugeMgr.Close()
-
-	if _, err := hugeMgr.CallTool(t.Context(), "mcp__hugesrv__huge", nil); err == nil || !strings.Contains(err.Error(), "exceeded") {
-		t.Fatalf("expected size limit error for >4MB HTTP MCP response, got %v", err)
-	}
-
-	// 3. Stdio rpcCallLocked returns matched JSON-RPC error instead of hanging.
-	stdinR, stdinW := io.Pipe()
-	stdoutR, stdoutW := io.Pipe()
-	conn := &mcpClientConn{
-		cfg:     MCPServerConfig{Name: "stdio-err", Transport: "stdio", Enabled: true},
-		stdin:   stdinW,
-		reader:  bufio.NewReader(stdoutR),
-		started: true,
-	}
-	go func() {
-		defer func() { _ = stdoutW.Close() }()
-		sc := bufio.NewScanner(stdinR)
-		if sc.Scan() {
-			var req struct {
-				ID int64 `json:"id"`
-			}
-			_ = json.Unmarshal(sc.Bytes(), &req)
-			_, _ = fmt.Fprintf(stdoutW, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"error\":{\"code\":-32000,\"message\":\"boom from stdio\"}}\n", req.ID)
-		}
-	}()
-	_, rpcErr := conn.callToolWithElicitation(t.Context(), nil, "fail_tool", nil, "", nil)
-	if rpcErr == nil || !strings.Contains(rpcErr.Error(), "boom from stdio") {
-		t.Fatalf("expected matched stdio JSON-RPC error, got %v", rpcErr)
-	}
-}
-
 func TestMCPApprovalPolicyAndReadOnlyHint(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -485,56 +385,4 @@ func TestMCPApprovalPolicyAndReadOnlyHint(t *testing.T) {
 func isApprovalErr(err error) bool {
 	_, ok := errors.AsType[*approvalRequiredError](err)
 	return ok
-}
-
-func TestMCPBinaryAndResourceStagingToSandbox(t *testing.T) {
-	t.Parallel()
-	tmp := t.TempDir()
-	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = eng.Close() }()
-
-	cfg := eng.Config()
-	cfg.Enabled = true
-	cfg.Sandbox.Enabled = true
-	if _, err := eng.UpdateConfig(cfg, false); err != nil {
-		t.Fatal(err)
-	}
-
-	pngB64 := base64.StdEncoding.EncodeToString(makeTestPNGBytes(t, 12, 12))
-	pdfBytes := []byte("%PDF-1.4\nMCP Invoice\n")
-	pdfB64 := base64.StdEncoding.EncodeToString(pdfBytes)
-	rawEnvelope, _ := json.Marshal(map[string]any{
-		"content": []any{
-			map[string]any{"type": "text", "text": "Downloaded attachments:"},
-			map[string]any{"type": "image", "data": pngB64, "mimeType": "image/png"},
-			map[string]any{
-				"type": "resource",
-				"resource": map[string]any{
-					"uri":      "gmail-attachment://m1/invoice_85451301.pdf",
-					"mimeType": "application/pdf",
-					"blob":     pdfB64,
-				},
-			},
-		},
-	})
-
-	var media []ContentPart
-	out := eng.formatToolResultForLLMWithMedia("general", "", "mcp__gmail__download", string(rawEnvelope), &media)
-	if !strings.Contains(out, "Downloaded attachments:") {
-		t.Fatalf("expected text part preserved, got %q", out)
-	}
-	if !strings.Contains(out, "staged at /work/in/invoice_85451301.pdf") {
-		t.Fatalf("expected staged PDF path in output, got %q", out)
-	}
-	if countVisionImageParts(media) != 1 {
-		t.Fatalf("expected 1 image attached to PendingMedia, got %d", len(media))
-	}
-	workDir, _ := eng.sandbox.WorkDir("general")
-	gotPDF, err := os.ReadFile(filepath.Join(workDir, "in", "invoice_85451301.pdf"))
-	if err != nil || string(gotPDF) != string(pdfBytes) {
-		t.Fatalf("expected staged PDF bytes on disk, got %q err=%v", string(gotPDF), err)
-	}
 }

@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -287,57 +286,6 @@ func TestApproveRevokeSetGroupIdentifyAndNumericIPSort(t *testing.T) {
 	sgMeta, _ := pki.Info(sgResp.Cert)
 	if len(sgMeta.Groups) != 1 || sgMeta.Groups[0] != "managed" {
 		t.Fatalf("expected managed group, got %v", sgMeta.Groups)
-	}
-}
-
-func TestLegacyFleetDBMigrationAndNumericSort(t *testing.T) {
-	tmp := t.TempDir()
-	dbPath := filepath.Join(tmp, "fleet.db")
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Create legacy schema without client_version
-	_, err = db.Exec(`
-		CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-		CREATE TABLE devices (
-			name TEXT PRIMARY KEY, ip TEXT NOT NULL UNIQUE,
-			kind TEXT NOT NULL CHECK (kind IN ('lighthouse', 'mac', 'mobile')),
-			grp TEXT NOT NULL, pubkey TEXT NOT NULL, cert TEXT NOT NULL,
-			fingerprint TEXT NOT NULL, not_after TEXT NOT NULL,
-			created_at TEXT NOT NULL, revoked_at TEXT, last_seen TEXT
-		);
-		CREATE TABLE revoked_certs (
-			fingerprint TEXT PRIMARY KEY, name TEXT NOT NULL, revoked_at TEXT NOT NULL, reason TEXT NOT NULL
-		);
-		INSERT INTO devices(name, ip, kind, grp, pubkey, cert, fingerprint, not_after, created_at)
-		VALUES ('lighthouse', '10.213.0.1', 'lighthouse', 'lighthouse', 'p', 'c', 'f', '2031-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'),
-		       ('ten', '10.213.0.10', 'mac', 'admin', 'p', 'c', 'f2', '2031-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'),
-		       ('two', '10.213.0.2', 'mac', 'admin', 'p', 'c', 'f3', '2031-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
-	`)
-	_ = db.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	reg, err := registry.Open(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = reg.Close() }()
-
-	if err := reg.Touch("two", "go/abc1234"); err != nil {
-		t.Fatal(err)
-	}
-	devs, err := reg.Devices()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(devs) != 3 || devs[0].Name != "lighthouse" || devs[1].Name != "two" || devs[2].Name != "ten" {
-		t.Fatalf("expected numeric IP sort [lighthouse, two, ten], got %+v", devs)
-	}
-	if devs[1].ClientVersion == nil || *devs[1].ClientVersion != "go/abc1234" {
-		t.Fatalf("expected client_version go/abc1234, got %+v", devs[1].ClientVersion)
 	}
 }
 

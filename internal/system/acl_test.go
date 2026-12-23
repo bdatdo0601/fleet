@@ -10,6 +10,7 @@ import (
 )
 
 func TestValidateACLPathBlocksSecretsAndBroadRoots(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "alice")
 	stateRoot := filepath.Join(home, ".fleet")
@@ -88,6 +89,7 @@ func TestValidateACLPathBlocksSecretsAndBroadRoots(t *testing.T) {
 }
 
 func TestACLManagerGrantInspectRevoke(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "owner")
 	stateRoot := filepath.Join(home, ".fleet")
@@ -137,6 +139,7 @@ func TestACLManagerGrantInspectRevoke(t *testing.T) {
 }
 
 func TestACLManagerRealRoundTripOnTmp(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "darwin" {
 		t.Skip("macOS BSD POSIX ACLs require darwin")
 	}
@@ -178,6 +181,7 @@ func TestACLManagerRealRoundTripOnTmp(t *testing.T) {
 }
 
 func TestACLManagerLinuxGrantInspectRevoke(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "owner")
 	stateRoot := filepath.Join(home, ".fleet")

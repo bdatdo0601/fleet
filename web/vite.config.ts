@@ -65,23 +65,29 @@ function fixNoVncWebCodecsProbe() {
   };
 }
 
+const isVitest = Boolean(process.env.VITEST);
+
 export default defineConfig({
   base: '/',
   plugins: [
     fixNoVncWebCodecsProbe(),
-    tailwindcss(),
+    ...(isVitest ? [] : [tailwindcss()]),
     svelte(),
     svelteTesting(),
-    VitePWA({
-      strategies: 'injectManifest',
-      srcDir: 'src',
-      filename: 'sw.ts',
-      injectRegister: null,
-      manifest: false,
-      injectManifest: {
-        globPatterns: ['**/*.{js,css,html,svg,png,woff2,webmanifest}'],
-      },
-    }),
+    ...(isVitest
+      ? []
+      : [
+          VitePWA({
+            strategies: 'injectManifest',
+            srcDir: 'src',
+            filename: 'sw.ts',
+            injectRegister: null,
+            manifest: false,
+            injectManifest: {
+              globPatterns: ['**/*.{js,css,html,svg,png,woff2,webmanifest}'],
+            },
+          }),
+        ]),
     {
       name: 'fleet-build-id',
       apply: 'build',

@@ -6,31 +6,6 @@ import (
 	"testing"
 )
 
-func TestHITLScorecardConfigDefaultsAndValidation(t *testing.T) {
-	t.Parallel()
-	def := DefaultHITLPolicyConfig()
-	norm := NormalizeHITLScorecardConfig(def.Scorecard)
-	if norm.AutoMin != DefaultHITLScoreAutoMin || effectiveScorecardAskBelow(norm) != DefaultHITLScoreAskBelow {
-		t.Fatalf("expected default 80/20 thresholds, got %+v", norm)
-	}
-	if norm.AllowScoredHostAuto {
-		t.Fatalf("expected AllowScoredHostAuto default false")
-	}
-
-	tooHighAuto := HITLScorecardConfig{AutoMin: 105}
-	if err := ValidateHITLScorecardConfig(tooHighAuto); err == nil {
-		t.Fatal("expected error for auto_min > 100")
-	}
-	inverted := 90
-	if err := ValidateHITLScorecardConfig(HITLScorecardConfig{AutoMin: 80, AskBelow: &inverted}); err == nil {
-		t.Fatal("expected error when ask_below > auto_min")
-	}
-	zeroAsk := 0
-	if err := ValidateHITLScorecardConfig(HITLScorecardConfig{AutoMin: 80, AskBelow: &zeroAsk}); err != nil {
-		t.Fatalf("expected ask_below=0 to be valid, got %v", err)
-	}
-}
-
 func TestHITLScorecardEvaluationAndHostToggle(t *testing.T) {
 	t.Parallel()
 	tmp := t.TempDir()

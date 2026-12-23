@@ -14,6 +14,8 @@ import (
 	"time"
 )
 
+var tmuxStartVerifyDelay = 150 * time.Millisecond
+
 // ErrDirectoryNotFound indicates that Start rejected the directory before launching a session.
 var ErrDirectoryNotFound = errors.New("directory does not exist")
 
@@ -420,7 +422,7 @@ func startTmuxSession(spec Spec, opts StartOpts, directory, harnessBin, self, pa
 		return err
 	}
 	registerTmuxCodexBinding(spec, opts.Name, target+":", directory, opts.ResumeID, pol)
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(tmuxStartVerifyDelay)
 	if !tmuxHasSession(target) {
 		if spec.Name == HarnessCodex {
 			removeCodexBinding(opts.Name)

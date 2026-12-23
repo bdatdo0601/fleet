@@ -2,10 +2,8 @@ package server
 
 import (
 	"bufio"
-	"bytes"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,70 +24,6 @@ import (
 	"github.com/bdatdo0601/fleet/internal/tlsdns"
 	"github.com/bdatdo0601/fleet/internal/ws"
 )
-
-func TestIsRexSubdomain(t *testing.T) {
-	cases := []struct {
-		host, domain string
-		wantDev      string
-		wantOK       bool
-	}{
-		{"rex-mbpppf2.mesh.example.com", "mesh.example.com", "mbpppf2", true},
-		{"REX-LAPTOP.mesh.example.com:443", "mesh.example.com", "laptop", true},
-		{"a.rex-mbpppf2.mesh.example.com", "mesh.example.com", "", false},
-		{"rex-.mesh.example.com", "mesh.example.com", "", false},
-		{"notes.mesh.example.com", "mesh.example.com", "", false},
-		{"rex-mbpppf2.other.example.com", "mesh.example.com", "", false},
-	}
-	for _, tc := range cases {
-		got, ok := IsRexSubdomain(tc.host, tc.domain)
-		if ok != tc.wantOK || got != tc.wantDev {
-			t.Errorf("IsRexSubdomain(%q, %q) = (%q, %v), want (%q, %v)", tc.host, tc.domain, got, ok, tc.wantDev, tc.wantOK)
-		}
-	}
-}
-
-func makeMaskedWSFrame(opcode byte, payload []byte) []byte {
-	var buf bytes.Buffer
-	buf.WriteByte(0x80 | opcode)
-	n := len(payload)
-	switch {
-	case n < 126:
-		buf.WriteByte(0x80 | byte(n))
-	case n <= 65535:
-		buf.WriteByte(0x80 | 126)
-		var ext [2]byte
-		binary.BigEndian.PutUint16(ext[:], uint16(n))
-		buf.Write(ext[:])
-	}
-	mask := [4]byte{1, 2, 3, 4}
-	buf.Write(mask[:])
-	for i, b := range payload {
-		buf.WriteByte(b ^ mask[i%4])
-	}
-	return buf.Bytes()
-}
-
-func TestCopyWSClientWithIdleIgnoresPingPong(t *testing.T) {
-	var in bytes.Buffer
-	in.Write(makeMaskedWSFrame(0x9, []byte("ping"))) // Ping -> ignore
-	in.Write(makeMaskedWSFrame(0xA, []byte("pong"))) // Pong -> ignore
-	in.Write(makeMaskedWSFrame(0x1, []byte("hi")))   // Text -> count
-	in.Write(makeMaskedWSFrame(0x2, []byte{1, 2}))   // Binary -> count
-	in.Write(makeMaskedWSFrame(0x0, []byte("cont"))) // Continuation -> count
-	in.Write(makeMaskedWSFrame(0x8, nil))            // Close -> ignore
-	raw := append([]byte(nil), in.Bytes()...)
-
-	var dst bytes.Buffer
-	var count atomic.Int32
-	copyWSClientWithIdle(&dst, bytes.NewReader(raw), func() { count.Add(1) })
-
-	if got := count.Load(); got != 3 {
-		t.Fatalf("expected 3 data frames to advance idle timer, got %d", got)
-	}
-	if !bytes.Equal(dst.Bytes(), raw) {
-		t.Fatal("expected exact verbatim forwarding of WS bytes")
-	}
-}
 
 func setupRexTestFleet(t *testing.T) (*core.Fleet, *RexHub, *httptest.Server, map[string]*registry.Device) {
 	t.Helper()

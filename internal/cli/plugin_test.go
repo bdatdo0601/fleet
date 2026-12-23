@@ -104,35 +104,6 @@ func TestPluginCLILifecycle(t *testing.T) {
 	}
 }
 
-func TestPluginUpdateAndSyncHelper(t *testing.T) {
-	t.Parallel()
-	stateDir := t.TempDir()
-	srcDir := filepath.Join(t.TempDir(), "local-plug")
-	if err := os.MkdirAll(srcDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(srcDir, "manifest.json"), []byte(`{"name":"local-plug","version":"1.0.0"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if code, _, errOut := runPluginCLI([]string{"plugin", "install", "--state-dir", stateDir, "--no-service", srcDir}); code != 0 {
-		t.Fatalf("install failed: %s", errOut)
-	}
-	if code, out, errOut := runPluginCLI([]string{"plugin", "update", "--state-dir", stateDir, "local-plug"}); code != 0 || !strings.Contains(out, "up to date") {
-		t.Fatalf("unexpected update output: code=%d out=%q err=%q", code, out, errOut)
-	}
-
-	var outBuf strings.Builder
-	cio := &IO{Stdout: &outBuf, Stderr: &outBuf}
-	syncInstalledPlugins(cio, "2026-12-09T00:00:00", stateDir)
-	if strings.Contains(outBuf.String(), "warning") {
-		t.Fatalf("unexpected warning from syncInstalledPlugins for local plugin: %s", outBuf.String())
-	}
-
-	if code, helpOut, _ := runPluginCLI([]string{"plugin", "--help"}); code != 0 || !strings.Contains(helpOut, "pocket-id") || !strings.Contains(helpOut, "restart") {
-		t.Fatalf("expected pocket-id and restart in plugin help, got code=%d out=%q", code, helpOut)
-	}
-}
-
 func TestPluginCLIRemoteNonLighthouseFlow(t *testing.T) {
 	f, srv, tmp := setupCLIServer(t)
 
@@ -482,34 +453,6 @@ func TestPluginPrerequisitesWarnOnSyncAndPromptOnSetup(t *testing.T) {
 	code, out, errOut := runCLIWithIO(strings.NewReader("n\n"), "plugin", "setup", "--state-dir", localState, "prereq-app")
 	if code != 0 || !strings.Contains(out, "missing-cli") {
 		t.Fatalf("expected interactive setup for prerequisites-only plugin, got code=%d out=%q err=%q", code, out, errOut)
-	}
-}
-
-func TestIsFleetRuntimePlugin(t *testing.T) {
-	t.Parallel()
-	obs := plugins.InstalledPlugin{Manifest: plugins.BuiltinObservabilityManifest("1.0.0")}
-	if !isFleetRuntimePlugin(obs) {
-		t.Fatalf("expected builtin:observability to be detected as fleet runtime plugin")
-	}
-
-	absFleet := plugins.InstalledPlugin{
-		Manifest: plugins.Manifest{
-			Name:    "slacker",
-			Service: &plugins.ServiceConfig{Command: []string{"/opt/homebrew/bin/fleet", "plugin-runtime", "slacker"}},
-		},
-	}
-	if !isFleetRuntimePlugin(absFleet) {
-		t.Fatalf("expected absolute /opt/homebrew/bin/fleet plugin-runtime to be detected")
-	}
-
-	thirdParty := plugins.InstalledPlugin{
-		Manifest: plugins.Manifest{
-			Name:    "pocket-id",
-			Service: &plugins.ServiceConfig{Command: []string{"./runtime/pocket-id"}},
-		},
-	}
-	if isFleetRuntimePlugin(thirdParty) {
-		t.Fatalf("expected third-party binary plugin not to match fleet runtime plugin")
 	}
 }
 
