@@ -628,6 +628,9 @@ func buildAlertsGlobalPatch(args map[string]any) map[string]any {
 	if minSec := intArg(args, "async_notify_min_seconds", 0); minSec > 0 {
 		notif["async_notify_min_seconds"] = minSec
 	}
+	if _, has := args["outbox_batch_minutes"]; has {
+		notif["outbox_batch_minutes"] = max(0, min(intArg(args, "outbox_batch_minutes", DefaultOutboxBatchMinutes), MaxOutboxBatchMinutes))
+	}
 	if len(notif) > 0 {
 		patch["notifications"] = notif
 	}

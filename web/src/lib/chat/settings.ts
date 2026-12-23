@@ -118,6 +118,7 @@ function draftDiscordAndSandbox(cfg: AssistantConfig) {
       notify_approvals: n.notify_approvals !== false,
       min_priority: str(n.min_priority, 'normal'),
       async_notify_min_seconds: n.async_notify_min_seconds ?? 30,
+      outbox_batch_minutes: n.outbox_batch_minutes ?? 5,
     },
     discord: {
       enabled: Boolean(d.enabled),
@@ -380,6 +381,7 @@ export function buildSettingsPayload(d: SettingsDraft) {
         ...d.notifications,
         fleet_base_url: baseURL,
         async_notify_min_seconds: posInt(d.notifications.async_notify_min_seconds, 30, 5),
+        outbox_batch_minutes: clampInt(d.notifications.outbox_batch_minutes, 5, 0, 60),
       },
       discord: {
         ...cfg.discord,

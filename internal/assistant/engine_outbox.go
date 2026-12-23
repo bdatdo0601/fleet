@@ -35,6 +35,23 @@ func canDeliverOutboxExternally(cfg Config, item OutboxItem) bool {
 	return cfg.Notifications.Enabled && priorityMeetsMin(item.Priority, cfg.Notifications.MinPriority)
 }
 
+const outboxBatchMaxItems = 10
+
+func isImmediateOutboxItem(item OutboxItem) bool {
+	return strings.EqualFold(strings.TrimSpace(item.Priority), "urgent") ||
+		item.TimeSensitive ||
+		strings.EqualFold(strings.TrimSpace(item.NotifyAction), string(NotifyActionUrgent))
+}
+
+func (e *Engine) isOutboxInFlight(id int64) bool {
+	if id <= 0 {
+		return false
+	}
+	e.outboxMu.Lock()
+	defer e.outboxMu.Unlock()
+	return e.outboxInFlight[id]
+}
+
 func (e *Engine) claimOutboxInFlight(id int64) bool {
 	if id <= 0 {
 		return true
@@ -116,15 +133,51 @@ func (e *Engine) expireOutboxItem(item OutboxItem) {
 		fmt.Sprintf("[OUTBOX] expired #%s (%s): %s", item.ChannelID, cmp.Or(item.Priority, "normal"), headline))
 }
 
-func (e *Engine) dispatchOutboxNotificationAt(ctx context.Context, item OutboxItem, now time.Time) {
+func (e *Engine) evaluateOutboxItemDecision(cfg Config, item OutboxItem, now time.Time) NotificationDecision {
 	var expiresAt time.Time
 	if strings.TrimSpace(item.ExpiresAt) != "" {
 		if exp, ok := parseMessageTime(item.ExpiresAt); ok {
 			expiresAt = exp
-			if !now.Before(expiresAt) {
-				e.expireOutboxItem(item)
-				return
-			}
+		}
+	}
+	prio := strings.ToLower(cmp.Or(strings.TrimSpace(item.Priority), "normal"))
+	pol := effectiveChannelAlertPolicy(cfg.Events.Alerting, item.ChannelID)
+	viewingTarget, activeOther := e.webPresenceState(now, "outbox", item.ChannelID, "")
+	quietNow := inQuietHours(cfg.Events, now)
+
+	return evaluateNotificationFlowchart(NotificationEvalInput{
+		Kind:             NotifyKindOutbox,
+		ChannelID:        item.ChannelID,
+		TriggerSource:    "outbox",
+		Priority:         prio,
+		Actionable:       item.Actionable,
+		TimeSensitive:    item.TimeSensitive,
+		Urgent:           prio == "urgent",
+		FYI:              prio == "low",
+		WebViewingTarget: viewingTarget,
+		WebActiveOther:   activeOther,
+		QuietHours:       quietNow,
+		ChannelPolicy:    pol,
+		Now:              now,
+		ExpiresAt:        expiresAt,
+		BaseReason:       "outbox",
+	})
+}
+
+func (e *Engine) persistOutboxDecisionIfMissing(item OutboxItem, dec NotificationDecision) {
+	if e == nil || e.store == nil || item.NotifyActor != "" {
+		return
+	}
+	actorLabel := formatOutboxActorLabel(ActorTypePolicy, "flowchart")
+	_ = e.store.UpdateOutboxNotifyDecision(item.ID, string(dec.Action), actorLabel, dec.Reason)
+	e.recordNotifyDecisionTrace(nil, nil, "", item.ChannelID, string(dec.Action), ActorTypePolicy, "flowchart", dec.Reason)
+}
+
+func (e *Engine) dispatchOutboxNotificationAt(ctx context.Context, item OutboxItem, now time.Time) {
+	if strings.TrimSpace(item.ExpiresAt) != "" {
+		if exp, ok := parseMessageTime(item.ExpiresAt); ok && !now.Before(exp) {
+			e.expireOutboxItem(item)
+			return
 		}
 	}
 	if !e.claimOutboxInFlight(item.ID) {
@@ -145,43 +198,13 @@ func (e *Engine) dispatchOutboxNotificationAt(ctx context.Context, item OutboxIt
 		return
 	}
 
-	prio := strings.ToLower(cmp.Or(strings.TrimSpace(item.Priority), "normal"))
-	pol := effectiveChannelAlertPolicy(cfg.Events.Alerting, item.ChannelID)
-	viewingTarget, activeOther := e.webPresenceState(now, "outbox", item.ChannelID, "")
-	quietNow := inQuietHours(cfg.Events, now)
-
-	var turnAlert *TurnAlertOverride
-	actorType := ActorTypePolicy
-	actorID := "flowchart"
-
-	dec := evaluateNotificationFlowchart(NotificationEvalInput{
-		Kind:             NotifyKindOutbox,
-		ChannelID:        item.ChannelID,
-		TriggerSource:    "outbox",
-		Priority:         prio,
-		Actionable:       item.Actionable,
-		TimeSensitive:    item.TimeSensitive,
-		Urgent:           prio == "urgent",
-		FYI:              prio == "low",
-		TurnAlert:        turnAlert,
-		WebViewingTarget: viewingTarget,
-		WebActiveOther:   activeOther,
-		QuietHours:       quietNow,
-		ChannelPolicy:    pol,
-		Now:              now,
-		ExpiresAt:        expiresAt,
-		BaseReason:       "outbox",
-	})
-
-	if item.NotifyActor == "" {
-		actorLabel := formatOutboxActorLabel(actorType, actorID)
-		_ = e.store.UpdateOutboxNotifyDecision(item.ID, string(dec.Action), actorLabel, dec.Reason)
-		e.recordNotifyDecisionTrace(nil, nil, "", item.ChannelID, string(dec.Action), actorType, actorID, dec.Reason)
-	}
+	dec := e.evaluateOutboxItemDecision(cfg, item, now)
+	e.persistOutboxDecisionIfMissing(item, dec)
 	e.deliverEvaluatedOutboxNotification(reqCtx, cfg, item, dec, now)
 }
 
-// FlushDeferredOutboxNotifications delivers undelivered outbox notifications once quiet hours end.
+// FlushDeferredOutboxNotifications coalesces and delivers pending outbox notifications once quiet hours end
+// and the batch window elapses (or immediately when an urgent or previously deferred item is waiting).
 func (e *Engine) FlushDeferredOutboxNotifications(ctx context.Context, now time.Time) int {
 	if e == nil || e.store == nil {
 		return 0
@@ -190,28 +213,48 @@ func (e *Engine) FlushDeferredOutboxNotifications(ctx context.Context, now time.
 	if inQuietHours(cfg.Events, now) || !cfg.Notifications.Enabled {
 		return 0
 	}
-	items, err := e.store.ListOutbox(50, true)
+	items, err := e.store.ListOutbox(100, true)
 	if err != nil || len(items) == 0 {
 		return 0
 	}
 	slices.Reverse(items)
 
-	sent := 0
+	ready := e.collectReadyOutboxEntries(cfg, items, now)
+	if len(ready) == 0 || shouldHoldOutboxBatch(cfg.Notifications, ready, now) {
+		return 0
+	}
+	return e.deliverBatchedOutboxNotifications(ctx, cfg, ready, now)
+}
+
+func (e *Engine) shouldDispatchOutboxImmediately(cfg NotificationsConfig, item OutboxItem) bool {
+	return cfg.Enabled &&
+		priorityMeetsMin(item.Priority, cfg.MinPriority) &&
+		(isImmediateOutboxItem(item) || effectiveOutboxBatchWindow(cfg) == 0)
+}
+
+func (e *Engine) publishAndMaybeDispatchOutbox(ctx context.Context, cfg NotificationsConfig, item OutboxItem) {
+	if item.Priority != "low" {
+		e.publishEvent(StreamEvent{Type: "outbox", ChannelID: item.ChannelID, Data: item})
+	}
+	if e.shouldDispatchOutboxImmediately(cfg, item) {
+		e.spawnBG(ctx, 10*time.Second, func(nCtx context.Context) {
+			e.dispatchOutboxNotification(nCtx, item)
+		})
+	}
+}
+
+func (e *Engine) collectReadyOutboxEntries(cfg Config, items []OutboxItem, now time.Time) []outboxBatchEntry {
+	ready := make([]outboxBatchEntry, 0, len(items))
 	for _, item := range items {
-		if strings.TrimSpace(item.ExpiresAt) != "" {
-			if exp, ok := parseMessageTime(item.ExpiresAt); ok && !now.Before(exp) {
-				e.expireOutboxItem(item)
-				continue
-			}
-		}
-		if createdAt, ok := parseMessageTime(item.CreatedAt); ok && now.Sub(createdAt) > 24*time.Hour {
-			e.expireOutboxItem(item)
+		if e.isOutboxInFlight(item.ID) || e.shouldSkipExpiredOutbox(item, now) {
 			continue
 		}
-		if sent >= 10 {
-			break
-		}
-		if !canDeliverOutboxExternally(cfg, item) {
+		if e.IsOutboxRead(item.ID) ||
+			!canDeliverOutboxExternally(cfg, item) ||
+			item.NotifyAction == string(NotifyActionDrop) ||
+			item.NotifyAction == string(NotifyActionSilent) {
+			e.warnErr("mark filtered outbox delivered failed", e.store.MarkOutboxDelivered(item.ID), "outbox_id", item.ID)
+			e.clearOutboxTracking(item.ID)
 			continue
 		}
 		e.outboxMu.Lock()
@@ -220,10 +263,76 @@ func (e *Engine) FlushDeferredOutboxNotifications(ctx context.Context, now time.
 		if !retryAfter.IsZero() && now.Before(retryAfter) {
 			continue
 		}
-		e.dispatchOutboxNotificationAt(ctx, item, now)
-		sent++
+		if entry, ok := e.classifyPendingOutboxItem(cfg, item, now); ok {
+			ready = append(ready, entry)
+		}
 	}
-	return sent
+	return ready
+}
+
+func (e *Engine) classifyPendingOutboxItem(cfg Config, item OutboxItem, now time.Time) (outboxBatchEntry, bool) {
+	dec := e.evaluateOutboxItemDecision(cfg, item, now)
+	switch dec.Action {
+	case NotifyActionDrop:
+		e.persistOutboxDecisionIfMissing(item, dec)
+		if dec.Expired {
+			e.expireOutboxItem(item)
+		} else {
+			e.warnErr("mark dropped outbox delivered failed", e.store.MarkOutboxDelivered(item.ID), "outbox_id", item.ID)
+			e.clearOutboxTracking(item.ID)
+		}
+		return outboxBatchEntry{}, false
+	case NotifyActionSilent:
+		e.persistOutboxDecisionIfMissing(item, dec)
+		e.warnErr("mark silent outbox delivered failed", e.store.MarkOutboxDelivered(item.ID), "outbox_id", item.ID)
+		e.clearOutboxTracking(item.ID)
+		return outboxBatchEntry{}, false
+	case NotifyActionDefer:
+		e.persistOutboxDecisionIfMissing(item, dec)
+		e.logOutboxDeferredOnce(item)
+		return outboxBatchEntry{}, false
+	default:
+		return outboxBatchEntry{
+			item:        item,
+			dec:         dec,
+			wasDeferred: item.NotifyAction == string(NotifyActionDefer),
+		}, true
+	}
+}
+
+func (e *Engine) shouldSkipExpiredOutbox(item OutboxItem, now time.Time) bool {
+	if strings.TrimSpace(item.ExpiresAt) != "" {
+		if exp, ok := parseMessageTime(item.ExpiresAt); ok && !now.Before(exp) {
+			e.expireOutboxItem(item)
+			return true
+		}
+	}
+	if createdAt, ok := parseMessageTime(item.CreatedAt); ok && now.Sub(createdAt) > 24*time.Hour {
+		e.expireOutboxItem(item)
+		return true
+	}
+	return false
+}
+
+func shouldHoldOutboxBatch(cfg NotificationsConfig, ready []outboxBatchEntry, now time.Time) bool {
+	batchWindow := effectiveOutboxBatchWindow(cfg)
+	if batchWindow <= 0 || len(ready) >= outboxBatchMaxItems {
+		return false
+	}
+	var oldest time.Time
+	for _, entry := range ready {
+		if isImmediateOutboxItem(entry.item) || entry.dec.Action == NotifyActionUrgent || entry.wasDeferred {
+			return false
+		}
+		if createdAt, ok := parseMessageTime(entry.item.CreatedAt); ok && (oldest.IsZero() || createdAt.Before(oldest)) {
+			oldest = createdAt
+		}
+	}
+	if oldest.IsZero() {
+		return false
+	}
+	age := now.Sub(oldest)
+	return age >= 0 && age < batchWindow
 }
 
 // TestNotification sends a synthetic Web Push notification to all subscribed browsers.

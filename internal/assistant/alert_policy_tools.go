@@ -262,6 +262,7 @@ func (e *Engine) buildAlertsSnapshotResponse(chID string) map[string]any {
 			"min_priority":             cfg.Notifications.MinPriority,
 			"notify_approvals":         cfg.Notifications.NotifyApprovals == nil || *cfg.Notifications.NotifyApprovals,
 			"async_notify_min_seconds": cfg.Notifications.AsyncNotifyMinSeconds,
+			"outbox_batch_minutes":     int(effectiveOutboxBatchWindow(cfg.Notifications) / time.Minute),
 		},
 	}
 	if cleanCh := strings.TrimSpace(chID); cleanCh != "" {

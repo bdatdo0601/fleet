@@ -244,6 +244,9 @@ func buildVAPIDAuthHeader(endpoint, subject, pubB64, privB64 string, now time.Ti
 }
 
 func webPushTag(n Notification) string {
+	if tag := strings.TrimSpace(n.Tag); tag != "" {
+		return tag
+	}
 	if id := strings.TrimSpace(n.ApprovalID); id != "" {
 		return "approval:" + id
 	}

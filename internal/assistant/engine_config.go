@@ -43,7 +43,7 @@ func (e *Engine) Status() map[string]any {
 
 func isZeroNotificationsConfig(n NotificationsConfig) bool {
 	return n.NotifyApprovals == nil && !n.Enabled && n.FleetBaseURL == "" &&
-		n.MinPriority == "" && n.AsyncNotifyMinSeconds == 0
+		n.MinPriority == "" && n.AsyncNotifyMinSeconds == 0 && n.OutboxBatchMinutes == nil
 }
 
 func isZeroDiscordConfig(d DiscordConfig) bool {
