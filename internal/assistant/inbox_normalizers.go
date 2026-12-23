@@ -173,6 +173,8 @@ func normalizeGenericWebhook(rawBody []byte, headers map[string]string, defaultC
 		delete(payload, "origin_plugin")
 		delete(payload, "stream_source")
 		delete(payload, "pull_plugin")
+		delete(payload, "conversation")
+		delete(payload, "origin_trusted")
 	} else {
 		payload = compactGenericPayload(body)
 	}

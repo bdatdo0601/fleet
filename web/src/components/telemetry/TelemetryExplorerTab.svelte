@@ -20,30 +20,51 @@
   let target = $state<ExplorerTarget>('metrics');
   let frameVersion = $state(0);
 
-  function selectIframeBase(external: string | undefined, proxy: string | undefined) {
-    const ext = (external || '').trim();
-    const proxied = (proxy || '').trim();
+  function sanitizeExternalUrl(raw: string | undefined) {
+    const trimmed = (raw || '').trim();
 
-    if (ext.startsWith('https://')) {
-      try {
-        const parsed = new URL(ext);
-
-        if (typeof window === 'undefined' || parsed.origin !== window.location.origin) {
-          return ext;
-        }
-      } catch {
-        return proxied;
-      }
+    if (!trimmed) {
+      return '';
     }
 
-    return proxied;
+    try {
+      const parsed = new URL(trimmed);
+
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return '';
+      }
+
+      return parsed.toString();
+    } catch {
+      return '';
+    }
+  }
+
+  function selectIframeBase(external: string | undefined) {
+    const ext = sanitizeExternalUrl(external);
+
+    if (!ext.startsWith('https://')) {
+      return '';
+    }
+
+    try {
+      const parsed = new URL(ext);
+
+      if (typeof window === 'undefined' || parsed.origin !== window.location.origin) {
+        return ext;
+      }
+    } catch {
+      return '';
+    }
+
+    return '';
   }
 
   const iframeUrl = $derived.by(() => {
     const base =
       target === 'logs'
-        ? selectIframeBase(status.vlui_external_url, status.vlui_url)
-        : selectIframeBase(status.vmui_external_url, status.vmui_url);
+        ? selectIframeBase(status.vlui_external_url)
+        : selectIframeBase(status.vmui_external_url);
 
     if (!base) {
       return '';
@@ -60,8 +81,8 @@
 
   const externalUrl = $derived(
     target === 'logs'
-      ? status.vlui_external_url || status.vlui_url || ''
-      : status.vmui_external_url || status.vmui_url || ''
+      ? sanitizeExternalUrl(status.vlui_external_url)
+      : sanitizeExternalUrl(status.vmui_external_url)
   );
 
   const targetDown = $derived(
@@ -125,8 +146,8 @@
     />
   {:else if !iframeUrl}
     <EmptyState
-      title="Explorer URL Missing"
-      description="The backend did not advertise an embedded VMUI endpoint."
+      title="Isolated Subdomain Required"
+      description="Inline VMUI embedding requires cross-origin HTTPS subdomain routing (observability.<domain>) to keep the Fleet Console origin isolated. Use Open in New Tab if a local endpoint is available."
     />
   {:else}
     {#key `${target}-${frameVersion}`}

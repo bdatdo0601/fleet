@@ -244,7 +244,7 @@ func (h *RexHub) HandleRexHost(w http.ResponseWriter, r *http.Request, peerIP, t
 func (h *RexHub) proxyRexHTTP(w http.ResponseWriter, r *http.Request, stream net.Conn) {
 	outReq := r.Clone(r.Context())
 	outReq.Header = r.Header.Clone()
-	outReq.Header.Del("Authorization")
+	stripHubProxyHeaders(outReq.Header)
 	outReq.Close = true
 	if err := outReq.Write(stream); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "upstream write failed"})
@@ -273,7 +273,7 @@ func (h *RexHub) proxyRexWebSocket(w http.ResponseWriter, r *http.Request, lease
 	}
 	outReq := r.Clone(r.Context())
 	outReq.Header = r.Header.Clone()
-	outReq.Header.Del("Authorization")
+	stripHubProxyHeaders(outReq.Header)
 	if err := outReq.Write(stream); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "upstream upgrade write failed"})
 		return

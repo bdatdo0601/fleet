@@ -180,6 +180,9 @@ func runShellProbe(ctx context.Context, shell string, args, env []string) (strin
 
 // LoginShellPath resolves the PATH initialized by the user's login shell startup files.
 func LoginShellPath(ctx context.Context, shell, home, username string) (string, error) {
+	if os.Geteuid() == 0 {
+		return RootPathEnv, nil
+	}
 	if home == "" {
 		home, _ = os.UserHomeDir()
 		if home == "" {

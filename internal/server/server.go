@@ -160,7 +160,43 @@ func hasEdgeProxyHeaders(r *http.Request) bool {
 		len(r.Header.Values("X-Forwarded-Proto")) > 0
 }
 
+func stripHubProxyHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	h.Del(tlsdns.HeaderEdgeToken)
+	h.Del(tlsdns.HeaderClientIP)
+	h.Del(adminTokenHeader)
+	h.Del(auth.HeaderCLISession)
+	h.Del("Cookie")
+	h.Del("Authorization")
+	h.Del("X-Forwarded-Proto")
+	h.Del("X-Forwarded-For")
+	h.Del("X-Forwarded-Host")
+	h.Del("X-Real-IP")
+	h.Del(headerAssistantSocketToken)
+	h.Del(headerCallerName)
+	h.Del(headerCallerGroup)
+	h.Del(headerCallerKind)
+	h.Del(headerCallerProfile)
+	h.Del(headerCallerTags)
+	auth.StripIdentityHeaders(h)
+}
+
+type resolvedPeerInfo struct {
+	peerIP  string
+	isLocal bool
+	viaEdge bool
+}
+
+type peerInfoContextKey struct{}
+
 func resolvePeerIP(r *http.Request, edgeToken string, strictLoopback ...bool) (peerIP string, isLocal, viaEdge bool, err error) {
+	if r != nil {
+		if info, ok := r.Context().Value(peerInfoContextKey{}).(resolvedPeerInfo); ok {
+			return info.peerIP, info.isLocal, info.viaEdge, nil
+		}
+	}
 	strict := len(strictLoopback) > 0 && strictLoopback[0]
 	raw := clientIP(r.RemoteAddr)
 	addr, err := netip.ParseAddr(raw)
@@ -183,6 +219,7 @@ func resolvePeerIP(r *http.Request, edgeToken string, strictLoopback ...bool) (p
 	if len(gotTok) != len(edgeToken) || subtle.ConstantTimeCompare([]byte(gotTok), []byte(edgeToken)) != 1 {
 		return "", false, false, &core.FleetError{Msg: "invalid edge proxy token", Status: http.StatusForbidden}
 	}
+	r.Header.Del(tlsdns.HeaderEdgeToken)
 	fwd := strings.TrimSpace(r.Header.Get(tlsdns.HeaderClientIP))
 	fwdAddr, fErr := netip.ParseAddr(fwd)
 	if fErr != nil || !fwdAddr.IsValid() {
@@ -294,6 +331,11 @@ func makeAuthRoute(fleet *core.Fleet, quiet bool, logW io.Writer) func(bool, fun
 				handleError(w, r, err, quiet)
 				return
 			}
+			r = r.WithContext(context.WithValue(r.Context(), peerInfoContextKey{}, resolvedPeerInfo{
+				peerIP:  peerIP,
+				isLocal: isLocal,
+				viaEdge: viaEdge,
+			}))
 			logEdgeAwareRequest(logW, r, fleet, peerIP, quiet)
 			caller, err := fleet.Identify(peerIP)
 			if err != nil {
@@ -404,6 +446,39 @@ func applyHandlerExtra(parsed *handlerExtras, x any) {
 
 // NewHandler returns the HTTP handler for the lighthouse API.
 // Watchdogs, *tlsdns.Manager, *AssistantBridge, and NodeBundleFunc may be passed via extras.
+func wireRexRevocation(fleet *core.Fleet, rexHub *RexHub) {
+	prevRevoked := fleet.OnDeviceRevoked
+	fleet.OnDeviceRevoked = func(name string, epoch uint64) {
+		if prevRevoked != nil {
+			prevRevoked(name, epoch)
+		}
+		rexHub.RecordDeviceRevoked(name)
+	}
+}
+
+func serveRexOrMux(w http.ResponseWriter, r *http.Request, fleet *core.Fleet, rexHub *RexHub, mux *http.ServeMux, quiet bool) {
+	dom := detectFleetDomain(fleet)
+	if target, ok := IsRexSubdomain(r.Host, dom); ok {
+		peerIP, _, _, err := resolvePeerIP(r, fleet.EdgeToken, fleet.StrictLoopbackEdgeTokenEnabled())
+		if err != nil {
+			handleError(w, r, err, quiet)
+			return
+		}
+		caller, idErr := fleet.Identify(peerIP)
+		if idErr != nil {
+			handleError(w, r, idErr, quiet)
+			return
+		}
+		if caller == nil {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "not a member of this fleet"})
+			return
+		}
+		rexHub.HandleRexHost(w, r, peerIP, target)
+		return
+	}
+	mux.ServeHTTP(w, r)
+}
+
 func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	cfg := parseHandlerExtras(extras)
 	watchdog := cfg.watchdog
@@ -477,6 +552,7 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 	if rexHub == nil {
 		rexHub = NewRexHub(fleet)
 	}
+	wireRexRevocation(fleet, rexHub)
 	registerNodeWSRoute(mux, fleet, bundleFn, route, wsWG, rexHub)
 	RegisterRexRoutes(mux, fleet, rexHub, route)
 	registerSessionRoutes(mux, fleet, bridge, cfg.toolPlane, route)
@@ -505,17 +581,7 @@ func NewHandler(fleet *core.Fleet, quiet bool, extras ...any) http.Handler {
 		return nil
 	}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		dom := detectFleetDomain(fleet)
-		if target, ok := IsRexSubdomain(r.Host, dom); ok {
-			peerIP, _, _, err := resolvePeerIP(r, fleet.EdgeToken, fleet.StrictLoopbackEdgeTokenEnabled())
-			if err != nil {
-				handleError(w, r, err, quiet)
-				return
-			}
-			rexHub.HandleRexHost(w, r, peerIP, target)
-			return
-		}
-		mux.ServeHTTP(w, r)
+		serveRexOrMux(w, r, fleet, rexHub, mux, quiet)
 	})
 }
 

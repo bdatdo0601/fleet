@@ -427,6 +427,10 @@ func newHTTPSProxyWithTracker(upstreamURL, stateDir string, tracker *edgeConnTra
 	proxy := buildEdgeReverseProxy(target)
 
 	rawHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hasDotDotSegment(r.URL.Path) || hasDotDotSegment(r.URL.RawPath) {
+			http.Error(w, "invalid path", http.StatusBadRequest)
+			return
+		}
 		info, ok := authorizeEdgeRequest(w, r, target, loadToken, loadPlugins, authLoader, explicitProvider, fallbackProvider, tracker)
 		if !ok {
 			return

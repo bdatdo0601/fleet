@@ -121,3 +121,31 @@ func TestParseSystemctlMainPID(t *testing.T) {
 		t.Fatalf("parseSystemctlMainPID(invalid) = %d, want 0", got)
 	}
 }
+
+func TestSystemdSecurityValidationAndQuoting(t *testing.T) {
+	if _, err := BuildSystemdServiceUnit(DaemonOpts{
+		Label: "bad$(id)",
+		Args:  []string{"/usr/bin/true"},
+	}); err == nil {
+		t.Fatal("expected invalid systemd label rejected")
+	}
+	if _, err := BuildSystemdServiceUnit(DaemonOpts{
+		Label: "fleet-ok",
+		Args:  []string{"/usr/bin/true", "a\nExecStartPre=/bin/evil"},
+	}); err == nil {
+		t.Fatal("expected newline in ExecStart arg rejected")
+	}
+	if _, err := BuildSystemdUserUnit(AgentOpts{
+		Label:   "fleet-ok",
+		Args:    []string{"/usr/bin/true"},
+		PathEnv: "/usr/bin\nExecStartPre=/bin/evil",
+	}); err == nil {
+		t.Fatal("expected newline in PathEnv rejected")
+	}
+	if got := systemdQuoteArg("foo%i"); got != "foo%%i" {
+		t.Fatalf("expected %% escaped as %%%% in systemdQuoteArg, got %q", got)
+	}
+	if err := reloadSystemdDaemonDetached("bad;id", true, false, false); err == nil {
+		t.Fatal("expected invalid label rejected in reloadSystemdDaemonDetached")
+	}
+}

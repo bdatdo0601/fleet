@@ -288,6 +288,7 @@ describe('service worker cache versioning and fetch routing', () => {
       'https://fleet.test/_fleet/auth/login',
       'https://fleet.test/_fleet/auth/callback?code=abc&state=xyz',
       'https://fleet.test/_fleet/auth/status',
+      'https://fleet.test/auth/cli-approve',
       'https://fleet.test/assistant-widget',
       'https://fleet.test/assistant-widget/frame',
     ]) {
@@ -312,5 +313,50 @@ describe('service worker cache versioning and fetch routing', () => {
     expect(currentStore?.has('/index.html') ?? false).toBe(false);
     expect(currentStore?.has('/some-dynamic-page') ?? false).toBe(false);
     expect(currentStore?.has('/manifest.webmanifest') ?? false).toBe(false);
+  });
+
+  it('does not cache redirected or text/html responses for immutable assets', async () => {
+    const manifest: ManifestEntry[] = [
+      { url: 'assets/app-abc12345.js', revision: '1' },
+      { url: 'assets/vendor-def67890.js', revision: '1' },
+    ];
+
+    const currentCache = deriveSwCacheName(manifest);
+
+    const { storage, stores } = createMockCacheStorage();
+    Object.defineProperty(globalThis, 'caches', { value: storage, configurable: true });
+
+    testServer.use(
+      http.get(
+        'https://fleet.test/assets/app-abc12345.js',
+        () =>
+          new HttpResponse('<html>login</html>', {
+            status: 200,
+            headers: { 'Content-Type': 'text/html; charset=utf-8' },
+          })
+      ),
+      http.get(
+        'https://fleet.test/assets/vendor-def67890.js',
+        () =>
+          new HttpResponse('console.log(1)', {
+            status: 200,
+            headers: { 'Content-Type': 'application/javascript', 'Cache-Control': 'no-store' },
+          })
+      )
+    );
+
+    const sw = createSwHandlers(manifest, 'https://fleet.test');
+
+    const htmlEv = makeFetchHarness('https://fleet.test/assets/app-abc12345.js');
+    sw.onFetch(htmlEv.event);
+    await htmlEv.getResponse();
+
+    const noStoreEv = makeFetchHarness('https://fleet.test/assets/vendor-def67890.js');
+    sw.onFetch(noStoreEv.event);
+    await noStoreEv.getResponse();
+
+    const store = stores.get(currentCache);
+    expect(store?.has('/assets/app-abc12345.js') ?? false).toBe(false);
+    expect(store?.has('/assets/vendor-def67890.js') ?? false).toBe(false);
   });
 });

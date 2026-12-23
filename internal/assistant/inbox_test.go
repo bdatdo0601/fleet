@@ -637,7 +637,7 @@ func TestPluginPullItemsEnvelopeAndAliases(t *testing.T) {
 		t.Fatalf("expected 1 normalized event, got %+v", deps.events)
 	}
 	ev := deps.events[0]
-	if ev.Type != "bluesky.post" || ev.Source != "bluesky" || ev.Summary != "Full post body" || ev.DedupeKey != "gen:at://did:plc:1/post/1" {
+	if ev.Type != "bluesky.post" || ev.Source != "pull:bluesky" || ev.Summary != "Full post body" || ev.DedupeKey != "gen:at://did:plc:1/post/1" {
 		t.Fatalf("unexpected pulled event fields: %+v", ev)
 	}
 }

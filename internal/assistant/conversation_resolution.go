@@ -107,12 +107,23 @@ func (e *Engine) applyConversationSystem1Decision(
 	}
 }
 
+func (e *Engine) hasVerifiedConversationSource(ev events.Event, conv conversationPayload) bool {
+	if strings.TrimSpace(strVal(ev.Payload["origin_plugin"])) == "" ||
+		strings.TrimSpace(strVal(ev.Payload["stream_source"])) == "" {
+		return false
+	}
+	return e.pluginConversationReadTool(conv.Provider) != ""
+}
+
 func (e *Engine) reconcileConversationTopicOnEvent(ctx context.Context, ev events.Event) {
 	if e == nil || e.store == nil || ev.Type == "conversation.reconcile_ambiguous" {
 		return
 	}
 	conv, ok := extractConversationPayload(ev)
 	if !ok || conv.ChannelID == "" || conv.IsDelegation || conv.Unmapped || conv.Signal == "reconcile_ambiguous" {
+		return
+	}
+	if !e.hasVerifiedConversationSource(ev, conv) {
 		return
 	}
 	matches, err := e.store.FindOngoingTopicsByConversation(conv.Provider, conv.Account, conv.ChannelID, conv.ThreadID, conv.RootID)
@@ -318,7 +329,7 @@ func (e *Engine) emitConversationReconcileAmbiguityEvent(
 	if !last.IsZero() && now.Sub(last) < convAmbiguityEscalationCooldown {
 		return
 	}
-	readTool := cmp.Or(binding.ReadTool, e.pluginConversationReadTool(binding.Provider))
+	readTool := e.pluginConversationReadTool(binding.Provider)
 	prompt, latestTS := buildConversationAmbiguityPrompt(top, binding, ev, snap, decision, pAmbig, topProb, readTool)
 	trusted, trustSrc := e.evaluateEventTrustWithSource(ev)
 	provLabel := cmp.Or(binding.Provider, "external")
@@ -375,7 +386,7 @@ func (e *Engine) enqueueConversationAmbiguityEscalation(
 	if !last.IsZero() && now.Sub(last) < convAmbiguityEscalationCooldown {
 		return
 	}
-	readTool := cmp.Or(binding.ReadTool, e.pluginConversationReadTool(binding.Provider))
+	readTool := e.pluginConversationReadTool(binding.Provider)
 	prompt, latestTS := buildConversationAmbiguityPrompt(top, binding, ev, snap, decision, pAmbig, topProb, readTool)
 	dedupeKey := fmt.Sprintf("convambig:%s:%s", top.ID, cmp.Or(latestTS, fmt.Sprint(ev.ID)))
 

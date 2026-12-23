@@ -23,23 +23,52 @@ func systemdServiceName(label string) string { return label + ".service" }
 func systemdTimerName(label string) string   { return label + ".timer" }
 func systemdPathName(label string) string    { return label + ".path" }
 
+func isValidSystemdLabelChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		c == '.' || c == '_' || c == '@' || c == '-'
+}
+
+func validateSystemdLabel(label string) error {
+	if label == "" {
+		return fmt.Errorf("systemd label is required")
+	}
+	for i := range len(label) {
+		if !isValidSystemdLabelChar(label[i]) {
+			return fmt.Errorf("invalid systemd label %q", label)
+		}
+	}
+	return nil
+}
+
+func rejectSystemdNewlines(field, val string) error {
+	if strings.ContainsAny(val, "\r\n") {
+		return fmt.Errorf("invalid newline in systemd %s", field)
+	}
+	return nil
+}
+
+func stripSystemdNewlines(s string) string {
+	return strings.NewReplacer("\r", "", "\n", "").Replace(s)
+}
+
 func systemdQuoteArg(s string) string {
 	if s == "" {
 		return `""`
 	}
+	escaped := strings.ReplaceAll(s, "%", "%%")
 	needsQuote := false
-	for i := range len(s) {
-		c := s[i]
+	for i := range len(escaped) {
+		c := escaped[i]
 		if c <= ' ' || c == '"' || c == '\'' || c == '\\' || c == '$' {
 			needsQuote = true
 			break
 		}
 	}
 	if !needsQuote {
-		return s
+		return escaped
 	}
 	repl := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `$$`)
-	return `"` + repl.Replace(s) + `"`
+	return `"` + repl.Replace(escaped) + `"`
 }
 
 func systemdJoinArgs(args []string) string {
@@ -74,8 +103,21 @@ func BuildSystemdServiceUnit(opts DaemonOpts) (string, error) {
 	if strings.TrimSpace(opts.Label) == "" {
 		return "", fmt.Errorf("systemd service label is required")
 	}
+	if err := validateSystemdLabel(opts.Label); err != nil {
+		return "", err
+	}
 	if len(opts.Args) == 0 {
 		return "", fmt.Errorf("systemd service args are required")
+	}
+	for _, a := range opts.Args {
+		if err := rejectSystemdNewlines("ExecStart arg", a); err != nil {
+			return "", err
+		}
+	}
+	for field, val := range map[string]string{"User": opts.User, "WorkingDirectory": opts.WorkDir, "LogPath": opts.LogPath} {
+		if err := rejectSystemdNewlines(field, val); err != nil {
+			return "", err
+		}
 	}
 	env := map[string]string{
 		"PATH": paths.RootPathEnv,
@@ -126,13 +168,14 @@ func BuildSystemdServiceUnit(opts DaemonOpts) (string, error) {
 
 // BuildSystemdTimerUnit renders a systemd .timer unit file for periodic daemon runs.
 func BuildSystemdTimerUnit(opts DaemonOpts) string {
+	label := stripSystemdNewlines(opts.Label)
 	var b strings.Builder
 	b.WriteString("[Unit]\n")
-	fmt.Fprintf(&b, "Description=Fleet timer (%s)\n\n", opts.Label)
+	fmt.Fprintf(&b, "Description=Fleet timer (%s)\n\n", label)
 	b.WriteString("[Timer]\n")
 	b.WriteString("OnBootSec=15s\n")
 	fmt.Fprintf(&b, "OnUnitActiveSec=%ds\n", max(opts.Interval, 1))
-	fmt.Fprintf(&b, "Unit=%s\n\n", systemdServiceName(opts.Label))
+	fmt.Fprintf(&b, "Unit=%s\n\n", systemdServiceName(label))
 	b.WriteString("[Install]\n")
 	b.WriteString("WantedBy=timers.target\n")
 	return b.String()
@@ -140,16 +183,17 @@ func BuildSystemdTimerUnit(opts DaemonOpts) string {
 
 // BuildSystemdPathUnit renders a systemd .path unit file watching opts.WatchPaths.
 func BuildSystemdPathUnit(opts DaemonOpts) string {
+	label := stripSystemdNewlines(opts.Label)
 	var b strings.Builder
 	b.WriteString("[Unit]\n")
-	fmt.Fprintf(&b, "Description=Fleet path watcher (%s)\n\n", opts.Label)
+	fmt.Fprintf(&b, "Description=Fleet path watcher (%s)\n\n", label)
 	b.WriteString("[Path]\n")
 	for _, wp := range opts.WatchPaths {
-		if strings.TrimSpace(wp) != "" {
-			fmt.Fprintf(&b, "PathModified=%s\n", wp)
+		if clean := stripSystemdNewlines(wp); strings.TrimSpace(clean) != "" {
+			fmt.Fprintf(&b, "PathModified=%s\n", clean)
 		}
 	}
-	fmt.Fprintf(&b, "Unit=%s\n\n", systemdServiceName(opts.Label))
+	fmt.Fprintf(&b, "Unit=%s\n\n", systemdServiceName(label))
 	b.WriteString("[Install]\n")
 	b.WriteString("WantedBy=multi-user.target\n")
 	return b.String()
@@ -160,8 +204,27 @@ func BuildSystemdUserUnit(opts AgentOpts) (string, error) {
 	if strings.TrimSpace(opts.Label) == "" {
 		return "", fmt.Errorf("systemd user unit label is required")
 	}
+	if err := validateSystemdLabel(opts.Label); err != nil {
+		return "", err
+	}
 	if len(opts.Args) == 0 {
 		return "", fmt.Errorf("systemd user unit args are required")
+	}
+	for _, a := range opts.Args {
+		if err := rejectSystemdNewlines("ExecStart arg", a); err != nil {
+			return "", err
+		}
+	}
+	for field, val := range map[string]string{
+		"WorkingDirectory": opts.WorkDir,
+		"LogPath":          opts.LogPath,
+		"PathEnv":          opts.PathEnv,
+		"ExtraPath":        opts.ExtraPath,
+		"Shell":            opts.Shell,
+	} {
+		if err := rejectSystemdNewlines(field, val); err != nil {
+			return "", err
+		}
 	}
 	home := resolveCurrentHome()
 	if home == "" {
@@ -304,6 +367,11 @@ func writeSystemdUnits(opts DaemonOpts) (bool, error) {
 
 	pathUnitPath := filepath.Join(SystemdSystemDir, systemdPathName(opts.Label))
 	if len(opts.WatchPaths) > 0 {
+		for _, wp := range opts.WatchPaths {
+			if err := rejectSystemdNewlines("WatchPaths", wp); err != nil {
+				return false, err
+			}
+		}
 		c, err = WriteRootFile(pathUnitPath, BuildSystemdPathUnit(opts), 0o644)
 		if err != nil {
 			return false, err
@@ -358,28 +426,40 @@ func activateSystemdUnits(label string, keepAlive, hasTimer, hasPath bool) error
 }
 
 func reloadSystemdDaemonDetached(label string, keepAlive, hasTimer, hasPath bool) error {
-	var cmds strings.Builder
-	cmds.WriteString("sleep 1\nsystemctl daemon-reload\n")
+	if err := validateSystemdLabel(label); err != nil {
+		return err
+	}
+	var script strings.Builder
+	script.WriteString("sleep 1\nsystemctl daemon-reload\n")
+	posArgs := []string{"_"}
+	addUnit := func(enableNow bool, unit string) {
+		posArgs = append(posArgs, unit)
+		idx := len(posArgs) - 1
+		if enableNow {
+			fmt.Fprintf(&script, "systemctl enable --now \"$%d\" >/dev/null 2>&1 || true\n", idx)
+		} else {
+			fmt.Fprintf(&script, "systemctl enable \"$%d\" >/dev/null 2>&1 || true\n", idx)
+		}
+		fmt.Fprintf(&script, "systemctl restart \"$%d\" >/dev/null 2>&1 || true\n", idx)
+	}
 	if hasTimer {
-		t := systemdTimerName(label)
-		fmt.Fprintf(&cmds, "systemctl enable --now %q >/dev/null 2>&1 || true\nsystemctl restart %q >/dev/null 2>&1 || true\n", t, t)
+		addUnit(true, systemdTimerName(label))
 	}
 	if hasPath {
-		p := systemdPathName(label)
-		fmt.Fprintf(&cmds, "systemctl enable --now %q >/dev/null 2>&1 || true\nsystemctl restart %q >/dev/null 2>&1 || true\n", p, p)
+		addUnit(true, systemdPathName(label))
 	}
 	if keepAlive || (!hasTimer && !hasPath) {
-		s := systemdServiceName(label)
-		fmt.Fprintf(&cmds, "systemctl enable %q >/dev/null 2>&1 || true\nsystemctl restart %q >/dev/null 2>&1 || true\n", s, s)
+		addUnit(false, systemdServiceName(label))
 	}
+	shArgs := append([]string{"-c", script.String()}, posArgs...)
 	var name string
 	var args []string
 	if IsRoot() {
 		name = "sh"
-		args = []string{"-c", cmds.String()}
+		args = shArgs
 	} else {
 		name = "sudo"
-		args = []string{"sh", "-c", cmds.String()}
+		args = append([]string{"sh"}, shArgs...)
 	}
 	cmd := exec.Command(name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}

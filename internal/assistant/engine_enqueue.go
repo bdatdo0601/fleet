@@ -298,6 +298,9 @@ func (e *Engine) enqueueMessageWithContext(ctx context.Context, channelID, conte
 		return Message{}, InboxEvent{}, false, err
 	}
 
+	if opts.WidgetAction != nil && containsAutoApproveSlashDirective(content) {
+		return Message{}, InboxEvent{}, false, newErr("widget actions cannot invoke auto-approve directives", http.StatusForbidden)
+	}
 	if err := e.applyWidgetActionOnEnqueue(ctx, &opts, source); err != nil {
 		return Message{}, InboxEvent{}, false, err
 	}

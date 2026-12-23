@@ -570,8 +570,36 @@ jobs:
           path: ${{ runner.temp }}/gocache-build
           key: gocache-build-${{ runner.os }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ steps.cache-meta.outputs.week }}
 
-  # Builds and tests the release artifacts without signing secrets or write permissions.
+  # Builds and tests embedded web assets separately so release Go builds never execute npm/vite/vitest.
+  release-web-build:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Build and test embedded web assets
+        env:
+          NPM_CI_FLAGS: --ignore-scripts
+        run: |
+          set -euo pipefail
+          make web-build
+          make web-test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-dist
+          path: internal/server/web/dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Builds and tests the release artifacts without signing secrets, write permissions, or npm execution.
   release-build:
+    needs: [release-web-build]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.FLEET_RELEASE_TRUST_JSON != ''
     runs-on: ubuntu-latest
     permissions:
@@ -583,6 +611,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: internal/server/web/dist
       - name: Write release trust anchor
         env:
           FLEET_RELEASE_TRUST_JSON: ${{ vars.FLEET_RELEASE_TRUST_JSON }}
@@ -593,9 +625,6 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
       - name: Install test dependencies
         run: |
           set -euo pipefail
@@ -606,16 +635,11 @@ jobs:
             https://github.com/slackhq/nebula/releases/download/v1.12.0/nebula-linux-amd64.tar.gz
           echo "44bf6ae565cf7e5391ca49e8c5f9e3b825755c385eacf79a1f0d28a0b7d3fe51  /tmp/nebula.tar.gz" | sha256sum -c -
           tar -xzf /tmp/nebula.tar.gz -C "$TOOL_BIN" nebula nebula-cert
-      - name: Build embedded web assets
-        env:
-          NPM_CI_FLAGS: --ignore-scripts
-        run: make web-build
-      - name: Run tests
+      - name: Run Go tests
         run: |
           set -euo pipefail
           go test -race -count=1 -timeout 600s ./...
           (cd mobile/nebulanet && go test -race -count=1 -timeout 300s ./...)
-          make web-test
       - name: Cross-compile release binaries
         run: |
           set -euo pipefail
@@ -722,6 +746,7 @@ jobs:
 
   # Builds public prebuilt binaries with OTA disabled by default (empty internal/release/trust.json).
   public-release-build:
+    needs: [release-web-build]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
@@ -733,6 +758,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: internal/server/web/dist
       - name: Verify empty release trust anchor
         run: |
           set -euo pipefail
@@ -741,13 +770,23 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
-      - name: Build embedded web assets
-        env:
-          NPM_CI_FLAGS: --ignore-scripts
-        run: make web-build
+      - name: Install test dependencies
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          TOOL_BIN="${RUNNER_TEMP}/fleet-ci-tools/bin"
+          mkdir -p "$TOOL_BIN"
+          echo "$TOOL_BIN" >> "$GITHUB_PATH"
+          curl -sSfL -o /tmp/nebula.tar.gz \
+            https://github.com/slackhq/nebula/releases/download/v1.12.0/nebula-linux-amd64.tar.gz
+          echo "44bf6ae565cf7e5391ca49e8c5f9e3b825755c385eacf79a1f0d28a0b7d3fe51  /tmp/nebula.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/nebula.tar.gz -C "$TOOL_BIN" nebula nebula-cert
+      - name: Run Go tests for tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -timeout 600s ./...
+          (cd mobile/nebulanet && go test -race -count=1 -timeout 300s ./...)
       - name: Cross-compile public release binaries
         run: |
           set -euo pipefail
@@ -803,9 +842,18 @@ jobs:
             echo "Skipping public-release-publish because FLEET_RELEASE_TRUST_JSON targets this repository ($GITHUB_REPOSITORY)."
             exit 0
           fi
+          LATEST_FLAG=(--latest)
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            CMP_STATUS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${GITHUB_SHA}" --jq '.status')"
+            if [ "$CMP_STATUS" != "identical" ] && [ "$CMP_STATUS" != "behind" ]; then
+              echo "Refusing to publish tag ${GITHUB_REF_NAME}: commit ${GITHUB_SHA} is not an ancestor of main (status=${CMP_STATUS})."
+              exit 1
+            fi
             TAG="${GITHUB_REF_NAME}"
             IS_TAG=1
+            if [[ "$TAG" == *-* ]]; then
+              LATEST_FLAG=(--prerelease)
+            fi
           else
             SEQ="$(git show -s --format=%ct HEAD)"
             TAG="release-$(date -u -d "@$SEQ" +%Y%m%d%H%M%S)-${GITHUB_SHA::7}"
@@ -814,7 +862,7 @@ jobs:
           gh release create "$TAG" dist-public/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "$TAG" \
             --notes "Prebuilt Fleet binaries for ${GITHUB_REPOSITORY}@${GITHUB_SHA} (OTA auto-updates disabled by default). Verify with SHA256SUMS or install via install.sh." \
-            --latest
+            "${LATEST_FLAG[@]}"
           if [ "$IS_TAG" -eq 0 ]; then
             gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName,publishedAt |
               jq -r --arg cur "$TAG" 'map(select(.tagName | startswith("release-"))) | sort_by([.publishedAt, .tagName]) | reverse | .[10:][] | select(.tagName != $cur) | .tagName' |

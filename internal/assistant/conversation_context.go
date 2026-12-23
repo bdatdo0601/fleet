@@ -329,7 +329,7 @@ func (e *Engine) fetchConversationSnapshot(ctx context.Context, binding TopicBin
 	if e == nil || e.mcp == nil || strings.TrimSpace(binding.ChannelID) == "" {
 		return conversationReadSnapshot{}
 	}
-	readTool := cmp.Or(strings.TrimSpace(binding.ReadTool), e.pluginConversationReadTool(binding.Provider))
+	readTool := e.pluginConversationReadTool(binding.Provider)
 	if readTool == "" {
 		return conversationReadSnapshot{}
 	}

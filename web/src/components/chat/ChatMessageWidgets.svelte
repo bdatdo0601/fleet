@@ -9,6 +9,7 @@
     type WidgetActionSelection,
   } from '../../lib/chat/widgetActionState';
   import type { WidgetBridgeDeps } from '../../lib/chat/widgetBridge';
+  import { classifyWidgetAction } from '../../lib/chat/widgetBridgeTheme';
   import {
     asSafeHref,
     decodeMCPOAuthData,
@@ -73,6 +74,13 @@
   }: Props = $props();
 
   let frontierBusyByIndex = $state<Record<number, boolean>>({});
+
+  let pendingWidgetConfirm = $state<{
+    prompt: string;
+    meta?: WidgetActionSelection;
+  } | null>(null);
+
+  let widgetActionNotice = $state('');
   let nowMs = $state(Date.now());
 
   $effect(() => {
@@ -112,21 +120,49 @@
     prompt: string,
     meta?: { label?: string; button_id?: string; choice_index?: number }
   ) {
-    const msgId = isNumber(message.id) ? message.id : 0;
+    const verdict = classifyWidgetAction(prompt);
 
-    if (msgId <= 0) {
-      triggerWidgetAction(prompt);
+    if (verdict.kind === 'empty') {
+      return;
+    }
+
+    if (verdict.kind === 'block') {
+      widgetActionNotice = `Blocked privileged directive ${verdict.directive} from widget action.`;
 
       return;
     }
 
-    triggerWidgetAction(prompt, {
-      message_id: msgId,
-      widget_index: widgetIndex,
-      label: meta?.label,
-      button_id: meta?.button_id,
-      choice_index: meta?.choice_index,
-    });
+    widgetActionNotice = '';
+    const msgId = isNumber(message.id) ? message.id : 0;
+
+    const selection: WidgetActionSelection | undefined =
+      msgId > 0
+        ? {
+            message_id: msgId,
+            widget_index: widgetIndex,
+            label: meta?.label,
+            button_id: meta?.button_id,
+            choice_index: meta?.choice_index,
+          }
+        : undefined;
+
+    if (verdict.kind === 'confirm') {
+      pendingWidgetConfirm = { prompt: verdict.action, meta: selection };
+
+      return;
+    }
+
+    triggerWidgetAction(verdict.action, selection);
+  }
+
+  function confirmPendingWidgetAction() {
+    if (!pendingWidgetConfirm) {
+      return;
+    }
+
+    const { prompt, meta } = pendingWidgetConfirm;
+    pendingWidgetConfirm = null;
+    triggerWidgetAction(prompt, meta);
   }
 
   async function triggerFrontierRetry(
@@ -485,3 +521,21 @@
     </div>
   {/if}
 {/each}
+{#if widgetActionNotice}
+  <div class="mt-2 px-3 py-2 rounded-[10px] border border-danger/40 bg-danger/10 text-xs text-text">
+    {widgetActionNotice}
+  </div>
+{/if}
+{#if pendingWidgetConfirm}
+  <section
+    class="mt-2 px-3 py-2 rounded-[10px] border border-border-subtle bg-surface-alt flex flex-col gap-2"
+    aria-label="Confirm widget slash command"
+  >
+    <div class="text-xs text-text-soft">Confirm widget command before sending:</div>
+    <pre class="m-0 font-mono text-xs whitespace-pre-wrap wrap-anywhere break-words max-h-[180px] overflow-auto bg-code-bg border border-border rounded-[6px] px-2.5 py-1.5 text-text">{pendingWidgetConfirm.prompt}</pre>
+    <div class="flex items-center gap-2">
+      <button type="button" class="btn btn-sm btn-primary" onclick={confirmPendingWidgetAction}>Send</button>
+      <button type="button" class="btn btn-sm" onclick={() => { pendingWidgetConfirm = null; }}>Cancel</button>
+    </div>
+  </section>
+{/if}

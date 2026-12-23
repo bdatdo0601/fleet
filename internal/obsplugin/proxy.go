@@ -92,7 +92,11 @@ func collectHealthSnapshot(opts ProxyOpts, client *http.Client) healthSnapshot {
 	}
 }
 
-func wrapObsMCPAuth(next http.Handler) (http.Handler, error) {
+func isObsIngestPath(p string) bool {
+	return p == "/insert/jsonline" || strings.HasPrefix(p, "/api/v1/import/")
+}
+
+func wrapObsACL(next http.Handler) (http.Handler, error) {
 	required, pub, err := auth.LoadPluginAuthFromEnv()
 	if err != nil {
 		return nil, err
@@ -101,14 +105,24 @@ func wrapObsMCPAuth(next http.Handler) (http.Handler, error) {
 		return next, nil
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if isObsIngestPath(r.URL.Path) && auth.IsProxiedRequest(r) {
+			http.Error(w, "forbidden: telemetry ingest is loopback-only", http.StatusForbidden)
+			return
+		}
 		if auth.IsProxiedRequest(r) || strings.TrimSpace(r.Header.Get(auth.HeaderIdentity)) != "" {
 			claims, present, vErr := auth.VerifyIdentityHeader(r, pub, time.Now().UTC())
 			if !present || vErr != nil || claims.Device.Name == "" {
 				http.Error(w, "unauthorized: valid X-Fleet-Identity required", http.StatusUnauthorized)
 				return
 			}
-			if !strings.EqualFold(claims.Device.Group, "admin") && !strings.EqualFold(claims.Device.Profile, "personal") {
-				http.Error(w, "forbidden: personal or admin device required for observability MCP", http.StatusForbidden)
+			if !strings.EqualFold(claims.Device.Group, "admin") &&
+				!strings.EqualFold(claims.Device.Group, "lighthouse") &&
+				!strings.EqualFold(claims.Device.Profile, "personal") {
+				http.Error(w, "forbidden: personal or admin device required for observability", http.StatusForbidden)
 				return
 			}
 		}
@@ -129,10 +143,7 @@ func NewProxyHandler(opts ProxyOpts) (http.Handler, error) {
 
 	probeClient := &http.Client{Timeout: 1200 * time.Millisecond}
 	mcpClient := &http.Client{Timeout: 5 * time.Second}
-	mcpHandler, err := wrapObsMCPAuth(NewMCPHandler(opts, mcpClient))
-	if err != nil {
-		return nil, err
-	}
+	mcpHandler := NewMCPHandler(opts, mcpClient)
 
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
@@ -174,5 +185,9 @@ func NewProxyHandler(opts ProxyOpts) (http.Handler, error) {
 			return
 		}
 	})
-	return auth.WrapPluginAuthFromEnv(h, "/healthz", "/mcp")
+	aclWrapped, err := wrapObsACL(h)
+	if err != nil {
+		return nil, err
+	}
+	return auth.WrapPluginAuthFromEnv(aclWrapped, "/healthz", "/mcp")
 }

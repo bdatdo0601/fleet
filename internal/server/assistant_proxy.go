@@ -118,15 +118,10 @@ func NewAssistantBridge(opts AssistantBridgeOpts) *AssistantBridge {
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
 			pr.Out.Host = "assistant.local"
-			pr.Out.Header.Del(headerAssistantSocketToken)
+			stripHubProxyHeaders(pr.Out.Header)
 			if b.socketToken != "" {
 				pr.Out.Header.Set(headerAssistantSocketToken, b.socketToken)
 			}
-			pr.Out.Header.Del(headerCallerName)
-			pr.Out.Header.Del(headerCallerGroup)
-			pr.Out.Header.Del(headerCallerKind)
-			pr.Out.Header.Del(headerCallerProfile)
-			pr.Out.Header.Del(headerCallerTags)
 			if caller, _ := pr.In.Context().Value(callerContextKey{}).(*registry.Device); caller != nil {
 				pr.Out.Header.Set(headerCallerName, caller.Name)
 				pr.Out.Header.Set(headerCallerGroup, caller.Grp)
