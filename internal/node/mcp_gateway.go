@@ -336,8 +336,14 @@ func (d *Daemon) callGatewayTool(ctx context.Context, name string, rawArgs json.
 		return d.callGatewaySkill(ctx, rawArgs, meta)
 	case "fleet_tools_search":
 		return d.callGatewayToolsSearch(ctx, rawArgs, meta)
+	case "fleet_tools_describe":
+		return d.callGatewayToolsDescribe(ctx, rawArgs)
 	case "fleet_tool_call":
 		return d.callGatewayToolCall(ctx, rawArgs, meta)
+	case "fleet_code_exec":
+		return d.callGatewayCodeExec(ctx, rawArgs)
+	case "fleet_tool_resume":
+		return d.callGatewayToolResume(ctx, rawArgs)
 	default:
 		return nil, fmt.Errorf("unknown tool %q", name)
 	}

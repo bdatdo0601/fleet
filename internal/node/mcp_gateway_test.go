@@ -187,15 +187,15 @@ func TestMCPGatewayToolsResourcesAndHooks(t *testing.T) {
 	}
 	toolsRes := callMCPRPC(t, cli, "claude", "/tmp/fleet", 2, "tools/list", nil)
 	rawTools, _ := toolsRes["tools"].([]any)
-	if len(rawTools) != 7 {
-		t.Fatalf("expected exactly 7 gateway tools, got %d: %+v", len(rawTools), rawTools)
+	if len(rawTools) != 10 {
+		t.Fatalf("expected exactly 10 gateway tools, got %d: %+v", len(rawTools), rawTools)
 	}
 	names := map[string]bool{}
 	for _, rt := range rawTools {
 		m, _ := rt.(map[string]any)
 		names[m["name"].(string)] = true
 	}
-	for _, want := range []string{"fleet_peers", "fleet_message", "fleet_watch", "fleet_spawn", "fleet_skill", "fleet_tools_search", "fleet_tool_call"} {
+	for _, want := range []string{"fleet_peers", "fleet_message", "fleet_watch", "fleet_spawn", "fleet_skill", "fleet_tools_search", "fleet_tools_describe", "fleet_tool_call", "fleet_code_exec", "fleet_tool_resume"} {
 		if !names[want] {
 			t.Fatalf("missing gateway tool %q in tools/list: %+v", want, names)
 		}

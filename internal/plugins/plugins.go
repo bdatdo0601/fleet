@@ -248,6 +248,8 @@ type Manifest struct {
 	Secrets       *SecretsConfig       `json:"secrets,omitempty"`
 	AWS           *AWSConfig           `json:"aws,omitempty"`
 	Edge          *EdgeConfig          `json:"edge,omitempty"`
+	ToolProvider  *ToolProviderConfig  `json:"tool_provider,omitempty"`
+	Packs         []PackManifest       `json:"packs,omitempty"`
 	MCP           *MCPConfig           `json:"mcp,omitempty"`
 	MCPServers    []NamedMCPConfig     `json:"mcp_servers,omitempty"`
 	Events        *EventsConfig        `json:"events,omitempty"`

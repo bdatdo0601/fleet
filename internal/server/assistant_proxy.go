@@ -574,19 +574,22 @@ func (b *AssistantBridge) LatestEventDecisions(ctx context.Context, ids []int64)
 func registerAssistantProxyRoutes(
 	mux *http.ServeMux,
 	bridge *AssistantBridge,
+	hasToolPlane bool,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	if bridge == nil {
 		return
 	}
 	proxyAdmin := route(true, bridge.ProxyHTTP)
+	if !hasToolPlane {
+		mux.HandleFunc("GET /v1/style-guide", route(false, bridge.ProxyHTTP))
+		mux.HandleFunc("PUT /v1/style-guide", proxyAdmin)
+		mux.HandleFunc("/v1/fleet/mcp/", route(false, bridge.ProxyHTTP))
+	}
 	mux.HandleFunc("GET /assistant-widget", route(true, func(w http.ResponseWriter, r *http.Request, caller *registry.Device) error {
 		w.Header().Del("X-Frame-Options")
 		return bridge.ProxyHTTP(w, r, caller)
 	}))
-	mux.HandleFunc("GET /v1/style-guide", route(false, bridge.ProxyHTTP))
-	mux.HandleFunc("PUT /v1/style-guide", proxyAdmin)
-	mux.HandleFunc("/v1/fleet/mcp/", route(false, bridge.ProxyHTTP))
 	mux.HandleFunc("/v1/personal/", route(false, bridge.ProxyHTTP))
 
 	// Owner-handled credential and HITL ticket-minting overrides.

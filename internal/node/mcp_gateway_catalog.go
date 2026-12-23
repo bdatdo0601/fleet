@@ -121,6 +121,7 @@ var GatewayTools = []MCPToolDef{
 				"model":      {Type: "string", Description: "Optional model override."},
 				"strategy":   {Type: "string", Description: "Optional device selection strategy."},
 				"dedupe_key": {Type: "string", Description: "Optional idempotency key."},
+				"grant":      {Type: "string", Description: "Optional named Session Grant narrowing tool access for the spawned session."},
 				"agent_id":   {Type: "string", Description: "Target session to close (for action='close')."},
 			},
 		},
@@ -141,7 +142,7 @@ var GatewayTools = []MCPToolDef{
 	},
 	{
 		Name:        "fleet_tools_search",
-		Description: "Search extended Fleet tools (memory, Slack, Event Bus) plus tag-exposed external MCP and personal tools on this node.",
+		Description: "Search Tool Plane Skill Pack tools exposed to this node (memory, Slack, Event Bus, plugins, bundles, connectors, external MCPs).",
 		InputSchema: mcpToolInputSchema{
 			Type: "object",
 			Properties: map[string]mcpToolSchemaProp{
@@ -149,20 +150,64 @@ var GatewayTools = []MCPToolDef{
 				"category":   {Type: "string", Enum: []string{"all", "fleet", "mcp", "personal"}, Description: "Optional category filter."},
 				"limit":      {Type: "integer", Description: "Maximum matches to return (default 20)."},
 				"session_id": {Type: "string", Description: "Optional caller session_id for repo-relevance scoring."},
+				"grant":      {Type: "string", Description: "Optional named Session Grant narrowing visibility."},
 			},
 		},
 	},
 	{
-		Name:        "fleet_tool_call",
-		Description: "Invoke any extended tool discovered via `fleet_tools_search` or `fleet_skill`.",
+		Name:        "fleet_tools_describe",
+		Description: "Fetch full JSON input/output schemas for 1–20 Tool Plane tool IDs.",
 		InputSchema: mcpToolInputSchema{
 			Type: "object",
 			Properties: map[string]mcpToolSchemaProp{
-				"tool":       {Type: "string", Description: "Full tool name (e.g. fleet_memory_search, mcp__slacker__read_messages, mcp__gcal__list_events, mcp__big-boi__bigboi_vault_search)."},
+				"ids":        {Type: "array", Items: map[string]string{"type": "string"}, Description: "Tool IDs (e.g. [\"fleet-slack.read_messages\", \"bigboi-vault.search\"])."},
+				"session_id": {Type: "string", Description: "Optional caller session_id."},
+				"grant":      {Type: "string", Description: "Optional named Session Grant."},
+			},
+			Required: []string{"ids"},
+		},
+	},
+	{
+		Name:        "fleet_tool_call",
+		Description: "Invoke any Tool Plane tool discovered via `fleet_tools_search` or `fleet_skill`.",
+		InputSchema: mcpToolInputSchema{
+			Type: "object",
+			Properties: map[string]mcpToolSchemaProp{
+				"tool":       {Type: "string", Description: "Full tool ID (e.g. fleet_memory_search, fleet-slack.read_messages, bigboi-vault.search, mcp__slacker__read_messages)."},
 				"arguments":  {Type: "object", Description: "JSON arguments matching the tool's input_schema."},
 				"session_id": {Type: "string", Description: "Optional caller session_id for repo-scoped calls."},
+				"grant":      {Type: "string", Description: "Optional named Session Grant."},
+				"wait_sec":   {Type: "integer", Description: "Optional seconds to wait for live browser approval (0–60)."},
 			},
 			Required: []string{"tool"},
+		},
+	},
+	{
+		Name:        "fleet_code_exec",
+		Description: "Execute Python 3 or Bun TypeScript in the lighthouse Seatbelt sandbox with direct access to authorized Tool Plane packs (zero credentials on client Mac).",
+		InputSchema: mcpToolInputSchema{
+			Type: "object",
+			Properties: map[string]mcpToolSchemaProp{
+				"lang":        {Type: "string", Enum: []string{"python", "ts"}, Description: "Execution language (default: python)."},
+				"code":        {Type: "string", Description: "Python or TypeScript source code."},
+				"timeout_sec": {Type: "integer", Description: "Active execution timeout in seconds (default 60, max 300)."},
+				"session_id":  {Type: "string", Description: "Optional caller session_id."},
+				"grant":       {Type: "string", Description: "Optional named Session Grant."},
+			},
+			Required: []string{"code"},
+		},
+	},
+	{
+		Name:        "fleet_tool_resume",
+		Description: "Resume a paused Tool Plane approval request after the user approves it in the Fleet PWA/mobile app.",
+		InputSchema: mcpToolInputSchema{
+			Type: "object",
+			Properties: map[string]mcpToolSchemaProp{
+				"request_id": {Type: "string", Description: "Pending request_id returned by approval_required."},
+				"session_id": {Type: "string", Description: "Optional caller session_id."},
+				"grant":      {Type: "string", Description: "Optional named Session Grant."},
+			},
+			Required: []string{"request_id"},
 		},
 	},
 }

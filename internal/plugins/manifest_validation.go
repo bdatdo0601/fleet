@@ -40,6 +40,19 @@ func validateLoopbackHTTPURL(raw, field string) error {
 	return nil
 }
 
+func validatePluginTooling(name string, m Manifest) error {
+	if err := validateToolProvider(m.ToolProvider); err != nil {
+		return err
+	}
+	if err := validatePacks(m.Packs); err != nil {
+		return err
+	}
+	if err := validateMCPConfig(m.MCP, "mcp"); err != nil {
+		return err
+	}
+	return validateNamedMCPServers(name, m.MCP, m.MCPServers)
+}
+
 // ValidateManifest validates plugin identity, loopback service endpoints, secrets metadata, and edge exposure settings.
 func ValidateManifest(m Manifest) error {
 	name := strings.ToLower(strings.TrimSpace(m.Name))
@@ -68,10 +81,7 @@ func ValidateManifest(m Manifest) error {
 	if err := validateEdgeConfig(m.Edge, m.Service); err != nil {
 		return err
 	}
-	if err := validateMCPConfig(m.MCP, "mcp"); err != nil {
-		return err
-	}
-	if err := validateNamedMCPServers(name, m.MCP, m.MCPServers); err != nil {
+	if err := validatePluginTooling(name, m); err != nil {
 		return err
 	}
 	if err := validateEventsConfig(m.Events); err != nil {
