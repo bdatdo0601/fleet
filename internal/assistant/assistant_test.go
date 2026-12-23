@@ -5,7 +5,10 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1401,16 +1404,18 @@ func TestCronTimersDelegationLifecycleAndVaultGit(t *testing.T) {
 	}
 }
 
-func TestDiscordWebhookNotifierAndDoctor(t *testing.T) {
+func TestWebPushNotifierAndDoctor(t *testing.T) {
 	t.Parallel()
-	var received []map[string]any
-	discordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		received = append(received, body)
-		w.WriteHeader(http.StatusNoContent)
+	var receivedCount int
+	pushSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Content-Encoding") != "aes128gcm" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		receivedCount++
+		w.WriteHeader(http.StatusCreated)
 	}))
-	defer discordSrv.Close()
+	defer pushSrv.Close()
 
 	tmp := t.TempDir()
 	eng, err := Open(filepath.Join(tmp, "assistant.db"), filepath.Join(tmp, "assistant.json"), filepath.Join(tmp, "vault"), nil)
@@ -1421,27 +1426,41 @@ func TestDiscordWebhookNotifierAndDoctor(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.Notifications = NotificationsConfig{
-		Enabled:             true,
-		FleetBaseURL:        "https://fleet.example.com",
-		DiscordWebhookOPRef: "op://Fleet-Agent/Discord/webhook",
-		DiscordChannelOPRefs: map[string]string{
-			"approvals": "op://Fleet-Agent/Discord-Approvals/webhook",
-		},
-		MinPriority: "normal",
+		Enabled:      true,
+		FleetBaseURL: "https://fleet.example.com",
+		MinPriority:  "normal",
 	}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
-	reader := func(_ context.Context, ref string) (string, error) {
-		switch ref {
-		case "op://Fleet-Agent/Discord/webhook", "op://Fleet-Agent/Discord-Approvals/webhook":
-			return discordSrv.URL + "/api/webhooks/123/secret-tok", nil
-		default:
-			return "", fmt.Errorf("unknown ref %q", ref)
-		}
+
+	dcSkip := eng.checkNotificationsDoctor(t.Context(), Config{})
+	if dcSkip.Status != "skip" {
+		t.Fatalf("expected notifications doctor skip when disabled, got %+v", dcSkip)
 	}
-	eng.SetOPReader(reader)
-	notifier := NewDiscordWebhookNotifier(cfg.Notifications, reader, nil)
+	dcWarn := eng.checkNotificationsDoctor(t.Context(), cfg)
+	if dcWarn.Status != "warn" {
+		t.Fatalf("expected notifications doctor warn with 0 subscriptions, got %+v", dcWarn)
+	}
+
+	uaPriv, _ := ecdh.P256().GenerateKey(rand.Reader)
+	auth := make([]byte, 16)
+	_, _ = rand.Read(auth)
+	if _, err := eng.store.UpsertPushSubscription(PushSubscription{
+		Endpoint: pushSrv.URL + "/push/test-1",
+		P256DH:   base64.RawURLEncoding.EncodeToString(uaPriv.PublicKey().Bytes()),
+		Auth:     base64.RawURLEncoding.EncodeToString(auth),
+		Label:    "test-device",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	dcOK := eng.checkNotificationsDoctor(t.Context(), cfg)
+	if dcOK.Status != "ok" || !strings.Contains(dcOK.Detail, "1 subscribed device") {
+		t.Fatalf("expected notifications doctor ok with 1 device, got %+v", dcOK)
+	}
+
+	notifier := NewWebPushNotifier(eng.store, cfg.Notifications, nil)
 	notifier.allowInsecureTestURL = true
 	eng.notifyMu.Lock()
 	eng.notifier = notifier
@@ -1450,54 +1469,8 @@ func TestDiscordWebhookNotifierAndDoctor(t *testing.T) {
 	if err := eng.TestNotification(t.Context()); err != nil {
 		t.Fatalf("TestNotification failed: %v", err)
 	}
-	if len(received) != 1 {
-		t.Fatalf("expected 1 Discord embed delivered, got %d", len(received))
-	}
-	rawEmbed, _ := json.Marshal(received[0])
-	if !strings.Contains(string(rawEmbed), "https://fleet.example.com/#chat/general") || strings.Contains(string(rawEmbed), "secret-tok") {
-		t.Fatalf("unexpected Discord embed payload: %s", rawEmbed)
-	}
-
-	// Verify URL validation rejects non-Discord webhook hosts and scrubs webhook URL from errors.
-	if err := validateDiscordWebhookURL("https://evil.example.com/hook", false); err == nil {
-		t.Fatalf("expected non-Discord host to be rejected")
-	}
-	dc := eng.checkNotificationsDoctor(t.Context(), Config{Notifications: NotificationsConfig{
-		Enabled:             true,
-		DiscordWebhookOPRef: "op://Fleet-Agent/Discord/webhook",
-	}})
-	// Mock reader returns http://127.0.0.1..., so production validator flags non-https discord.com without leaking secret-tok.
-	if dc.Status != "fail" || strings.Contains(dc.Detail, "secret-tok") {
-		t.Fatalf("expected doctor fail with scrubbed webhook token, got %+v", dc)
-	}
-	dcOK := eng.checkNotificationsDoctor(t.Context(), Config{Notifications: NotificationsConfig{
-		Enabled:             true,
-		DiscordWebhookOPRef: "op://Fleet-Agent/Discord/valid",
-	}})
-	_ = dcOK
-	eng.SetOPReader(func(context.Context, string) (string, error) { return "https://discord.com/api/webhooks/999/tok", nil })
-	dcPass := eng.checkNotificationsDoctor(t.Context(), Config{Notifications: NotificationsConfig{
-		Enabled:             true,
-		DiscordWebhookOPRef: "op://Fleet-Agent/Discord/valid",
-	}})
-	if dcPass.Status != "ok" {
-		t.Fatalf("expected notifications doctor ok for valid https://discord.com/api/webhooks/ URL, got %+v", dcPass)
-	}
-
-	dcSkip := eng.checkNotificationsDoctor(t.Context(), Config{})
-	if dcSkip.Status != "skip" {
-		t.Fatalf("expected notifications doctor skip when webhook and discord bot are disabled, got %+v", dcSkip)
-	}
-
-	dcBot := eng.checkNotificationsDoctor(t.Context(), Config{
-		Discord: DiscordConfig{
-			Enabled:          true,
-			BotTokenOPRef:    "op://Fleet-Agent/Discord/bot",
-			AuthorizedUserID: "143190607408398336",
-		},
-	})
-	if dcBot.Status != "ok" || !strings.Contains(dcBot.Detail, "two-way Discord bot") {
-		t.Fatalf("expected notifications doctor ok via two-way Discord bot, got %+v", dcBot)
+	if receivedCount != 1 {
+		t.Fatalf("expected 1 Web Push request delivered, got %d", receivedCount)
 	}
 }
 

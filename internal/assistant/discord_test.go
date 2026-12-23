@@ -613,9 +613,6 @@ func TestDiscordGatewaySyncAndTwoWayTurn(t *testing.T) {
 	if div.ChannelID != "555555555555555555" {
 		t.Fatalf("unexpected divider channel %s", div.ChannelID)
 	}
-	if flags, _ := div.Payload["flags"].(float64); int(flags) != discordFlagSuppressNotifications {
-		t.Fatalf("expected silent flags=%d on /new context-cleared post, got %v", discordFlagSuppressNotifications, div.Payload["flags"])
-	}
 	divEmb := div.Payload["embeds"].([]any)[0].(map[string]any)
 	divDesc, _ := divEmb["description"].(string)
 	if !strings.Contains(divDesc, "Discord") || !strings.Contains(divDesc, "long-term memory") {
@@ -631,13 +628,12 @@ func TestDiscordGatewaySyncAndTwoWayTurn(t *testing.T) {
 	}
 }
 
-func TestDiscordWebTurnMirrorAndWidgets(t *testing.T) {
+func TestDiscordDoesNotMirrorWebTurnsOrOutboxOrNonDiscordApprovals(t *testing.T) {
 	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
-	var step atomic.Int32
-	eng, _ := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+	eng, cfg := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/chat/completions" {
 			http.NotFound(w, r)
 			return
@@ -652,60 +648,64 @@ func TestDiscordWebTurnMirrorAndWidgets(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		switch step.Add(1) {
-		case 1:
-			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_card\",\"type\":\"function\",\"function\":{\"name\":\"render_card\",\"arguments\":\"{\\\"title\\\":\\\"Fleet Snapshot\\\",\\\"kind\\\":\\\"key_value\\\",\\\"data\\\":{\\\"Online\\\":3}}\"}}]}}]}\n\n")
-			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"tc_html\",\"type\":\"function\",\"function\":{\"name\":\"render_widget\",\"arguments\":\"{\\\"title\\\":\\\"Usage Chart\\\",\\\"summary\\\":\\\"3 nodes active today.\\\",\\\"html\\\":\\\"<div>chart</div>\\\"}\"}}]}}]}\n\n")
-			_, _ = io.WriteString(w, "data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n")
-			_, _ = io.WriteString(w, "data: [DONE]\n\n")
-		default:
-			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Status rendered.\"}}]}\n\n")
-			_, _ = io.WriteString(w, "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n")
-			_, _ = io.WriteString(w, "data: [DONE]\n\n")
-		}
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Web reply only.\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	}, disc)
 
 	ctx := t.Context()
 	eng.Start(ctx)
 
-	if _, _, err := eng.EnqueueUserMessage("general", "show status", ""); err != nil {
+	if _, _, err := eng.EnqueueUserMessage("general", "hello from web", ""); err != nil {
 		t.Fatal(err)
 	}
-
-	userMirror := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
-		c, _ := p.Payload["content"].(string)
-		return strings.Contains(c, "> **You:** show status")
-	})
-	if flags, _ := userMirror.Payload["flags"].(float64); int(flags) != discordFlagSuppressNotifications {
-		t.Fatalf("expected silent flags=%d on Web user mirror, got %v", discordFlagSuppressNotifications, userMirror.Payload["flags"])
+	select {
+	case p := <-disc.postCh:
+		t.Fatalf("expected no Discord post for web turn, got %+v", p)
+	case <-time.After(200 * time.Millisecond):
 	}
 
-	mirrored := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
-		c, _ := p.Payload["content"].(string)
-		return strings.Contains(c, "Status rendered.")
+	item, err := eng.store.AddOutbox("general", "urgent", "Alert", "Something happened")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.dispatchOutboxNotificationAt(ctx, item, time.Now())
+	select {
+	case p := <-disc.postCh:
+		t.Fatalf("expected no Discord post for outbox item, got %+v", p)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	ch, err := eng.store.GetChannel("general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.dispatchApprovalNotification(ctx, *ch, Approval{
+		ID:        "apr-web-only",
+		ChannelID: "general",
+		ToolName:  "shell_exec",
+		Summary:   "Run command",
+		RiskLevel: "write",
+	}, "web", true)
+	select {
+	case p := <-disc.postCh:
+		t.Fatalf("expected no Discord post for web approval, got %+v", p)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	msg, err := eng.store.AppendMessage(Message{
+		ChannelID: ch.ID, ContextEpoch: ch.ContextEpoch, Role: "assistant", Content: "Direct Discord reply.",
 	})
-	content, _ := mirrored.Payload["content"].(string)
-	if strings.Contains(content, "> **You") {
-		t.Fatalf("expected assistant reply line 1 free of user quote prefix, got %q", content)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if flags, _ := mirrored.Payload["flags"].(float64); int(flags) != discordFlagSuppressNotifications {
-		t.Fatalf("expected silent flags=%d on Web assistant mirror, got %v", discordFlagSuppressNotifications, mirrored.Payload["flags"])
-	}
-	embeds, _ := mirrored.Payload["embeds"].([]any)
-	if len(embeds) != 2 {
-		t.Fatalf("expected 2 Discord embeds (key_value card + html widget summary), got %+v", mirrored.Payload["embeds"])
-	}
-	htmlEmb, _ := embeds[1].(map[string]any)
-	if !strings.Contains(fmt.Sprint(htmlEmb["description"]), "3 nodes active today.") {
-		t.Fatalf("expected html widget summary in embed description, got %+v", htmlEmb)
-	}
-	comps, _ := mirrored.Payload["components"].([]any)
-	if len(comps) != 1 {
-		t.Fatalf("expected Open in Fleet link button row, got %+v", mirrored.Payload["components"])
-	}
-	btn := comps[0].(map[string]any)["components"].([]any)[0].(map[string]any)
-	if int(btn["style"].(float64)) != 5 || !strings.Contains(fmt.Sprint(btn["url"]), "http://127.0.0.1:4771/#chat/general") {
-		t.Fatalf("expected Open in Fleet deep-link button, got %+v", btn)
+	eng.replyTurnToDiscord(ctx, cfg, *ch, turnOptions{TriggerSource: "discord"}, msg.ID, msg.Content, nil)
+	reply := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
+		c, _ := p.Payload["content"].(string)
+		return p.ChannelID == cfg.Discord.Channels["general"] && strings.Contains(c, "Direct Discord reply.")
+	})
+	if reply.ChannelID != cfg.Discord.Channels["general"] {
+		t.Fatalf("unexpected reply channel %s", reply.ChannelID)
 	}
 }
 
@@ -753,7 +753,7 @@ func TestDiscordInteractiveApprovals(t *testing.T) {
 	if _, err := eng.store.UpsertChannel("work", "#work", "Work", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := eng.EnqueueUserMessage("work", "write Projects/Secret.md", ""); err != nil {
+	if _, _, err := eng.EnqueueUserMessageWithTopic("work", "write Projects/Secret.md", UserMessageOptions{Source: "discord"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1124,80 +1124,27 @@ func TestDiscordAutoSyncMultipleGuildsRequiresID(t *testing.T) {
 	}
 }
 
-func TestDiscordContextClearedNoteFromWebReset(t *testing.T) {
+func TestWebResetDoesNotPostToDiscord(t *testing.T) {
 	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
 
-	eng, cfg := setupDiscordTestEngine(t, func(w http.ResponseWriter, _ *http.Request) {
+	eng, _ := setupDiscordTestEngine(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}, disc)
-
-	noMirror := false
-	cfg.Discord.MirrorWebTurns = &noMirror
-	cfg.Notifications.Enabled = true
-	var notifyCalls atomic.Int32
-	eng.notifier = testNotifier(func(_ context.Context, _ Notification) error {
-		notifyCalls.Add(1)
-		return nil
-	})
-	if _, err := eng.UpdateConfig(cfg, false); err != nil {
-		t.Fatal(err)
-	}
 
 	if _, err := eng.ResetChannel("general", true); err != nil {
 		t.Fatal(err)
 	}
 
-	note := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
-		return p.ChannelID == "555555555555555555"
-	})
-	if flags, _ := note.Payload["flags"].(float64); int(flags) != discordFlagSuppressNotifications {
-		t.Fatalf("expected silent flags=%d on context-cleared post, got %v", discordFlagSuppressNotifications, note.Payload["flags"])
-	}
-	embeds, _ := note.Payload["embeds"].([]any)
-	if len(embeds) != 1 {
-		t.Fatalf("expected 1 embed in context-cleared post, got %+v", note.Payload)
-	}
-	emb, _ := embeds[0].(map[string]any)
-	title, _ := emb["title"].(string)
-	desc, _ := emb["description"].(string)
-	footer, _ := emb["footer"].(map[string]any)
-	footerText, _ := footer["text"].(string)
-	if !strings.Contains(title, "Context Cleared") {
-		t.Fatalf("expected Context Cleared title, got %q", title)
-	}
-	if !strings.Contains(desc, "Fleet Console") || !strings.Contains(desc, "long-term memory") {
-		t.Fatalf("unexpected embed description: %q", desc)
-	}
-	if !strings.Contains(footerText, "#general") || !strings.Contains(footerText, "Context #2") {
-		t.Fatalf("unexpected embed footer: %q", footerText)
-	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	var cursor string
-	for time.Now().Before(deadline) {
-		var err error
-		cursor, err = eng.store.GetDiscordCursor("general")
-		if err == nil && cursor != "" {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if cursor != "880000000000000001" {
-		t.Fatalf("expected Discord cursor updated to 880000000000000001, got %q", cursor)
-	}
 	select {
-	case unexpected := <-disc.postCh:
-		t.Fatalf("expected no extra Discord post (e.g. #pings) on context clear, got %+v", unexpected)
-	case <-time.After(100 * time.Millisecond):
-	}
-	if notifyCalls.Load() != 0 {
-		t.Fatalf("expected 0 webhook notification calls on context clear, got %d", notifyCalls.Load())
+	case p := <-disc.postCh:
+		t.Fatalf("expected no Discord post on Web reset, got %+v", p)
+	case <-time.After(150 * time.Millisecond):
 	}
 }
 
-func TestDiscordOutboxNotifyDelivery(t *testing.T) {
+func TestOutboxNotifyDeliversToNotifierNotDiscord(t *testing.T) {
 	t.Parallel()
 	disc := newMockDiscordServer(t)
 	defer disc.Close()
@@ -1206,12 +1153,19 @@ func TestDiscordOutboxNotifyDelivery(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}, disc)
 
-	// Confirm outbound webhook is disabled while two-way Discord bot is enabled.
-	if cfg.Notifications.Enabled {
-		t.Fatalf("expected outbound webhook notifications disabled in test fixture")
+	notifiedCh := make(chan Notification, 2)
+	eng.notifyMu.Lock()
+	eng.notifier = testNotifier(func(_ context.Context, n Notification) error {
+		notifiedCh <- n
+		return nil
+	})
+	eng.notifyMu.Unlock()
+
+	cfg.Notifications.Enabled = true
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
 	}
 
-	// Mapped channel ("general" -> "555555555555555555") delivers embed and marks outbox delivered.
 	if _, err := eng.executeTool(t.Context(), ToolCall{
 		ID:   "call_outbox_1",
 		Type: "function",
@@ -1220,19 +1174,21 @@ func TestDiscordOutboxNotifyDelivery(t *testing.T) {
 			Arguments: `{"priority":"urgent","title":"Disk check","body":"NVMe usage crossed 85%."}`,
 		},
 	}, &toolExecContext{ChannelID: "general", Source: "chat", Config: cfg}); err != nil {
-		t.Fatalf("outbox_notify mapped channel failed: %v", err)
+		t.Fatalf("outbox_notify failed: %v", err)
 	}
 
-	post := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
-		return p.ChannelID == "555555555555555555"
-	})
-	embeds, _ := post.Payload["embeds"].([]any)
-	if len(embeds) != 1 {
-		t.Fatalf("expected 1 embed in Discord outbox post, got %+v", post.Payload)
+	select {
+	case n := <-notifiedCh:
+		if n.Title != "Disk check" || !strings.Contains(n.Summary, "NVMe usage crossed 85%.") {
+			t.Fatalf("unexpected notification payload: %+v", n)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for outbox notification via Notifier")
 	}
-	emb, _ := embeds[0].(map[string]any)
-	if emb["title"] != "Disk check" || !strings.Contains(fmt.Sprint(emb["description"]), "NVMe usage crossed 85%.") {
-		t.Fatalf("unexpected outbox embed: %+v", emb)
+	select {
+	case p := <-disc.postCh:
+		t.Fatalf("expected no Discord post for outbox_notify, got %+v", p)
+	case <-time.After(100 * time.Millisecond):
 	}
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -1249,32 +1205,44 @@ func TestDiscordOutboxNotifyDelivery(t *testing.T) {
 		t.Fatalf("expected mapped outbox item to be marked delivered")
 	}
 
-	// Unmapped channel ("briefing") falls back to #general ("555555555555555555") when #general is mapped.
-	fallbackItem, err := eng.store.AddOutbox("briefing", "normal", "Briefing fallback", "Falls back to general")
-	if err != nil {
-		t.Fatal(err)
-	}
-	eng.dispatchOutboxNotification(t.Context(), fallbackItem)
-	fbPost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
-		return p.ChannelID == "555555555555555555" && strings.Contains(fmtJSON(p.Payload), "Briefing fallback")
-	})
-	if flags, _ := fbPost.Payload["flags"].(float64); int(flags) != 0 {
-		t.Fatalf("expected loud fallback outbox post, got flags=%v", fbPost.Payload["flags"])
-	}
-	if !eng.store.IsOutboxDelivered(fallbackItem.ID) {
-		t.Fatalf("expected fallback outbox item to be marked delivered")
-	}
-
-	// When neither channel nor #general is mapped and webhook is disabled, item stays undelivered.
+	// Unmapped Discord channel ("briefing") still delivers via Notifier and marks delivered.
 	cfg.Discord.Channels = map[string]string{}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
-	unmapped, err := eng.store.AddOutbox("briefing", "normal", "Unmapped alert", "Should stay undelivered")
+	fallbackItem, err := eng.store.AddOutbox("briefing", "normal", "Briefing alert", "Delivered via Notifier")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.dispatchOutboxNotification(t.Context(), fallbackItem)
+	select {
+	case n := <-notifiedCh:
+		if n.Title != "Briefing alert" {
+			t.Fatalf("unexpected notification payload: %+v", n)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for outbox notification without Discord channel mapping")
+	}
+	if !eng.store.IsOutboxDelivered(fallbackItem.ID) {
+		t.Fatalf("expected outbox item to be marked delivered")
+	}
+
+	// When notifications are disabled, outbox item stays undelivered and sends 0 Discord posts.
+	cfg.Notifications.Enabled = false
+	cfg.Notifications.MinPriority = "normal"
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	unmapped, err := eng.store.AddOutbox("briefing", "urgent", "Disabled alert", "Should stay undelivered")
 	if err != nil {
 		t.Fatal(err)
 	}
 	eng.dispatchOutboxNotification(t.Context(), unmapped)
+	select {
+	case p := <-disc.postCh:
+		t.Fatalf("expected no Discord post when notifications disabled, got %+v", p)
+	case <-time.After(100 * time.Millisecond):
+	}
 
 	items, err := eng.store.ListOutbox(10, false)
 	if err != nil {
@@ -1282,7 +1250,7 @@ func TestDiscordOutboxNotifyDelivery(t *testing.T) {
 	}
 	for _, it := range items {
 		if it.ID == unmapped.ID && it.Delivered {
-			t.Fatalf("expected unmapped outbox item to remain undelivered when webhook is disabled")
+			t.Fatalf("expected outbox item to remain undelivered when notifications are disabled")
 		}
 	}
 }
@@ -1420,7 +1388,7 @@ func TestDiscordOutboundFileAttachmentOversizedAndFallback(t *testing.T) {
 		}
 
 		eng.Start(t.Context())
-		if _, _, err := eng.EnqueueUserMessage("general", "create big file", ""); err != nil {
+		if _, _, err := eng.EnqueueUserMessageWithTopic("general", "create big file", UserMessageOptions{Source: "discord"}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1488,7 +1456,7 @@ func TestDiscordOutboundFileAttachmentOversizedAndFallback(t *testing.T) {
 		}
 
 		eng.Start(t.Context())
-		if _, _, err := eng.EnqueueUserMessage("general", "create note", ""); err != nil {
+		if _, _, err := eng.EnqueueUserMessageWithTopic("general", "create note", UserMessageOptions{Source: "discord"}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1880,84 +1848,6 @@ func TestDiscordModelSlashCommand(t *testing.T) {
 	}
 }
 
-func TestDiscordPingChannelSilentWebMirrorsAndAsyncDone(t *testing.T) {
-	t.Parallel()
-	disc := newMockDiscordServer(t)
-	defer disc.Close()
-
-	var step atomic.Int32
-	eng, cfg := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/chat/completions" {
-			http.NotFound(w, r)
-			return
-		}
-		var req struct {
-			Stream bool `json:"stream"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		if !req.Stream {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":""}}]}`)
-			return
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		if step.Add(1) == 1 {
-			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Fast answer from Web.\"}}]}\n\n")
-		} else {
-			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Report generated and ready for review.\\n- Checked 3 PRs\"}}]}\n\n")
-		}
-		_, _ = io.WriteString(w, "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n")
-		_, _ = io.WriteString(w, "data: [DONE]\n\n")
-	}, disc)
-
-	_ = cfg
-	eng.readReceiptGraceOverride = 100 * time.Millisecond
-	eng.Start(t.Context())
-
-	// 1. Web user actively viewing: fast turn mirrors silently (flags: 4096) to #general.
-	sub := eng.Subscribe()
-	defer eng.Unsubscribe(sub)
-	eng.RecordWebPresence(true, "general")
-
-	if _, _, err := eng.EnqueueUserMessage("general", "quick question", ""); err != nil {
-		t.Fatal(err)
-	}
-	fastMirror := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
-		c, _ := p.Payload["content"].(string)
-		return p.ChannelID == "555555555555555555" && strings.Contains(c, "Fast answer from Web.")
-	})
-	if flags, _ := fastMirror.Payload["flags"].(float64); int(flags) != discordFlagSuppressNotifications {
-		t.Fatalf("expected silent flags=%d on fast mirror, got %v", discordFlagSuppressNotifications, fastMirror.Payload["flags"])
-	}
-
-	// 2. Web turn with /ping posts silent prompt quote (4096) + loud reply (no 4096) with Open in Fleet link directly in #general.
-	if _, _, err := eng.EnqueueUserMessage("general", "/ping build report", ""); err != nil {
-		t.Fatal(err)
-	}
-	quotePost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
-		c, _ := p.Payload["content"].(string)
-		return p.ChannelID == "555555555555555555" && strings.Contains(c, "> **You:**")
-	})
-	if flags, _ := quotePost.Payload["flags"].(float64); int(flags) != discordFlagSuppressNotifications {
-		t.Fatalf("expected silent flags=%d on web prompt quote even for loud reply, got %v", discordFlagSuppressNotifications, quotePost.Payload["flags"])
-	}
-	pingPost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
-		c, _ := p.Payload["content"].(string)
-		return p.ChannelID == "555555555555555555" && strings.Contains(c, "Report generated and ready for review.")
-	})
-	if flags, _ := pingPost.Payload["flags"].(float64); int(flags) != 0 {
-		t.Fatalf("expected loud notification NOT suppressed, got flags=%v", pingPost.Payload["flags"])
-	}
-	pingContent, _ := pingPost.Payload["content"].(string)
-	if !strings.HasPrefix(pingContent, "Report generated and ready for review.") {
-		t.Fatalf("expected clean watch-first headline, got %q", pingContent)
-	}
-	comps, _ := pingPost.Payload["components"].([]any)
-	if len(comps) != 1 || !strings.Contains(fmt.Sprint(comps[0]), "http://127.0.0.1:4771/#chat/general?msg=") {
-		t.Fatalf("expected Open in Fleet deep-link button on loud channel alert, got %+v", pingPost.Payload["components"])
-	}
-}
-
 func TestDiscordChoiceButtonsAndWatchHeadline(t *testing.T) {
 	t.Parallel()
 	disc := newMockDiscordServer(t)
@@ -2007,7 +1897,7 @@ func TestDiscordChoiceButtonsAndWatchHeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := eng.EnqueueUserMessage("general", "$ci-timeout check failure", ""); err != nil {
+	if _, _, err := eng.EnqueueUserMessageWithTopic("general", "$ci-timeout check failure", UserMessageOptions{Source: "discord"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2164,7 +2054,7 @@ func TestDiscordA2UIButtonAndOpenInFleetFallback(t *testing.T) {
 		t.Fatal("timed out waiting for Discord Gateway Identify")
 	}
 
-	if _, _, err := eng.EnqueueUserMessage("general", "check ops triage", ""); err != nil {
+	if _, _, err := eng.EnqueueUserMessageWithTopic("general", "check ops triage", UserMessageOptions{Source: "discord"}); err != nil {
 		t.Fatal(err)
 	}
 	post1 := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
@@ -2184,7 +2074,7 @@ func TestDiscordA2UIButtonAndOpenInFleetFallback(t *testing.T) {
 		t.Fatalf("expected fleet_choice custom_id on A2UI button, got %q", cid1)
 	}
 
-	if _, _, err := eng.EnqueueUserMessage("general", "show incident filter", ""); err != nil {
+	if _, _, err := eng.EnqueueUserMessageWithTopic("general", "show incident filter", UserMessageOptions{Source: "discord"}); err != nil {
 		t.Fatal(err)
 	}
 	post2 := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
@@ -2207,7 +2097,7 @@ func TestDiscordA2UIButtonAndOpenInFleetFallback(t *testing.T) {
 
 func TestDiscordSuggestPingsConditionalBriefingAndDismiss(t *testing.T) {
 	t.Parallel()
-	discCfg := DiscordConfig{}
+	notifCfg := NotificationsConfig{}
 	eventsCfg := EventsConfig{
 		Timezone:        "UTC",
 		QuietHoursStart: "23:00",
@@ -2216,25 +2106,25 @@ func TestDiscordSuggestPingsConditionalBriefingAndDismiss(t *testing.T) {
 	daytime := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
 	nighttime := time.Date(2026, 12, 1, 2, 0, 0, 0, time.UTC)
 
-	if !shouldSendDiscordPingForTurnCore(discCfg, eventsCfg, turnOptions{TriggerSource: "event_batch", ProactiveDecision: "suggest"}, "Item needs check", nil, false, daytime, false) {
-		t.Fatal("expected suggest turn outside quiet hours to ping #pings")
+	if !shouldNotifyForTurnCore(notifCfg, eventsCfg, turnOptions{TriggerSource: "event_batch", ProactiveDecision: "suggest"}, "Item needs check", nil, false, daytime, false) {
+		t.Fatal("expected suggest turn outside quiet hours to notify")
 	}
-	if shouldSendDiscordPingForTurnCore(discCfg, eventsCfg, turnOptions{TriggerSource: "event_batch", ProactiveDecision: "suggest"}, "Item needs check", nil, false, nighttime, false) {
-		t.Fatal("expected suggest turn during quiet hours not to ping #pings")
+	if shouldNotifyForTurnCore(notifCfg, eventsCfg, turnOptions{TriggerSource: "event_batch", ProactiveDecision: "suggest"}, "Item needs check", nil, false, nighttime, false) {
+		t.Fatal("expected suggest turn during quiet hours not to notify")
 	}
-	if shouldSendDiscordPingForTurnCore(discCfg, eventsCfg, turnOptions{TriggerSource: "event_batch", ProactiveDecision: "quiet_prep"}, "Checked logs", nil, false, daytime, false) {
-		t.Fatal("expected quiet_prep never to ping #pings")
+	if shouldNotifyForTurnCore(notifCfg, eventsCfg, turnOptions{TriggerSource: "event_batch", ProactiveDecision: "quiet_prep"}, "Checked logs", nil, false, daytime, false) {
+		t.Fatal("expected quiet_prep never to notify")
 	}
-	if shouldSendDiscordPingForTurnCore(discCfg, eventsCfg, turnOptions{TriggerSource: "event_digest"}, "Digest: main CI passed, no action needed.", nil, false, daytime, false) {
-		t.Fatal("expected FYI-only event_digest not to ping #pings")
+	if shouldNotifyForTurnCore(notifCfg, eventsCfg, turnOptions{TriggerSource: "event_digest"}, "Digest: main CI passed, no action needed.", nil, false, daytime, false) {
+		t.Fatal("expected FYI-only event_digest not to notify")
 	}
-	if !shouldSendDiscordPingForTurnCore(discCfg, eventsCfg, turnOptions{TriggerSource: "event_digest"}, "Action needed: review PR #42", nil, false, daytime, false) {
-		t.Fatal("expected affirmative 'Action needed' event_digest to ping #pings")
+	if !shouldNotifyForTurnCore(notifCfg, eventsCfg, turnOptions{TriggerSource: "event_digest"}, "Action needed: review PR #42", nil, false, daytime, false) {
+		t.Fatal("expected affirmative 'Action needed' event_digest to notify")
 	}
-	if !shouldSendDiscordPingForTurnCore(discCfg, eventsCfg, turnOptions{TriggerSource: "event_digest"}, "Morning briefing\n\nNeeds your attention\n- Reply to Martin", nil, false, daytime, false) {
-		t.Fatal("expected actionable event_digest to ping #pings")
+	if !shouldNotifyForTurnCore(notifCfg, eventsCfg, turnOptions{TriggerSource: "event_digest"}, "Morning briefing\n\nNeeds your attention\n- Reply to Martin", nil, false, daytime, false) {
+		t.Fatal("expected actionable event_digest to notify")
 	}
-	if shouldSendDiscordPingForTurnCore(discCfg, eventsCfg, turnOptions{TriggerSource: "event_digest"}, "Morning briefing\n\nNeeds your attention", nil, false, nighttime, false) {
+	if shouldNotifyForTurnCore(notifCfg, eventsCfg, turnOptions{TriggerSource: "event_digest"}, "Morning briefing\n\nNeeds your attention", nil, false, nighttime, false) {
 		t.Fatal("expected actionable event_digest suppressed during quiet hours")
 	}
 
@@ -2249,7 +2139,7 @@ func TestDiscordSuggestPingsConditionalBriefingAndDismiss(t *testing.T) {
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "00:00"
 	cfg.Events.QuietHoursEnd = "00:00"
-	cfg.Events.Alerting.DefaultPolicy.DiscordPing = "smart"
+	cfg.Events.Alerting.DefaultPolicy.NotifyMode = "smart"
 	cfg.Discord.Channels["work"] = "666666666666666666"
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
@@ -2298,20 +2188,21 @@ func TestDiscordSuggestPingsConditionalBriefingAndDismiss(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// First suggest turn notifies loudly in #work with choices + Dismiss + Open in Fleet.
-	eng.mirrorTurnToDiscord(t.Context(), eng.Config(), opsCh, turnOptions{
+	tok, err := eng.resolveDiscordBotToken(t.Context(), eng.Config().Discord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deepLink := buildFleetMessageDeepLink(cfg.Discord.FleetBaseURL, opsCh.ID, top.ID, msg.ID)
+	eng.deliverAssistantReply(t.Context(), tok, opsCh.ID, turnOptions{
 		TopicID:           top.ID,
 		TriggerSource:     "event_batch",
 		ProactiveDecision: "suggest",
-	}, msg.ID, msg.Content, widgets)
+	}, msg.ID, "666666666666666666", deepLink, "", msg.Content, widgets)
 
 	pingPost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
 		c, _ := p.Payload["content"].(string)
 		return p.ChannelID == "666666666666666666" && strings.Contains(c, "Martin Kess DM needs your reply.")
 	})
-	if flags, _ := pingPost.Payload["flags"].(float64); int(flags) != 0 {
-		t.Fatalf("expected first suggest turn loud (no flags: 4096), got %v", pingPost.Payload["flags"])
-	}
 	comps, _ := pingPost.Payload["components"].([]any)
 	if len(comps) != 2 {
 		t.Fatalf("expected 2 component rows on #work card (choices + dismiss/link), got %+v", pingPost.Payload["components"])
@@ -2323,21 +2214,6 @@ func TestDiscordSuggestPingsConditionalBriefingAndDismiss(t *testing.T) {
 	dismissID, _ := row2Btns[0].(map[string]any)["custom_id"].(string)
 	if dismissID != "fleet_dismiss:"+top.ID {
 		t.Fatalf("expected fleet_dismiss:%s custom_id, got %q", top.ID, dismissID)
-	}
-
-	// Turn alert override silent posts silently with flags: 4096.
-	eng.mirrorTurnToDiscord(t.Context(), eng.Config(), opsCh, turnOptions{
-		TopicID:           top.ID,
-		TriggerSource:     "event_batch",
-		ProactiveDecision: "suggest",
-		TurnAlert:         &TurnAlertOverride{Level: "silent", Reason: "quiet_update"},
-	}, msg.ID, "Second suggest item.", widgets)
-	silentPost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
-		c, _ := p.Payload["content"].(string)
-		return p.ChannelID == "666666666666666666" && strings.Contains(c, "Second suggest item.")
-	})
-	if flags, _ := silentPost.Payload["flags"].(float64); int(flags) != discordFlagSuppressNotifications {
-		t.Fatalf("expected silent turn alert override (flags: 4096), got %v", silentPost.Payload["flags"])
 	}
 
 	// Clicking Dismiss marks topic done, clears needs_user, and updates Discord message (type 7).
@@ -2390,11 +2266,8 @@ func TestDiscordPingEventRulesAndSnoozeMuteButtons(t *testing.T) {
 	cfg.Events.Timezone = "UTC"
 	cfg.Events.QuietHoursStart = "00:00"
 	cfg.Events.QuietHoursEnd = "00:00"
-	cfg.Events.Alerting.DefaultPolicy.DiscordPing = "smart"
+	cfg.Events.Alerting.DefaultPolicy.NotifyMode = "smart"
 	cfg.Discord.Enabled = true
-	cfg.Events.Timezone = "UTC"
-	cfg.Events.QuietHoursStart = "00:00"
-	cfg.Events.QuietHoursEnd = "00:00"
 	cfg.Discord.AuthorizedUserID = "222222222222222222"
 	cfg.Discord.Channels = map[string]string{"work": "666666666666666666"}
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
@@ -2410,11 +2283,11 @@ func TestDiscordPingEventRulesAndSnoozeMuteButtons(t *testing.T) {
 
 	// 1. Ping routing rules: agent.transition pings, fyi does not.
 	daytime := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
-	if !shouldSendDiscordPingForTurnCore(cfg.Discord, cfg.Events, turnOptions{TriggerSource: "event", EventType: "agent.transition"}, "Stuck", nil, false, daytime, false) {
-		t.Fatal("expected agent.transition event turn to trigger Discord ping")
+	if !shouldNotifyForTurnCore(cfg.Notifications, cfg.Events, turnOptions{TriggerSource: "event", EventType: "agent.transition"}, "Stuck", nil, false, daytime, false) {
+		t.Fatal("expected agent.transition event turn to trigger notification")
 	}
-	if shouldSendDiscordPingForTurnCore(cfg.Discord, cfg.Events, turnOptions{TriggerSource: "event_batch", ProactiveDecision: "fyi"}, "FYI", nil, false, daytime, false) {
-		t.Fatal("expected fyi batch not to trigger Discord ping")
+	if shouldNotifyForTurnCore(cfg.Notifications, cfg.Events, turnOptions{TriggerSource: "event_batch", ProactiveDecision: "fyi"}, "FYI", nil, false, daytime, false) {
+		t.Fatal("expected fyi batch not to trigger notification")
 	}
 
 	// 2. Topic with Slack binding gets Snooze 4h and Mute buttons in Discord ping.
@@ -2441,11 +2314,16 @@ func TestDiscordPingEventRulesAndSnoozeMuteButtons(t *testing.T) {
 		ChannelID: opsCh.ID, ContextEpoch: opsCh.ContextEpoch, TopicID: top.ID,
 		Role: "assistant", Content: "Needs reply in #eng.",
 	})
-	eng.mirrorTurnToDiscord(t.Context(), eng.Config(), opsCh, turnOptions{
+	tok, err := eng.resolveDiscordBotToken(t.Context(), eng.Config().Discord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deepLink := buildFleetMessageDeepLink(cfg.Discord.FleetBaseURL, opsCh.ID, top.ID, msg.ID)
+	eng.deliverAssistantReply(t.Context(), tok, opsCh.ID, turnOptions{
 		TopicID:           top.ID,
 		TriggerSource:     "event_batch",
 		ProactiveDecision: "suggest",
-	}, msg.ID, "Needs reply in #eng.", nil)
+	}, msg.ID, cfg.Discord.Channels["work"], deepLink, "", "Needs reply in #eng.", nil)
 
 	pingPost := waitForPost(t, disc.postCh, 5*time.Second, func(p recordedDiscordPost) bool {
 		c, _ := p.Payload["content"].(string)
@@ -2537,66 +2415,6 @@ func TestSyncDiscordSkipsDeletedChannel(t *testing.T) {
 	}
 	if _, err := eng.store.GetChannel("pings"); err == nil {
 		t.Fatalf("expected legacy #pings not created in assistant store")
-	}
-}
-
-func TestDiscordMultiChunkLoudReplyOnlyNotifiesFirstChunk(t *testing.T) {
-	t.Parallel()
-	disc := newMockDiscordServer(t)
-	defer disc.Close()
-
-	eng, cfg := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
-		http.NotFound(w, r)
-	}, disc)
-
-	ch, err := eng.store.GetChannel("general")
-	if err != nil {
-		t.Fatal(err)
-	}
-	longBody := strings.Repeat("Build step detail line that repeats to exceed Discord 1900-char chunking.\n", 35)
-	msg, err := eng.store.AppendMessage(Message{
-		ChannelID:    ch.ID,
-		ContextEpoch: ch.ContextEpoch,
-		Role:         "assistant",
-		Content:      longBody,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	notified := eng.mirrorTurnToDiscord(t.Context(), cfg, *ch, turnOptions{
-		TriggerSource:   "web",
-		TriggerUserText: "run full diagnostic report",
-		NotifyOnDone:    true,
-	}, msg.ID, longBody, nil)
-	if !notified {
-		t.Fatal("expected NotifyOnDone multi-chunk turn to report notified=true")
-	}
-
-	var posts []recordedDiscordPost
-	deadline := time.After(3 * time.Second)
-	for len(posts) < 3 {
-		select {
-		case p := <-disc.postCh:
-			if p.ChannelID == cfg.Discord.Channels["general"] {
-				posts = append(posts, p)
-			}
-		case <-deadline:
-			t.Fatalf("expected quote + >=2 chunks, got %d posts", len(posts))
-		}
-	}
-	// First post is the mirrored web prompt quote (always silent 4096).
-	if quoteFlags, _ := posts[0].Payload["flags"].(float64); int(quoteFlags) != discordFlagSuppressNotifications {
-		t.Fatalf("expected prompt quote flags=%d, got %v", discordFlagSuppressNotifications, posts[0].Payload["flags"])
-	}
-	// Chunk 0 omits flags (loud), while Chunk 1+ carry flags: 4096 so multi-chunk replies buzz once.
-	if _, hasFlags := posts[1].Payload["flags"]; hasFlags {
-		t.Fatalf("expected chunk 0 to omit flags (loud), got %v", posts[1].Payload["flags"])
-	}
-	for i := 2; i < len(posts); i++ {
-		if f, _ := posts[i].Payload["flags"].(float64); int(f) != discordFlagSuppressNotifications {
-			t.Fatalf("expected chunk %d to carry flags=%d, got %v", i-1, discordFlagSuppressNotifications, posts[i].Payload["flags"])
-		}
 	}
 }
 

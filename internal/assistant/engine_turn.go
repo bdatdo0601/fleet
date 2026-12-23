@@ -34,6 +34,7 @@ type turnOptions struct {
 	SandboxMode             string
 	NotifyOnDone            bool
 	TriggerSource           string
+	ReplyToDiscord          bool
 	TriggerActor            string
 	TriggerDigestID         string
 	TriggerEventIDs         []int64

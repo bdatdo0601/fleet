@@ -180,38 +180,34 @@ type MCPServerConfig struct {
 	RequireApprovalTools []string          `json:"require_approval_tools,omitempty"`
 }
 
-// NotificationsConfig configures outbound-only notifications (e.g. Discord Webhook into read-only alert channels).
+// NotificationsConfig configures outbound Web Push notifications for Fleet PWA clients.
 type NotificationsConfig struct {
-	Enabled              bool              `json:"enabled"`
-	FleetBaseURL         string            `json:"fleet_base_url,omitempty"`
-	DiscordWebhookOPRef  string            `json:"discord_webhook_op_ref,omitempty"`
-	DiscordChannelOPRefs map[string]string `json:"discord_channel_op_refs,omitempty"`
-	NotifyApprovals      *bool             `json:"notify_approvals,omitempty"`
-	MinPriority          string            `json:"min_priority,omitempty"`
+	Enabled               bool   `json:"enabled"`
+	FleetBaseURL          string `json:"fleet_base_url,omitempty"`
+	NotifyApprovals       *bool  `json:"notify_approvals,omitempty"`
+	MinPriority           string `json:"min_priority,omitempty"`
+	AsyncNotifyMinSeconds int    `json:"async_notify_min_seconds,omitempty"`
 }
 
 const (
 	// DefaultDiscordCategoryName is the Discord server category used to group auto-synced Fleet channels.
 	DefaultDiscordCategoryName = "Fleet Assistant"
-	// DefaultDiscordAsyncPingMinSec is the elapsed turn duration threshold for Web-to-Discord done pings.
-	DefaultDiscordAsyncPingMinSec = 30
+	// DefaultAsyncNotifyMinSec is the elapsed turn duration threshold for Web/chat async done notifications.
+	DefaultAsyncNotifyMinSec = 30
 )
 
-// DiscordConfig configures the outbound Discord Gateway bot for two-way 1-to-1 channel sync & approvals.
+// DiscordConfig configures the outbound Discord Gateway bot for direct Discord chat, slash commands, channel sync, and approvals.
 type DiscordConfig struct {
-	Enabled             bool              `json:"enabled"`
-	BotTokenOPRef       string            `json:"bot_token_op_ref,omitempty"`
-	AuthorizedUserID    string            `json:"authorized_user_id,omitempty"`
-	GuildID             string            `json:"guild_id,omitempty"`
-	CategoryName        string            `json:"category_name,omitempty"`
-	AutoSyncChannels    *bool             `json:"auto_sync_channels,omitempty"`
-	Channels            map[string]string `json:"channels,omitempty"`
-	AllowApprovals      *bool             `json:"allow_approvals,omitempty"`
-	AutoApprove         bool              `json:"auto_approve,omitempty"`
-	MirrorWebTurns      *bool             `json:"mirror_web_turns,omitempty"`
-	SilentWebMirrors    *bool             `json:"silent_web_mirrors,omitempty"`
-	AsyncPingMinSeconds int               `json:"async_ping_min_seconds,omitempty"`
-	FleetBaseURL        string            `json:"fleet_base_url,omitempty"`
+	Enabled          bool              `json:"enabled"`
+	BotTokenOPRef    string            `json:"bot_token_op_ref,omitempty"`
+	AuthorizedUserID string            `json:"authorized_user_id,omitempty"`
+	GuildID          string            `json:"guild_id,omitempty"`
+	CategoryName     string            `json:"category_name,omitempty"`
+	AutoSyncChannels *bool             `json:"auto_sync_channels,omitempty"`
+	Channels         map[string]string `json:"channels,omitempty"`
+	AllowApprovals   *bool             `json:"allow_approvals,omitempty"`
+	AutoApprove      bool              `json:"auto_approve,omitempty"`
+	FleetBaseURL     string            `json:"fleet_base_url,omitempty"`
 }
 
 // CredentialPolicy defines a zero-exposure 1Password HTTP credential alias.

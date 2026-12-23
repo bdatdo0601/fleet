@@ -195,11 +195,19 @@ func TestReadReceiptApprovalImmediateWhenAwayAndSendsAfterGraceTimeout(t *testin
 	eng, cfg := setupDiscordTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	}, disc)
+	cfg.Notifications.Enabled = true
 	// Long grace window proves away/different-channel cases do NOT wait.
 	eng.readReceiptGraceOverride = 5 * time.Second
 	if _, err := eng.UpdateConfig(cfg, false); err != nil {
 		t.Fatal(err)
 	}
+	notifiedCh := make(chan Notification, 4)
+	eng.notifyMu.Lock()
+	eng.notifier = testNotifier(func(_ context.Context, n Notification) error {
+		notifiedCh <- n
+		return nil
+	})
+	eng.notifyMu.Unlock()
 
 	sub := eng.Subscribe()
 	defer eng.Unsubscribe(sub)
@@ -219,14 +227,17 @@ func TestReadReceiptApprovalImmediateWhenAwayAndSendsAfterGraceTimeout(t *testin
 	}, turnOptions{TriggerSource: "web"}); err != nil {
 		t.Fatal(err)
 	}
-	post := waitForPost(t, disc.postCh, 1500*time.Millisecond, func(p recordedDiscordPost) bool {
-		return p.ChannelID == cfg.Discord.Channels["general"]
-	})
+	var got Notification
+	select {
+	case got = <-notifiedCh:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("timed out waiting for immediate approval notification when away")
+	}
 	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
 		t.Fatalf("expected immediate dispatch when user views another channel, took %s", elapsed)
 	}
-	if !strings.Contains(fmtJSON(post.Payload), "host_write_file") {
-		t.Fatalf("expected host_write_file approval payload, got %+v", post.Payload)
+	if !strings.Contains(got.Title, "host_write_file") {
+		t.Fatalf("expected host_write_file approval notification, got %+v", got)
 	}
 
 	// Now test active viewer on #general who never acks: dispatches once grace expires.
@@ -240,9 +251,14 @@ func TestReadReceiptApprovalImmediateWhenAwayAndSendsAfterGraceTimeout(t *testin
 	}, turnOptions{TriggerSource: "web"}); err != nil {
 		t.Fatal(err)
 	}
-	_ = waitForPost(t, disc.postCh, 2*time.Second, func(p recordedDiscordPost) bool {
-		return p.ChannelID == cfg.Discord.Channels["general"] && strings.Contains(fmtJSON(p.Payload), "stepped away")
-	})
+	select {
+	case got = <-notifiedCh:
+		if !strings.Contains(got.Summary, "stepped away") {
+			t.Fatalf("expected stepped away summary, got %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for grace-expired approval notification")
+	}
 }
 
 func TestReadReceiptDecidingApprovalCancelsPendingDiscordAlert(t *testing.T) {
@@ -334,7 +350,7 @@ func TestReadReceiptFrontierEscalationNotSuppressedByUserMessageWatermark(t *tes
 		Probability:    0.92,
 		TopicHint:      "needs deep architecture reasoning",
 	}, turnOptions{
-		TriggerSource: "web",
+		TriggerSource: "discord",
 		UserMessageID: userMsg.ID,
 	}); err != nil {
 		t.Fatal(err)
@@ -385,7 +401,7 @@ func TestReadReceiptSuppressesTurnPing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Simulate Web Console acknowledging message while mirrorTurnToDiscord waits in grace window.
+	// Simulate Web Console acknowledging message while notifyTurnCompletion waits in grace window.
 	go func() {
 		time.Sleep(25 * time.Millisecond)
 		_, _ = eng.RecordReadReceipt(ReadReceiptInput{
@@ -399,23 +415,16 @@ func TestReadReceiptSuppressesTurnPing(t *testing.T) {
 		TriggerSource: "web",
 		NotifyOnDone:  true,
 	}
-	pingSent := eng.mirrorTurnToDiscord(t.Context(), eng.Config(), *ch, opts, msg.ID, msg.Content, nil)
-	if pingSent {
-		t.Fatal("expected pingSent=false when user marked assistant response read within grace window")
-	}
+	eng.notifyTurnCompletion(t.Context(), eng.Config(), *ch, opts, msg.ID, msg.Content, nil)
 
-	mirrorPost := waitForPost(t, disc.postCh, 2*time.Second, func(p recordedDiscordPost) bool {
-		return p.ChannelID == "555555555555555555"
-	})
-	if flags, _ := mirrorPost.Payload["flags"].(float64); int(flags) != discordFlagSuppressNotifications {
-		t.Fatalf("expected silent channel mirror flags=%d, got %v", discordFlagSuppressNotifications, mirrorPost.Payload["flags"])
-	}
 	select {
 	case p := <-disc.postCh:
-		t.Fatalf("expected only one silent mirror post, got extra post %+v", p)
+		t.Fatalf("expected web turn never to post to Discord, got %+v", p)
 	case <-time.After(100 * time.Millisecond):
 	}
-	_ = webhookCalls.Load()
+	if webhookCalls.Load() != 0 {
+		t.Fatalf("expected 0 notifier calls when user marked assistant response read within grace window, got %d", webhookCalls.Load())
+	}
 }
 
 func TestReadReceiptSuppressesOutboxAndDispatchNotificationGate(t *testing.T) {

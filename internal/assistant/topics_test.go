@@ -607,12 +607,10 @@ func TestDiscordTopicCommandsAndMessageReferenceReply(t *testing.T) {
 		t.Fatalf("expected /done $dns-fix to mark topic done, got %+v", gotTop)
 	}
 
-	// 4. Bot mirror records multiple external chunk IDs -> native reply to chunk 2 links to that assistant message & topic!
-	mirrorTrue := true
-	mirrorCfg := eng.Config()
-	mirrorCfg.Discord = dCfg
-	mirrorCfg.Discord.BotTokenOPRef = "op://Fleet-Agent/DiscordBot/token"
-	mirrorCfg.Discord.MirrorWebTurns = &mirrorTrue
+	// 4. Bot reply records multiple external chunk IDs -> native reply to chunk 2 links to that assistant message & topic!
+	replyCfg := eng.Config()
+	replyCfg.Discord = dCfg
+	replyCfg.Discord.BotTokenOPRef = "op://Fleet-Agent/DiscordBot/token"
 	eng.opReader = func(_ context.Context, _ string) (string, error) { return "tok", nil }
 	top2, _ := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: 1, Title: "Hotel Booking", Slug: "hotel-booking"})
 	botMsg, _ := eng.store.AppendMessage(Message{
@@ -621,9 +619,9 @@ func TestDiscordTopicCommandsAndMessageReferenceReply(t *testing.T) {
 	discMu.Lock()
 	posted = nil
 	discMu.Unlock()
-	eng.mirrorTurnToDiscord(t.Context(), mirrorCfg, Channel{ID: "general"}, turnOptions{
+	eng.replyTurnToDiscord(t.Context(), replyCfg, Channel{ID: "general"}, turnOptions{
 		TopicID:       top2.ID,
-		TriggerSource: "web",
+		TriggerSource: "discord",
 	}, botMsg.ID, botMsg.Content, nil)
 
 	eng.handleDiscordMessageCreate(t.Context(), "tok", dCfg, discordMessage{

@@ -322,7 +322,11 @@ func (e *Engine) finishTurnSuccess(ctx context.Context, cfg Config, ch Channel, 
 		e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ch.ID, TopicID: opts.TopicID})
 	}
 	e.spawnBG(ctx, observerBGTimeout, func(bgCtx context.Context) {
-		_ = e.mirrorTurnToDiscord(bgCtx, cfg, ch, opts, msg.ID, msg.Content, widgets)
+		if opts.TriggerSource == "discord" || opts.ReplyToDiscord {
+			e.replyTurnToDiscord(bgCtx, cfg, ch, opts, msg.ID, msg.Content, widgets)
+		} else {
+			e.notifyTurnCompletion(bgCtx, cfg, ch, opts, msg.ID, msg.Content, widgets)
+		}
 		if opts.TopicID != "" && e.store != nil {
 			tailCnt := 0
 			if tailMsgs, tErr := e.store.ListTopicContextMessages(ch.ID, ch.ContextEpoch, opts.TopicID, 200); tErr == nil {

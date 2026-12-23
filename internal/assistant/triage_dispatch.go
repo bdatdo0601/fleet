@@ -22,13 +22,12 @@ type resolvedTriageCard struct {
 }
 
 type triageChannelNotifySummary struct {
-	Titles          []string
-	DigestIDs       []string
-	BriefingIDs     []string
-	Decision        NotificationDecision
-	ActorType       string
-	ActorID         string
-	DiscordMirrored bool
+	Titles      []string
+	DigestIDs   []string
+	BriefingIDs []string
+	Decision    NotificationDecision
+	ActorType   string
+	ActorID     string
 }
 
 func (e *Engine) applyIntraSweepCorrelation(card *resolvedTriageCard, sweepKeyToBriefing map[string]string) {
@@ -887,15 +886,13 @@ func (e *Engine) stageBriefingDelivery(
 		FYI:              false,
 		TurnStaticAllow:  true,
 		TurnAlert:        override,
-		HasDiscordCh:     true,
-		MirrorAllowed:    true,
 		WebViewingTarget: viewingTarget,
 		WebActiveOther:   activeOther,
 		QuietHours:       quietNow,
 		ChannelPolicy:    pol,
 		Now:              now,
 		BaseReason:       "triage_" + notifyMode,
-	}, cfg.Discord.AuthorizedUserID)
+	})
 
 	sum := notifyByChannel[chID]
 	if sum == nil {

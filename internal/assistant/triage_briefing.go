@@ -138,19 +138,19 @@ func (e *Engine) emitChannelOutboxRollup(ctx context.Context, cfg Config, chID s
 		NotifyAction:  string(dec.Action),
 		NotifyActor:   actorLabel,
 		NotifyReason:  dec.Reason,
-		Delivered:     dec.Action == NotifyActionSilent && !cfg.Discord.Enabled,
+		Delivered:     dec.Action == NotifyActionSilent,
 	})
 	if oErr != nil {
 		return
 	}
 	e.publishEvent(StreamEvent{Type: "outbox", ChannelID: chID, Data: item})
-	if loud && (sum.DiscordMirrored || cfg.Notifications.Enabled) {
+	if loud && cfg.Notifications.Enabled {
 		e.recordLoudPing(now)
 	}
 	if item.Delivered || dec.Action == NotifyActionDefer || !priorityMeetsMin(item.Priority, cfg.Notifications.MinPriority) {
 		return
 	}
-	if cfg.Discord.Enabled || cfg.Notifications.Enabled {
+	if cfg.Notifications.Enabled {
 		e.spawnBG(ctx, 10*time.Second, func(nCtx context.Context) {
 			e.dispatchPreEvaluatedOutboxNotification(nCtx, cfg, item, dec)
 		})

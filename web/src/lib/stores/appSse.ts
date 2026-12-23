@@ -17,6 +17,7 @@ export interface SseHostCallbacks {
   getRoute: () => string;
   getActiveChatChannel: () => string;
   getAlertsActive: () => boolean;
+  getWebPushSubscribed: () => boolean;
   getOverview: () => OverviewData | null;
   getSseStatus: () => SseStatus;
   setSseStatus: (status: SseStatus) => void;
@@ -52,6 +53,7 @@ function handleOutboxSSE(host: SseHostCallbacks, payload: JsonObject) {
   } else {
     showBrowserAlert({
       alertsActive: host.getAlertsActive(),
+      webPushSubscribed: host.getWebPushSubscribed(),
       title,
       body,
       channelID: ch,
@@ -80,6 +82,7 @@ function notifyApprovalNeeded(
   if (document.hidden) {
     showBrowserAlert({
       alertsActive: host.getAlertsActive(),
+      webPushSubscribed: host.getWebPushSubscribed(),
       title: `Approval needed (#${ch})`,
       body: summary || toolName,
       channelID: ch,
@@ -175,6 +178,7 @@ export interface SseStoreAdapter {
   route: string;
   activeChatChannel: string;
   alertsActive: boolean;
+  webPushSubscribed: boolean;
   overview: OverviewData | null;
   sseStatus: SseStatus;
   lastNonFatalError: string;
@@ -193,6 +197,7 @@ export function createSseHostCallbacks(store: SseStoreAdapter) {
     getRoute: () => store.route,
     getActiveChatChannel: () => store.activeChatChannel,
     getAlertsActive: () => store.alertsActive,
+    getWebPushSubscribed: () => store.webPushSubscribed,
     getOverview: () => store.overview,
     getSseStatus: () => store.sseStatus,
     setSseStatus: (status) => {

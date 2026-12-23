@@ -61,6 +61,7 @@ func registerAssistantRoutes(
 		return
 	}
 	registerAssistantAdminRoutes(mux, eng, route)
+	registerAssistantPushRoutes(mux, eng, route)
 	registerAssistantVoiceRoutes(mux, eng, route)
 	registerAssistantWidgetRoutes(mux, eng, route)
 	registerAssistantChatRoutes(mux, eng, route)

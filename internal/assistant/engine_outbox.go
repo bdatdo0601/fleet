@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -16,7 +17,7 @@ func (e *Engine) activeNotifier(cfg NotificationsConfig) Notifier {
 	if custom != nil {
 		return custom
 	}
-	return NewDiscordWebhookNotifier(cfg, e.getOPReader(), nil)
+	return NewWebPushNotifier(e.store, cfg, nil)
 }
 
 func (e *Engine) dispatchNotification(ctx context.Context, n Notification) error {
@@ -31,9 +32,6 @@ func (e *Engine) dispatchNotification(ctx context.Context, n Notification) error
 }
 
 func canDeliverOutboxExternally(cfg Config, item OutboxItem) bool {
-	if cfg.Discord.Enabled && item.ChannelID != "events" && resolveDiscordTargetChannelID(cfg.Discord, item.ChannelID, true) != "" {
-		return true
-	}
 	return cfg.Notifications.Enabled && priorityMeetsMin(item.Priority, cfg.Notifications.MinPriority)
 }
 
@@ -166,8 +164,6 @@ func (e *Engine) dispatchOutboxNotificationAt(ctx context.Context, item OutboxIt
 		Urgent:           prio == "urgent",
 		FYI:              prio == "low",
 		TurnAlert:        turnAlert,
-		HasDiscordCh:     resolveDiscordTargetChannelID(cfg.Discord, item.ChannelID, true) != "",
-		MirrorAllowed:    true,
 		WebViewingTarget: viewingTarget,
 		WebActiveOther:   activeOther,
 		QuietHours:       quietNow,
@@ -175,7 +171,7 @@ func (e *Engine) dispatchOutboxNotificationAt(ctx context.Context, item OutboxIt
 		Now:              now,
 		ExpiresAt:        expiresAt,
 		BaseReason:       "outbox",
-	}, cfg.Discord.AuthorizedUserID)
+	})
 
 	if item.NotifyActor == "" {
 		actorLabel := formatOutboxActorLabel(actorType, actorID)
@@ -191,7 +187,7 @@ func (e *Engine) FlushDeferredOutboxNotifications(ctx context.Context, now time.
 		return 0
 	}
 	cfg := e.Config()
-	if inQuietHours(cfg.Events, now) || (!cfg.Discord.Enabled && !cfg.Notifications.Enabled) {
+	if inQuietHours(cfg.Events, now) || !cfg.Notifications.Enabled {
 		return 0
 	}
 	items, err := e.store.ListOutbox(50, true)
@@ -230,15 +226,22 @@ func (e *Engine) FlushDeferredOutboxNotifications(ctx context.Context, now time.
 	return sent
 }
 
-// TestNotification verifies that configured Discord Webhook notifications resolve and deliver cleanly.
+// TestNotification sends a synthetic Web Push notification to all subscribed browsers.
 func (e *Engine) TestNotification(ctx context.Context) error {
+	e.notifyMu.RLock()
+	hasCustom := e.notifier != nil
+	e.notifyMu.RUnlock()
+	if !hasCustom && (e.store == nil || e.store.CountPushSubscriptions() == 0) {
+		return newErr("no Web Push subscriptions registered; enable alerts on a device first", http.StatusBadRequest)
+	}
 	cfg := e.Config()
 	return e.activeNotifier(cfg.Notifications).Send(ctx, Notification{
 		Category:  "test",
 		ChannelID: "general",
 		Priority:  "normal",
 		Title:     "Fleet Assistant Test Alert",
-		Summary:   "Outbound-only Discord webhook notifications are connected and working.",
+		Summary:   "Web Push notifications are connected and working.",
+		DeepLink:  buildFleetRelativeDeepLink("general", "", 0),
 		Fields: []NotificationField{
 			{Name: "Status", Value: "OK", Inline: true},
 		},

@@ -14,6 +14,7 @@ import type { CallerInfo, ModalOptions, OverviewData } from '../types';
 import {
   computeChatBadgeCount,
   computeOverviewBadgeCount,
+  getActiveWebPushSubscription,
   installAppLifecycle,
   installAutoRefreshInterval,
   isAlertsPermissionActive,
@@ -86,6 +87,7 @@ class AppStore {
   resolvedTheme = $state<'light' | 'dark'>('light');
   refreshMs = $state(15_000);
   alertsActive = $state(false);
+  webPushSubscribed = $state(false);
   installPrompt = $state<BeforeInstallPromptEvent | null>(null);
   drawerOpen = $state(false);
   controlsOpen = $state(false);
@@ -273,13 +275,26 @@ class AppStore {
 
   updateAlertsState() {
     this.alertsActive = isAlertsPermissionActive();
+
+    if (!this.alertsActive) {
+      this.webPushSubscribed = false;
+
+      return;
+    }
+
+    void getActiveWebPushSubscription().then((sub) => {
+      this.webPushSubscribed = Boolean(sub);
+    });
   }
 
   toggleAlerts() {
     return toggleBrowserAlertsState(
       this.alertsActive,
       (msg, kind) => this.toast(msg, kind),
-      () => this.updateAlertsState()
+      () => this.updateAlertsState(),
+      (subscribed) => {
+        this.webPushSubscribed = subscribed;
+      }
     );
   }
 

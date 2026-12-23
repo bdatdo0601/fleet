@@ -1,5 +1,7 @@
 /// <reference lib="webworker" />
 
+import { getStringProp, readJsonObject, safeParseJsonObject } from './lib/decode';
+
 export type ManifestObjectEntry = { url: string; revision?: string | null };
 
 export type ManifestEntry = string | ManifestObjectEntry;
@@ -11,6 +13,102 @@ export interface SwExtendableEvent {
 export interface SwFetchEvent extends SwExtendableEvent {
   request: Request;
   respondWith: (response: Response | PromiseLike<Response>) => void;
+}
+
+export interface SwPushData {
+  text: () => string;
+}
+
+export interface SwPushEvent extends SwExtendableEvent {
+  data?: SwPushData | null;
+}
+
+export interface SwPushNotificationData {
+  url: string;
+  channel_id: string;
+  topic_id: string;
+  approval_id: string;
+}
+
+export interface SwPushNavigateMessage {
+  type: 'fleet-push-navigate';
+  url: string;
+}
+
+export interface SwNotificationLike {
+  data?: SwPushNotificationData | null;
+  close: () => void;
+}
+
+export interface SwNotificationClickEvent extends SwExtendableEvent {
+  notification: SwNotificationLike;
+}
+
+export interface SwWindowClientLike {
+  url: string;
+  focus: () => Promise<void>;
+  postMessage: (message: SwPushNavigateMessage) => void;
+}
+
+export interface SwPushRuntime {
+  origin: string;
+  showNotification: (title: string, options: NotificationOptions) => Promise<void>;
+  matchAllClients: () => Promise<readonly SwWindowClientLike[]>;
+  openWindow: (url: string) => Promise<void>;
+}
+
+function readPushPayload(data: SwPushData | null | undefined) {
+  const fallback = {
+    title: 'Fleet Assistant',
+    body: '',
+    tag: 'fleet-general',
+    url: '/#chat/general',
+    channelId: 'general',
+    topicId: '',
+    approvalId: '',
+  };
+
+  if (!data) {
+    return fallback;
+  }
+
+  let rawText: string;
+
+  try {
+    rawText = data.text().trim();
+  } catch {
+    return fallback;
+  }
+
+  if (!rawText) {
+    return fallback;
+  }
+
+  const rec = safeParseJsonObject(rawText);
+
+  if (!rec) {
+    return { ...fallback, body: rawText };
+  }
+
+  const rawUrl = getStringProp(rec, 'url') || fallback.url;
+  const safeUrl = rawUrl.startsWith('/') ? rawUrl : fallback.url;
+
+  return {
+    title: getStringProp(rec, 'title') || fallback.title,
+    body: getStringProp(rec, 'body'),
+    tag: getStringProp(rec, 'tag') || fallback.tag,
+    url: safeUrl,
+    channelId: getStringProp(rec, 'channel_id') || fallback.channelId,
+    topicId: getStringProp(rec, 'topic_id'),
+    approvalId: getStringProp(rec, 'approval_id'),
+  };
+}
+
+function resolveNotificationTargetUrl(data: SwNotificationLike['data']) {
+  const rec = readJsonObject(data);
+  const raw = rec ? getStringProp(rec, 'url') : '';
+
+  return raw.startsWith('/') ? raw : '/#chat/general';
 }
 
 declare const self: ServiceWorkerGlobalScope & {
@@ -253,7 +351,11 @@ function useNetworkOnly(req: Request, url: URL, origin: string) {
   );
 }
 
-export function createSwHandlers(entries: readonly ManifestEntry[], origin: string) {
+export function createSwHandlers(
+  entries: readonly ManifestEntry[],
+  origin: string,
+  pushRuntime?: SwPushRuntime
+) {
   const cacheName = deriveSwCacheName(entries);
   const appShell = buildAppShellUrls(entries);
   const appShellSet = new Set(appShell);
@@ -319,13 +421,83 @@ export function createSwHandlers(entries: readonly ManifestEntry[], origin: stri
 
       event.respondWith(handleAppShellFetch(event, req, url, cacheName, appShellSet));
     },
+    onPush: (event: SwPushEvent) => {
+      if (!pushRuntime) {
+        return;
+      }
+
+      const payload = readPushPayload(event.data);
+
+      event.waitUntil(
+        pushRuntime.showNotification(payload.title, {
+          body: payload.body,
+          tag: payload.tag,
+          icon: '/assets/icon-192.png',
+          badge: '/assets/icon-192.png',
+          data: {
+            url: payload.url,
+            channel_id: payload.channelId,
+            topic_id: payload.topicId,
+            approval_id: payload.approvalId,
+          },
+        })
+      );
+    },
+    onNotificationClick: (event: SwNotificationClickEvent) => {
+      event.notification.close();
+
+      if (!pushRuntime) {
+        return;
+      }
+
+      const targetUrl = resolveNotificationTargetUrl(event.notification.data);
+
+      event.waitUntil(
+        pushRuntime.matchAllClients().then(async (clientList) => {
+          const sameOrigin = clientList.find((c) => {
+            try {
+              return new URL(c.url).origin === pushRuntime.origin;
+            } catch {
+              return false;
+            }
+          });
+
+          if (sameOrigin) {
+            await sameOrigin.focus();
+            sameOrigin.postMessage({ type: 'fleet-push-navigate', url: targetUrl });
+
+            return;
+          }
+
+          await pushRuntime.openWindow(targetUrl);
+        })
+      );
+    },
   };
 }
 
 if ('skipWaiting' in self) {
   const rawManifest = self.__WB_MANIFEST;
   const manifest: readonly ManifestEntry[] = Array.isArray(rawManifest) ? rawManifest : [];
-  const handlers = createSwHandlers(manifest, self.location.origin);
+
+  const handlers = createSwHandlers(manifest, self.location.origin, {
+    origin: self.location.origin,
+    showNotification: (title, options) => self.registration.showNotification(title, options),
+    matchAllClients: async () => {
+      const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+
+      return list.map((c) => ({
+        url: c.url,
+        focus: async () => {
+          await c.focus();
+        },
+        postMessage: (message: SwPushNavigateMessage) => c.postMessage(message),
+      }));
+    },
+    openWindow: async (url) => {
+      await self.clients.openWindow(url);
+    },
+  });
 
   self.addEventListener('install', (event: ExtendableEvent) => {
     handlers.onInstall(event, () => self.skipWaiting());
@@ -337,5 +509,13 @@ if ('skipWaiting' in self) {
 
   self.addEventListener('fetch', (event: FetchEvent) => {
     handlers.onFetch(event);
+  });
+
+  self.addEventListener('push', (event: PushEvent) => {
+    handlers.onPush(event);
+  });
+
+  self.addEventListener('notificationclick', (event: NotificationEvent) => {
+    handlers.onNotificationClick(event);
   });
 }

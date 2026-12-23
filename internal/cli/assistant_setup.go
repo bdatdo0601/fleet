@@ -35,7 +35,6 @@ type assistantSetupFlags struct {
 	discordAutoApprove    bool
 	discordAutoApproveSet bool
 	discordNoAutoApprove  bool
-	discordRef            string
 	fleetURL              string
 	discordBotRef         string
 	discordUserID         string
@@ -85,10 +84,6 @@ func applyAutoApproveSetupFlags(cfg *assistant.Config, opts assistantSetupFlags)
 }
 
 func applyDiscordSetupFlags(cfg *assistant.Config, opts assistantSetupFlags) error {
-	if opts.discordRef != "" {
-		cfg.Notifications.DiscordWebhookOPRef = strings.TrimSpace(opts.discordRef)
-		cfg.Notifications.Enabled = true
-	}
 	if opts.fleetURL != "" {
 		cfg.Notifications.FleetBaseURL = strings.TrimSpace(opts.fleetURL)
 		cfg.Discord.FleetBaseURL = strings.TrimSpace(opts.fleetURL)
@@ -359,8 +354,7 @@ func registerAssistantSetupFlags(fs *flag.FlagSet, opts *assistantSetupFlags) {
 	fs.BoolVar(&opts.noAutoApprove, "no-auto-approve", false, "require HITL approvals (disable global auto-approve)")
 	fs.BoolVar(&opts.discordAutoApprove, "discord-auto-approve", false, "bypass HITL approvals for Discord turns")
 	fs.BoolVar(&opts.discordNoAutoApprove, "discord-no-auto-approve", false, "disable Discord-specific auto-approve")
-	fs.StringVar(&opts.discordRef, "discord-webhook-op-ref", "", "1Password op:// ref for outbound Discord webhook notifications")
-	fs.StringVar(&opts.fleetURL, "fleet-url", "", "Fleet Console base URL used in Discord deep links")
+	fs.StringVar(&opts.fleetURL, "fleet-url", "", "Fleet Console base URL for deep links and VAPID subject")
 	fs.StringVar(&opts.discordBotRef, "discord-bot-token-op-ref", "", "1Password op:// ref for two-way Discord Gateway bot token")
 	fs.StringVar(&opts.discordUserID, "discord-user-id", "", "authorized Discord user snowflake ID for two-way bot")
 	fs.StringVar(&opts.discordGuildID, "discord-guild-id", "", "optional Discord server ID (auto-detected if bot is in one server)")

@@ -421,7 +421,6 @@ func buildContextClearedDiscordPayload(ch Channel, origin string, clearHistory b
 		desc = "Conversation context was cleared in **Fleet Console**. Messages above this note are no longer part of active context.\n\n*Discord history and long-term memory are preserved.*"
 	}
 	return map[string]any{
-		"flags": discordFlagSuppressNotifications,
 		"embeds": []map[string]any{{
 			"title":       "🧹 Context Cleared — New Conversation",
 			"description": desc,
@@ -429,27 +428,5 @@ func buildContextClearedDiscordPayload(ch Channel, origin string, clearHistory b
 			"footer":      map[string]string{"text": fmt.Sprintf("Fleet Assistant · #%s · Context #%d", ch.ID, ch.ContextEpoch)},
 			"timestamp":   time.Now().UTC().Format(time.RFC3339),
 		}},
-	}
-}
-
-func (e *Engine) postDiscordContextCleared(ctx context.Context, cfg Config, ch Channel, origin string, clearHistory bool) {
-	if !cfg.Discord.Enabled {
-		return
-	}
-	discChannelID := cfg.Discord.Channels[ch.ID]
-	if discChannelID == "" {
-		return
-	}
-	postCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	tok, err := e.resolveDiscordBotToken(postCtx, cfg.Discord)
-	if err != nil {
-		return
-	}
-	payload := buildContextClearedDiscordPayload(ch, origin, clearHistory)
-	msgID, pErr := e.discordClient().CreateMessage(postCtx, tok, discChannelID, payload)
-	e.warnErr("discord context cleared delivery failed", pErr, "channel_id", ch.ID)
-	if pErr == nil && msgID != "" {
-		e.warnErr("set discord cursor failed", e.store.SetDiscordCursor(ch.ID, discChannelID, msgID), "channel_id", ch.ID)
 	}
 }

@@ -1,5 +1,5 @@
 import { initUserActivityTracking, isUserActivelyViewing } from '../api';
-import { readErrorMessage } from '../decode';
+import { getStringProp, readErrorMessage, readJsonObject } from '../decode';
 import type { OverviewData } from '../types';
 import {
   type BeforeInstallPromptEvent,
@@ -10,9 +10,37 @@ import {
   type SseStatus,
   type ToastKind,
 } from './appTypes';
+import {
+  deletePushSubscriptionById,
+  getActiveWebPushSubscription,
+  isAlertsPermissionActive,
+  isIOSNonStandalone,
+  isWebPushSupported,
+  listPushSubscriptions,
+  type PushSubscriptionView,
+  subscribeWebPush,
+  syncExistingWebPushSubscription,
+  unsubscribeWebPush,
+  urlBase64ToUint8Array,
+} from './webPush';
+
+export {
+  deletePushSubscriptionById,
+  getActiveWebPushSubscription,
+  isAlertsPermissionActive,
+  isIOSNonStandalone,
+  isWebPushSupported,
+  listPushSubscriptions,
+  type PushSubscriptionView,
+  subscribeWebPush,
+  syncExistingWebPushSubscription,
+  unsubscribeWebPush,
+  urlBase64ToUint8Array,
+};
 
 export interface BrowserAlertOpts {
   alertsActive: boolean;
+  webPushSubscribed?: boolean;
   title: string;
   body: string;
   channelID: string;
@@ -49,26 +77,22 @@ export interface AppLifecycleHost {
   scheduleOverviewBadgeRefresh: () => void;
   refresh: () => Promise<void>;
   applyHashRoute: () => void;
+  navigate: (hash: string) => void;
   cleanupTimers: () => void;
-}
-
-export function isAlertsPermissionActive() {
-  if (typeof window === 'undefined') {
-    return false;
-  }
-
-  return (
-    localStorage.getItem('fleet_alerts') === '1' &&
-    typeof Notification !== 'undefined' &&
-    Notification.permission === 'granted'
-  );
 }
 
 export async function toggleBrowserAlertsState(
   currentlyActive: boolean,
   toast: (message: string, kind: ToastKind) => void,
-  syncState: () => void
+  syncState: () => void,
+  setWebPushSubscribed?: (subscribed: boolean) => void
 ) {
+  if (isIOSNonStandalone()) {
+    toast('On iOS/iPadOS, add Fleet to your Home Screen first to enable Web Push alerts', 'warn');
+
+    return;
+  }
+
   if (
     typeof window === 'undefined' ||
     !window.isSecureContext ||
@@ -80,9 +104,16 @@ export async function toggleBrowserAlertsState(
   }
 
   if (currentlyActive) {
+    try {
+      await unsubscribeWebPush();
+    } catch (err) {
+      toast(readErrorMessage(err, 'Failed to unsubscribe push'), 'warn');
+    }
+
     localStorage.setItem('fleet_alerts', '0');
+    setWebPushSubscribed?.(false);
     syncState();
-    toast('Desktop PWA alerts muted', 'info');
+    toast('Push & browser alerts muted on this device', 'info');
 
     return;
   }
@@ -101,8 +132,30 @@ export async function toggleBrowserAlertsState(
   }
 
   localStorage.setItem('fleet_alerts', '1');
+
+  if (isWebPushSupported()) {
+    try {
+      const ok = await subscribeWebPush();
+      setWebPushSubscribed?.(ok);
+      syncState();
+      toast('Web Push alerts enabled on this device', 'ok');
+
+      return;
+    } catch (err) {
+      setWebPushSubscribed?.(false);
+      syncState();
+      toast(
+        `Tab alerts enabled, but Web Push registration failed: ${readErrorMessage(err)}`,
+        'warn'
+      );
+
+      return;
+    }
+  }
+
+  setWebPushSubscribed?.(false);
   syncState();
-  toast('Desktop PWA alerts enabled', 'ok');
+  toast('Browser tab alerts enabled', 'ok');
 }
 
 export function computeChatBadgeCount(ov: OverviewData | null) {
@@ -133,7 +186,12 @@ export async function syncNavigatorAppBadge(count: number, onError: (msg: string
 }
 
 export function showBrowserAlert(opts: BrowserAlertOpts) {
-  if (typeof document === 'undefined' || !document.hidden || !opts.alertsActive) {
+  if (
+    typeof document === 'undefined' ||
+    !document.hidden ||
+    !opts.alertsActive ||
+    opts.webPushSubscribed
+  ) {
     return;
   }
 
@@ -299,8 +357,24 @@ export function installAppLifecycle(host: AppLifecycleHost) {
     host.toast('Fleet installed as app', 'ok');
   };
 
+  const onSwMessage = (ev: MessageEvent) => {
+    const data = readJsonObject(ev.data);
+
+    if (data && getStringProp(data, 'type') === 'fleet-push-navigate') {
+      const url = getStringProp(data, 'url');
+      const hashIdx = url.indexOf('#');
+
+      if (hashIdx >= 0) {
+        host.navigate(url.slice(hashIdx));
+      }
+    }
+  };
+
   window.addEventListener('beforeinstallprompt', onBeforeInstall);
   window.addEventListener('appinstalled', onAppInstalled);
+
+  const swContainer = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined;
+  swContainer?.addEventListener('message', onSwMessage);
 
   const savedRefresh = Number.parseInt(localStorage.getItem('fleet_refresh_ms') || '15000', 10);
   host.setAutoRefresh(Number.isNaN(savedRefresh) ? 15_000 : savedRefresh);
@@ -324,11 +398,13 @@ export function installAppLifecycle(host: AppLifecycleHost) {
   window.addEventListener('hashchange', onHashChange);
 
   void host.refresh();
+  void syncExistingWebPushSubscription();
 
   return () => {
     darkMedia?.removeEventListener('change', onDarkChange);
     window.removeEventListener('beforeinstallprompt', onBeforeInstall);
     window.removeEventListener('appinstalled', onAppInstalled);
+    swContainer?.removeEventListener('message', onSwMessage);
     window.removeEventListener('offline', onOffline);
     window.removeEventListener('fleet-overview-refresh', onOverviewRefresh);
     window.removeEventListener('hashchange', onHashChange);

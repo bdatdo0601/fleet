@@ -30,7 +30,7 @@ export type SettingsValidationSection = SettingsTabId | 'integrations' | 'sandbo
 export const SETTINGS_TABS: readonly { readonly id: SettingsTabId; readonly label: string }[] = [
   { id: 'general', label: 'General' },
   { id: 'models', label: 'Models & AI' },
-  { id: 'alerts', label: 'Alerts & Discord' },
+  { id: 'alerts', label: 'Alerts & Push' },
   { id: 'timers', label: 'Timers & Health' },
 ];
 
@@ -53,7 +53,6 @@ export type SettingsJsonFieldKey =
   | 'mcpServersJson'
   | 'haPathsJson'
   | 'credentialsJson'
-  | 'notifChannelRefsJson'
   | 'discChannelsJson';
 
 const DEFAULT_NOTIFY_STATES = ['idle', 'waiting_permission', 'waiting_question'];
@@ -117,8 +116,8 @@ function draftDiscordAndSandbox(cfg: AssistantConfig) {
     notifications: {
       enabled: Boolean(n.enabled),
       notify_approvals: n.notify_approvals !== false,
-      discord_webhook_op_ref: str(n.discord_webhook_op_ref),
       min_priority: str(n.min_priority, 'normal'),
+      async_notify_min_seconds: n.async_notify_min_seconds ?? 30,
     },
     discord: {
       enabled: Boolean(d.enabled),
@@ -129,9 +128,6 @@ function draftDiscordAndSandbox(cfg: AssistantConfig) {
       auto_sync_channels: d.auto_sync_channels !== false,
       allow_approvals: d.allow_approvals !== false,
       auto_approve: Boolean(d.auto_approve),
-      mirror_web_turns: d.mirror_web_turns !== false,
-      silent_web_mirrors: d.silent_web_mirrors !== false,
-      async_ping_min_seconds: d.async_ping_min_seconds ?? 30,
     },
     sandbox: {
       enabled: Boolean(sb.enabled),
@@ -179,7 +175,7 @@ function draftLocationAndEvents(cfg: AssistantConfig) {
       alerting: {
         smart_ping_gate: ev.alerting?.smart_ping_gate !== false,
         default_policy: {
-          discord_ping: str(pol.discord_ping, 'opt_in'),
+          notify_mode: str(pol.notify_mode || pol.discord_ping, 'opt_in'),
           channel_notify: str(pol.channel_notify, 'smart'),
         },
       },
@@ -206,7 +202,6 @@ export function createSettingsDraft(cfg: AssistantConfig = {}) {
     mcpServersJson: JSON.stringify(cfg.mcp_servers || [], null, 2),
     credentialsJson: '',
     haPathsJson: JSON.stringify(cfg.host_access?.paths || [], null, 2),
-    notifChannelRefsJson: JSON.stringify(cfg.notifications?.discord_channel_op_refs || {}, null, 2),
     discChannelsJson: JSON.stringify(cfg.discord?.channels || {}, null, 2),
   };
 }
@@ -245,7 +240,7 @@ function parseDraftJsonFields(d: SettingsDraft) {
     tab: SettingsValidationSection,
     field: SettingsJsonFieldKey,
     message: string,
-    detailsKey?: 'mcp' | 'creds' | 'notifRefs' | 'discChannels'
+    detailsKey?: 'mcp' | 'creds' | 'discChannels'
   ) => ({ ok: false as const, tab, field, message, detailsKey });
 
   const mcpServers = tryParse(() => parseJsonArray(d.mcpServersJson || '[]')).value;
@@ -268,14 +263,6 @@ function parseDraftJsonFields(d: SettingsDraft) {
     return fail('integrations', 'credentialsJson', 'Invalid credentials JSON', 'creds');
   }
 
-  const discordChannelOPRefs = d.notifChannelRefsJson.trim()
-    ? tryParse(() => parseJsonObject(d.notifChannelRefsJson)).value
-    : ({} satisfies JsonObject);
-
-  if (!discordChannelOPRefs) {
-    return fail('alerts', 'notifChannelRefsJson', 'Invalid Discord channel refs JSON', 'notifRefs');
-  }
-
   const discordChannels = d.discChannelsJson.trim()
     ? tryParse(() => parseJsonObject(d.discChannelsJson)).value
     : ({} satisfies JsonObject);
@@ -289,7 +276,6 @@ function parseDraftJsonFields(d: SettingsDraft) {
     mcpServers,
     hostPaths,
     credentialsPayload: creds.value,
-    discordChannelOPRefs,
     discordChannels,
   };
 }
@@ -384,7 +370,7 @@ export function buildSettingsPayload(d: SettingsDraft) {
           smart_ping_gate: d.events.alerting.smart_ping_gate,
           default_policy: {
             ...cfg.events?.alerting?.default_policy,
-            discord_ping: d.events.alerting.default_policy.discord_ping || 'opt_in',
+            notify_mode: d.events.alerting.default_policy.notify_mode || 'opt_in',
             channel_notify: d.events.alerting.default_policy.channel_notify || 'smart',
           },
         },
@@ -393,8 +379,7 @@ export function buildSettingsPayload(d: SettingsDraft) {
       notifications: {
         ...d.notifications,
         fleet_base_url: baseURL,
-        discord_webhook_op_ref: d.notifications.discord_webhook_op_ref.trim(),
-        discord_channel_op_refs: parsed.discordChannelOPRefs,
+        async_notify_min_seconds: posInt(d.notifications.async_notify_min_seconds, 30, 5),
       },
       discord: {
         ...cfg.discord,
@@ -404,7 +389,6 @@ export function buildSettingsPayload(d: SettingsDraft) {
         guild_id: d.discord.guild_id.trim(),
         category_name: d.discord.category_name.trim(),
         channels: parsed.discordChannels,
-        async_ping_min_seconds: posInt(d.discord.async_ping_min_seconds, 30, 5),
         fleet_base_url: baseURL,
       },
       sandbox: {

@@ -359,6 +359,20 @@ CREATE TRIGGER IF NOT EXISTS actions_au AFTER UPDATE OF id, label, description, 
   INSERT INTO assistant_actions_fts(rowid, id, label, description, trigger_text, examples_text)
   VALUES (new.seq, new.id, new.label, new.description, new.trigger_text, new.examples_text);
 END;
+
+CREATE TABLE IF NOT EXISTS assistant_push_subscriptions (
+  id              TEXT PRIMARY KEY,
+  endpoint        TEXT NOT NULL UNIQUE,
+  p256dh          TEXT NOT NULL,
+  auth            TEXT NOT NULL,
+  label           TEXT NOT NULL DEFAULT '',
+  user_agent      TEXT NOT NULL DEFAULT '',
+  device_name     TEXT NOT NULL DEFAULT '',
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  last_success_at TEXT NOT NULL DEFAULT '',
+  last_error      TEXT NOT NULL DEFAULT ''
+);
 `
 
 func migrateOutboxSchema(db *sql.DB) error {

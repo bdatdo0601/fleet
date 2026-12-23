@@ -15,56 +15,27 @@ import (
 	"github.com/bdatdo0601/fleet/internal/memory"
 )
 
-func (e *Engine) checkNotificationsDoctor(ctx context.Context, cfg Config) DoctorCheck {
+func (e *Engine) checkNotificationsDoctor(_ context.Context, cfg Config) DoctorCheck {
 	n := normalizeNotificationsConfig(cfg.Notifications)
 	if !n.Enabled {
-		d := normalizeDiscordConfig(cfg.Discord)
-		if d.Enabled && ValidateDiscordConfig(d) == nil {
-			return DoctorCheck{Name: "notifications", Status: "ok", Detail: "Delivered via two-way Discord bot (optional outbound webhook disabled)"}
-		}
-		return DoctorCheck{Name: "notifications", Status: "skip", Detail: "Outbound Discord webhook notifications disabled"}
+		return DoctorCheck{Name: "notifications", Status: "skip", Detail: "Web Push notifications disabled"}
 	}
-	if n.DiscordWebhookOPRef == "" && len(n.DiscordChannelOPRefs) == 0 {
+	count := 0
+	if e != nil && e.store != nil {
+		count = e.store.CountPushSubscriptions()
+	}
+	if count == 0 {
 		return DoctorCheck{
 			Name:   "notifications",
-			Status: "fail",
-			Detail: "notifications.enabled=true but no discord_webhook_op_ref configured",
-			Hint:   "Set discord_webhook_op_ref (e.g. op://Fleet-Agent/Discord/webhook) in Settings or `fleet assistant setup`",
-		}
-	}
-	reader := e.getOPReader()
-	if reader == nil {
-		reader = defaultOPReader
-	}
-	refs := make([]string, 0, 1+len(n.DiscordChannelOPRefs))
-	if n.DiscordWebhookOPRef != "" {
-		refs = append(refs, n.DiscordWebhookOPRef)
-	}
-	for _, r := range n.DiscordChannelOPRefs {
-		refs = append(refs, r)
-	}
-	for _, ref := range refs {
-		val, err := reader(ctx, ref)
-		if err != nil {
-			return DoctorCheck{
-				Name:   "notifications",
-				Status: "fail",
-				Detail: fmt.Sprintf("Failed to resolve %s: %v", ref, err),
-				Hint:   "Verify 1Password Service Account access to the Discord webhook item",
-			}
-		}
-		if err := validateDiscordWebhookURL(val, false); err != nil {
-			return DoctorCheck{
-				Name:   "notifications",
-				Status: "fail",
-				Detail: fmt.Sprintf("%s: %s", ref, scrubSecret(err.Error(), val)),
-			}
+			Status: "warn",
+			Detail: "notifications.enabled=true but 0 Web Push devices subscribed",
+			Hint:   "Open Fleet Console over HTTPS (e.g. via `fleet tls`) and enable alerts on a device",
 		}
 	}
 	return DoctorCheck{
 		Name:   "notifications",
 		Status: "ok",
-		Detail: fmt.Sprintf("Discord webhook ready (%d ref(s), min_priority=%s)", len(refs), n.MinPriority),
+		Detail: fmt.Sprintf("Web Push ready (%d subscribed device(s), min_priority=%s)", count, n.MinPriority),
 	}
 }
 

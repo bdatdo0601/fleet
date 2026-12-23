@@ -455,8 +455,8 @@ func TestSinglePathRoutingBuiltinRulesAndFlushSlots(t *testing.T) {
 	for _, r := range rules {
 		_ = eng.store.DeleteTriageRule(r.ID)
 	}
-	if !shouldSendDiscordPingForTurnCore(DiscordConfig{}, EventsConfig{}, turnOptions{TriggerSource: "agent_handoff"}, "", nil, false, time.Now(), false) {
-		t.Fatal("expected shouldSendDiscordPingForTurnCore true for agent_handoff")
+	if !shouldNotifyForTurnCore(NotificationsConfig{}, EventsConfig{}, turnOptions{TriggerSource: "agent_handoff"}, "", nil, false, time.Now(), false) {
+		t.Fatal("expected shouldNotifyForTurnCore true for agent_handoff")
 	}
 
 	// 2. Single-path Event -> Digest collects PR event, and Stage 2 noise decision clears pending packets at 0 wakes.

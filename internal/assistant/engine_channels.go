@@ -145,14 +145,6 @@ func (e *Engine) resetChannelInternal(ctx context.Context, id string, clearHisto
 		})
 	}
 	e.clearActiveMCPServers(ch.ID, "")
-	if origin != "discord" {
-		cfg := e.Config()
-		if cfg.Discord.Enabled && cfg.Discord.Channels[ch.ID] != "" {
-			e.spawnBG(ctx, 15*time.Second, func(postCtx context.Context) {
-				e.postDiscordContextCleared(postCtx, cfg, ch, origin, clearHistory)
-			})
-		}
-	}
 	return ch, nil
 }
 

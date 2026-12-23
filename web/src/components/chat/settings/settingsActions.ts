@@ -162,10 +162,10 @@ export async function syncDiscordChannelsAction(draft: SettingsDraft) {
   }
 }
 
-export function testDiscordAlertAction() {
+export function testPushAlertAction() {
   return runToastAction(
     () => api('POST', '/v1/assistant/notifications/test').then(() => undefined),
-    'Test Discord alert sent',
+    'Test Web Push alert sent',
     'Test alert failed'
   );
 }

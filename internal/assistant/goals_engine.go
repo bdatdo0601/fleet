@@ -179,7 +179,7 @@ func (e *Engine) postGoalBudgetCard(ctx context.Context, ch Channel, topicID str
 	})
 	if err == nil {
 		e.publishEvent(StreamEvent{Type: "message.created", ChannelID: ch.ID, TopicID: topicID, Data: msg})
-		_ = e.mirrorTurnToDiscord(ctx, e.Config(), ch, turnOptions{TopicID: topicID}, msg.ID, msg.Content, widgets)
+		e.notifyTurnCompletion(ctx, e.Config(), ch, turnOptions{TopicID: topicID, NotifyOnDone: true}, msg.ID, msg.Content, widgets)
 	}
 	e.publishEvent(StreamEvent{Type: "goals_updated", ChannelID: ch.ID, Data: g})
 }
