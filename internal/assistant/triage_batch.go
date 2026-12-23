@@ -67,6 +67,7 @@ type stage1ChunkPlan struct {
 	deferCount    int
 	autoCount     int
 	digestIDs     []string
+	summaryItems  []digestSummaryEntry
 }
 
 func (e *Engine) planStage1Chunk(
@@ -80,6 +81,7 @@ func (e *Engine) planStage1Chunk(
 		recheckGoals: make(map[string]string),
 		urgentGoals:  make(map[string]string),
 		digestIDs:    make([]string, 0, len(chunk)),
+		summaryItems: make([]digestSummaryEntry, 0, len(chunk)),
 	}
 	for _, item := range chunk {
 		pkt := item.Packet
@@ -97,13 +99,26 @@ func (e *Engine) planStage1Chunk(
 func (e *Engine) routeItemIntoPlan(plan *stage1ChunkPlan, item stage2LLMRequestPacket, rt triageRouteDecision, tCfg EventTriageConfig, nowISO string) {
 	pkt := item.Packet
 	ch := cmp.Or(item.Constraints.ForceChannel, rt.Channel, pkt.SuggestedChannel, "general")
+	addSummary := func(outcome, reason, briefingID string) {
+		plan.summaryItems = append(plan.summaryItems, digestSummaryEntry{
+			DigestID:   pkt.ID,
+			Category:   pkt.Category,
+			Title:      cmp.Or(cleanEventText(pkt.Title), cleanEventText(pkt.Summary), pkt.Subject, pkt.ID),
+			Subject:    pkt.Subject,
+			Outcome:    outcome,
+			Reason:     truncateText(strings.TrimSpace(reason), 140),
+			BriefingID: briefingID,
+		})
+	}
 	switch rt.Route {
 	case triageRouteDefer:
 		if pkt.DeferCount >= tCfg.MaxDefers {
 			plan.synthItems = append(plan.synthItems, item)
+			addSummary("briefed", rt.Reason, rt.TargetBriefingID)
 			return
 		}
 		plan.deferCount++
+		addSummary("deferred", cmp.Or(rt.WaitFor, rt.Reason), rt.TargetBriefingID)
 		plan.directCards = append(plan.directCards, resolvedTriageCard{
 			Packet: pkt, ActiveBrief: item.ActiveBrief, Correlation: item.Correlation, Channel: ch,
 			Decision: triageDecisionItem{
@@ -115,6 +130,7 @@ func (e *Engine) routeItemIntoPlan(plan *stage1ChunkPlan, item stage2LLMRequestP
 		})
 	case triageRouteResolve:
 		plan.autoCount++
+		addSummary("resolved", cmp.Or(rt.ResolutionReason, rt.Reason), rt.TargetBriefingID)
 		plan.directCards = append(plan.directCards, resolvedTriageCard{
 			Packet: pkt, ActiveBrief: item.ActiveBrief, Correlation: item.Correlation, Channel: ch,
 			Decision: triageDecisionItem{
@@ -124,6 +140,7 @@ func (e *Engine) routeItemIntoPlan(plan *stage1ChunkPlan, item stage2LLMRequestP
 			},
 		})
 	case triageRouteEscalateTopic:
+		addSummary("escalated", rt.Reason, rt.TargetBriefingID)
 		plan.directCards = append(plan.directCards, resolvedTriageCard{
 			Packet: pkt, ActiveBrief: item.ActiveBrief, Correlation: item.Correlation, Channel: ch, MatchedTopic: rt.MatchedTopicID,
 			Decision: triageDecisionItem{
@@ -135,6 +152,7 @@ func (e *Engine) routeItemIntoPlan(plan *stage1ChunkPlan, item stage2LLMRequestP
 	case triageRouteEnrichDigest:
 		sev := strings.ToLower(strings.TrimSpace(pkt.Severity))
 		goal := cmp.Or(rt.WorkerGoal, rt.Reason, "Inspect external context")
+		addSummary("enriching", goal, rt.TargetBriefingID)
 		if sev == "error" || sev == "critical" {
 			plan.synthItems = append(plan.synthItems, item)
 			plan.urgentEnrich = append(plan.urgentEnrich, pkt)
@@ -149,14 +167,19 @@ func (e *Engine) routeItemIntoPlan(plan *stage1ChunkPlan, item stage2LLMRequestP
 			target = e.getLiveBriefingByID(rt.TargetBriefingID)
 		}
 		if target != nil {
+			goal := cmp.Or(rt.WorkerGoal, rt.Reason, "Verify latest status")
+			addSummary("rechecking", goal, target.ID)
 			plan.recheckBriefs = append(plan.recheckBriefs, *target)
-			plan.recheckGoals[target.ID] = cmp.Or(rt.WorkerGoal, rt.Reason, "Verify latest status")
+			plan.recheckGoals[target.ID] = goal
 			_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeUpdatedBriefing, "", cmp.Or(rt.ActorType, ActorTypeSystem)+":router", cmp.Or(rt.Reason, "queued recheck"), nowISO)
 		} else {
+			goal := cmp.Or(rt.WorkerGoal, rt.Reason, "Inspect external context")
+			addSummary("enriching", goal, "")
 			plan.enrichPackets = append(plan.enrichPackets, pkt)
-			plan.enrichGoals[pkt.ID] = cmp.Or(rt.WorkerGoal, rt.Reason, "Inspect external context")
+			plan.enrichGoals[pkt.ID] = goal
 		}
 	default:
+		addSummary("briefed", rt.Reason, rt.TargetBriefingID)
 		plan.synthItems = append(plan.synthItems, item)
 	}
 }
@@ -195,13 +218,9 @@ func (e *Engine) runStage2TriageBatches(
 ) (int, error) {
 	nowISO := formatTimerUTC(now.UTC())
 	var (
-		reviewed     int
-		lastErr      error
-		allDigestIDs = make([]string, 0, len(stage2Queue))
-		totalSynth   int
-		totalEnrich  int
-		totalDefer   int
-		totalAuto    int
+		reviewed        int
+		lastErr         error
+		allSummaryItems = make([]digestSummaryEntry, 0, len(stage2Queue))
 	)
 
 	for start := 0; start < len(stage2Queue); start += triageMaxLLMBatchSize {
@@ -234,36 +253,42 @@ func (e *Engine) runStage2TriageBatches(
 		}
 
 		plan := e.planStage1Chunk(chunk, routes, tCfg, nowISO)
-		allDigestIDs = append(allDigestIDs, plan.digestIDs...)
-		totalDefer += plan.deferCount
-		totalAuto += plan.autoCount
 
 		if len(plan.directCards) > 0 {
 			e.executeTriageCardsBatch(ctx, cfg, tCfg, plan.directCards, candMap, mode, force, now, notifyByChannel, sweepKeyToBriefing, sweepBundleToBriefing, st)
 		}
 		if len(plan.synthItems) > 0 {
-			totalSynth += len(plan.synthItems)
 			synthCards := e.synthesizeStage3Batch(ctx, cfg, tCfg, plan.synthItems, routes, userCtx, lessons, sourceStats, now)
 			if len(synthCards) > 0 {
 				e.executeTriageCardsBatch(ctx, cfg, tCfg, synthCards, candMap, mode, force, now, notifyByChannel, sweepKeyToBriefing, sweepBundleToBriefing, st)
+				for i := range plan.summaryItems {
+					if plan.summaryItems[i].BriefingID != "" {
+						continue
+					}
+					for _, sc := range synthCards {
+						if sc.Packet.ID == plan.summaryItems[i].DigestID {
+							plan.summaryItems[i].BriefingID = sweepKeyToBriefing[sc.Packet.TraceKey]
+							break
+						}
+					}
+				}
 			}
 			e.resolveUrgentRecheckTargets(&plan, sweepKeyToBriefing)
 		}
 		if len(plan.enrichPackets) > 0 {
-			totalEnrich += len(plan.enrichPackets)
 			_, _ = e.EnqueueDigestEnrichJobs(ctx, plan.enrichPackets, plan.enrichGoals, "pre-surface enrichment")
 			st.InvestigatedCount += len(plan.enrichPackets)
 		}
 		if len(plan.recheckBriefs) > 0 {
-			totalEnrich += len(plan.recheckBriefs)
 			_, _ = e.EnqueueBriefingWorkerJobWithGoals(ctx, plan.recheckBriefs, briefingRecheckSource, "router recheck", plan.recheckGoals)
 			st.InvestigatedCount += len(plan.recheckBriefs)
 		}
+		allSummaryItems = append(allSummaryItems, plan.summaryItems...)
 		reviewed += len(chunk)
 	}
 
 	if reviewed > 0 && lastErr == nil {
-		e.appendCollapsedDigestSummaryMessage(reviewed, totalSynth, totalEnrich, totalDefer, totalAuto, slices.Clone(allDigestIDs))
+		e.appendCollapsedDigestSummaryMessage(allSummaryItems)
 	}
 	return reviewed, lastErr
 }

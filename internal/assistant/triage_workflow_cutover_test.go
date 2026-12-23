@@ -326,3 +326,26 @@ func TestWorkerTrustIsolationZeroHITLAndDirectEnrichStage3(t *testing.T) {
 		t.Fatalf("expected trusted digest committed as digest_only with cleared worker overlay, got %+v", tAfter)
 	}
 }
+
+func TestAppendCollapsedDigestSummaryIncludesItemsAndEscalatedCount(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	eng.appendCollapsedDigestSummaryMessage([]digestSummaryEntry{
+		{DigestID: "dg-1", Category: "github", Title: "PR #42 CI failed", Outcome: "escalated", Reason: "urgent failure"},
+		{DigestID: "dg-2", Category: "slack", Title: "Deploy question", Outcome: "deferred", Reason: "waiting for reply"},
+	})
+	msgs, err := eng.store.ListMessages("general", 10)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("expected 1 digest_summary message, got %+v err=%v", msgs, err)
+	}
+	msg := msgs[0]
+	if msg.Source != "digest_summary" {
+		t.Fatalf("expected source=digest_summary, got %q", msg.Source)
+	}
+	if !strings.Contains(msg.Content, "Triaged 2 digests · 1 deferred, 1 escalated") || !strings.Contains(msg.Content, "PR #42 CI failed") {
+		t.Fatalf("expected headline with escalated count and item titles, got %q", msg.Content)
+	}
+	if len(msg.Widgets) != 1 || msg.Widgets[0].Kind != "digest_summary_items" {
+		t.Fatalf("expected digest_summary_items widget, got %+v", msg.Widgets)
+	}
+}

@@ -7,6 +7,7 @@ import type { ChatMessage } from '../../lib/types';
 import { setupFleetTestServer, testServer } from '../../test-server.test-utils';
 import ModalHost from '../ModalHost.svelte';
 import ToastContainer from '../ToastContainer.svelte';
+import ChatActivityGroupRow from './ChatActivityGroupRow.svelte';
 import ChatBriefingDrawer from './ChatBriefingDrawer.svelte';
 import ChatMessageBubble from './ChatMessageBubble.svelte';
 import ItemTracePanel from './ItemTracePanel.svelte';
@@ -254,5 +255,118 @@ describe('Triage workflow cutover UI', () => {
     expect(screen.getByText(/route:recheck_briefing/)).toBeTruthy();
     expect(screen.getByText(/jev_prob: 0.93/)).toBeTruthy();
     expect(screen.getByText('Correlation (1)')).toBeTruthy();
+  });
+
+  it('collapses consecutive digest rows into one expandable group and lazily loads legacy digest titles', async () => {
+    const now = '2026-12-23T04:10:00Z';
+
+    testServer.use(
+      http.get('/v1/assistant/triage/digests/dg-legacy-1/trace', () =>
+        HttpResponse.json({
+          digest: {
+            id: 'dg-legacy-1',
+            category: 'slack',
+            title: 'Deploy approval ping in #ops',
+            subject: 'slack:ops:1',
+            packet_state: 'deferred',
+            triage_outcome: 'deferred',
+            triage_reason: 'waiting for CI',
+            created_at: now,
+            updated_at: now,
+          },
+          decisions: [],
+        })
+      )
+    );
+
+    const groupedMsgs: ChatMessage[] = [
+      {
+        id: 11,
+        role: 'assistant',
+        source: 'digest_summary',
+        external_id: 'digest:dg-struct-1:1',
+        content: 'Triaged 1 digest · 1 briefed',
+        created_at: '2026-12-23T04:08:00Z',
+        widgets: [
+          {
+            kind: 'digest_summary_items',
+            data: {
+              items: [
+                {
+                  digest_id: 'dg-struct-1',
+                  category: 'github',
+                  title: 'PR #308 CI green',
+                  outcome: 'briefed',
+                  reason: 'ready to review',
+                },
+              ],
+            },
+          },
+        ],
+      },
+      {
+        id: 12,
+        role: 'assistant',
+        source: 'digest_summary',
+        external_id: 'digest:dg-legacy-1:2',
+        content: 'Triaged 1 digest · 1 deferred',
+        created_at: '2026-12-23T04:10:00Z',
+      },
+    ];
+
+    render(ChatActivityGroupRow, {
+      props: {
+        messages: groupedMsgs,
+        detailVisibility: 'normal',
+      },
+    });
+
+    expect(screen.getByText('Digest · 2')).toBeTruthy();
+    expect(screen.queryByText('PR #308 CI green')).toBeNull();
+
+    await fireEvent.click(screen.getByRole('button', { expanded: false }));
+
+    expect(screen.getByText('PR #308 CI green')).toBeTruthy();
+
+    await waitFor(() => {
+      expect(screen.getByText('Deploy approval ping in #ops')).toBeTruthy();
+    });
+  });
+
+  it('expands a standalone structured digest row without duplicating its headline', async () => {
+    render(ChatMessageBubble, {
+      props: {
+        message: {
+          id: 21,
+          role: 'assistant',
+          source: 'digest_summary',
+          external_id: 'digest:dg-solo-1:1',
+          content: 'Triaged 1 digest · 1 escalated\n\n- **ci** Prod smoke failed — escalated',
+          created_at: '2026-12-23T04:12:00Z',
+          widgets: [
+            {
+              kind: 'digest_summary_items',
+              data: {
+                items: [
+                  {
+                    digest_id: 'dg-solo-1',
+                    category: 'ci',
+                    title: 'Prod smoke failed',
+                    outcome: 'escalated',
+                    reason: 'timeout',
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    });
+
+    const toggle = screen.getByRole('button', { expanded: false });
+    await fireEvent.click(toggle);
+
+    expect(screen.getByText('Prod smoke failed')).toBeTruthy();
+    expect(screen.getAllByText(/Triaged 1 digest · 1 escalated/)).toHaveLength(1);
   });
 });

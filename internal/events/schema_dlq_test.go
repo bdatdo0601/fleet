@@ -88,7 +88,9 @@ func TestConsumerDLQIsolatesPoisonPillAndAdvancesCursor(t *testing.T) {
 
 	var processed []int64
 	doneCh := make(chan struct{})
+	consumerDone := make(chan struct{})
 	go func() {
+		defer close(consumerDone)
 		_ = RunConsumer(ctx, bus, ConsumerConfig{
 			Name:        "test_consumer",
 			MaxAttempts: 2,
@@ -112,6 +114,11 @@ func TestConsumerDLQIsolatesPoisonPillAndAdvancesCursor(t *testing.T) {
 		t.Fatal("timed out waiting for healthy event after poison pill")
 	}
 	cancel()
+	select {
+	case <-consumerDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for consumer shutdown")
+	}
 
 	if len(processed) != 1 || processed[0] != ev2.ID {
 		t.Fatalf("expected ev2 processed after poison pill, got %v", processed)

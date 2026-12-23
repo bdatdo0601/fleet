@@ -252,8 +252,27 @@ function collectReasoningWidget(acc: WorkAccumulator, wData: JsonValue) {
   appendReasoning(acc, rText);
 }
 
+function collectDirectActionMeta(acc: WorkAccumulator, wData: JsonValue) {
+  if (isJsonObject(wData)) {
+    acc.directActionMeta = {
+      action_id: getStringProp(wData, 'action_id') || undefined,
+      label: getStringProp(wData, 'label') || undefined,
+      session_id: getStringProp(wData, 'session_id') || undefined,
+    };
+  }
+}
+
+function isMetaOnlyWidget(wKind: string, userMsg: boolean) {
+  return !userMsg && wKind === 'digest_summary_items';
+}
+
 function processWidgetItem(acc: WorkAccumulator, w: ChatWidget, wi: number, userMsg: boolean) {
   const wKind = (w.kind || '').toLowerCase();
+
+  if (isMetaOnlyWidget(wKind, userMsg)) {
+    return;
+  }
+
   const wData = parseWidgetData(w.data, wKind);
 
   if (!userMsg && wKind === 'tool_steps') {
@@ -278,13 +297,7 @@ function processWidgetItem(acc: WorkAccumulator, w: ChatWidget, wi: number, user
   }
 
   if (!userMsg && wKind === 'direct_action') {
-    if (isJsonObject(wData)) {
-      acc.directActionMeta = {
-        action_id: getStringProp(wData, 'action_id') || undefined,
-        label: getStringProp(wData, 'label') || undefined,
-        session_id: getStringProp(wData, 'session_id') || undefined,
-      };
-    }
+    collectDirectActionMeta(acc, wData);
 
     return;
   }
