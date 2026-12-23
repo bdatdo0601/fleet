@@ -74,9 +74,95 @@ func runNebulaTest(t *testing.T, cfg, pkiDir, ca, cert, keyPath string) {
 	}
 }
 
+var (
+	coreTemplateOnce sync.Once
+	coreTemplateDir  string
+	coreTemplateErr  error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if coreTemplateDir != "" {
+		_ = os.RemoveAll(coreTemplateDir)
+	}
+	os.Exit(code)
+}
+
+func initCoreTemplateState(t *testing.T) string {
+	t.Helper()
+	coreTemplateOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "fleet-core-tmpl-*")
+		if err != nil {
+			coreTemplateErr = err
+			return
+		}
+		key := filepath.Join(dir, "lighthouse.key")
+		pub := filepath.Join(dir, "lighthouse.pub")
+		if err := pki.Keygen(key, pub); err != nil {
+			coreTemplateErr = err
+			return
+		}
+		pubBytes, err := os.ReadFile(pub)
+		if err != nil {
+			coreTemplateErr = err
+			return
+		}
+		f, err := Initialize(InitOpts{
+			Root:             filepath.Join(dir, "state"),
+			Host:             "home.example.com",
+			Port:             443,
+			LanIP:            "192.168.1.50",
+			Passphrase:       testPassphrase,
+			LighthousePubkey: string(pubBytes),
+		})
+		if err != nil {
+			coreTemplateErr = err
+			return
+		}
+		_ = f.Close()
+		coreTemplateDir = dir
+	})
+	if coreTemplateErr != nil {
+		t.Fatalf("init core template state: %v", coreTemplateErr)
+	}
+	return coreTemplateDir
+}
+
+func copyCoreDir(t *testing.T, src, dst string) {
+	t.Helper()
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range entries {
+		sp := filepath.Join(src, ent.Name())
+		dp := filepath.Join(dst, ent.Name())
+		if ent.IsDir() {
+			copyCoreDir(t, sp, dp)
+			continue
+		}
+		data, err := os.ReadFile(sp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := ent.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dp, data, info.Mode().Perm()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func newTestFleet(t *testing.T) (*Fleet, string, string) {
 	t.Helper()
+	tmpl := initCoreTemplateState(t)
 	tmp := t.TempDir()
+	copyCoreDir(t, tmpl, tmp)
 	pkiDir := filepath.Join(tmp, "etc")
 	if err := os.MkdirAll(pkiDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -84,20 +170,12 @@ func newTestFleet(t *testing.T) (*Fleet, string, string) {
 	t.Setenv("FLEET_NEBULA_ETC", pkiDir)
 	t.Setenv("FLEET_API_PORT", "7443")
 
-	lhKey, lhPub := makeKeypair(t, tmp, "lighthouse")
-	f, err := Initialize(InitOpts{
-		Root:             filepath.Join(tmp, "state"),
-		Host:             "home.example.com",
-		Port:             443,
-		LanIP:            "192.168.1.50",
-		Passphrase:       testPassphrase,
-		LighthousePubkey: lhPub,
-	})
+	f, err := Open(filepath.Join(tmp, "state"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = f.Close() })
-	return f, tmp, lhKey
+	return f, tmp, filepath.Join(tmp, "lighthouse.key")
 }
 
 func TestInitializeAndRefuseTwice(t *testing.T) {
@@ -607,7 +685,7 @@ func TestSpawnAgentDeduplicatesAcrossMachinesAndMapsSessionExistsConflict(t *tes
 						}
 						mu.Unlock()
 						if shouldDelay {
-							time.Sleep(80 * time.Millisecond)
+							time.Sleep(25 * time.Millisecond)
 						}
 						res, _ := json.Marshal(agents.NodeSpawnResult{
 							Backend: p.Backend,
@@ -956,7 +1034,7 @@ func setupTwoNodeSpawnFleet(t *testing.T) (*Fleet, string) {
 func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 	t.Run("timeout_then_live_session_deduplicates_without_second_spawn", func(t *testing.T) {
 		f, _ := setupTwoNodeSpawnFleet(t)
-		f.spawnRPCTimeout = 200 * time.Millisecond
+		f.spawnRPCTimeout = 60 * time.Millisecond
 
 		// laptop already has 2 live sessions, so least_agents chooses workstation.
 		for _, rid := range []string{"agy-1", "agy-2"} {
@@ -1034,7 +1112,7 @@ func TestSpawnAgentTimeoutPinsRetryAndKillsDuplicates(t *testing.T) {
 
 	t.Run("timeout_then_early_retry_stays_sticky_to_original_device", func(t *testing.T) {
 		f, _ := setupTwoNodeSpawnFleet(t)
-		f.spawnRPCTimeout = 200 * time.Millisecond
+		f.spawnRPCTimeout = 60 * time.Millisecond
 
 		// Give laptop 1 session so workstation is initially preferred, then add 2 sessions to workstation before retry
 		// to verify pending target_device pins the retry back to workstation instead of routing to laptop.

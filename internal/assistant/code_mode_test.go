@@ -330,6 +330,7 @@ func TestCodeModeLiveBlockingApprovals(t *testing.T) {
 	}
 
 	t.Run("approve_in_place_without_inbox_enqueue", func(t *testing.T) {
+		t.Parallel()
 		eng, _, _ := setupCodeModeTestEngine(t, false)
 		sub := eng.Subscribe()
 		defer eng.Unsubscribe(sub)
@@ -403,6 +404,7 @@ doc = vault.read(path="Projects/LiveApproved.md")
 	})
 
 	t.Run("deny_in_place", func(t *testing.T) {
+		t.Parallel()
 		eng, _, _ := setupCodeModeTestEngine(t, false)
 		sub := eng.Subscribe()
 		defer eng.Unsubscribe(sub)
@@ -453,6 +455,7 @@ res
 	})
 
 	t.Run("timeout_and_pausable_timer", func(t *testing.T) {
+		t.Parallel()
 		eng, _, _ := setupCodeModeTestEngine(t, false)
 		eng.codeApprovalTimeoutOverride = 200 * time.Millisecond
 		sub := eng.Subscribe()
@@ -512,6 +515,7 @@ res
 	})
 
 	t.Run("context_cancellation_unblocks_approval", func(t *testing.T) {
+		t.Parallel()
 		eng, _, _ := setupCodeModeTestEngine(t, false)
 		sub := eng.Subscribe()
 		defer eng.Unsubscribe(sub)

@@ -329,6 +329,7 @@ func TestSourcePrecisionRankedLowerOverridesPassiveOpens(t *testing.T) {
 	}
 
 	t.Run("cli.auth_expiring 3 surfaced 3 opened 1 rank_lower becomes low_signal", func(t *testing.T) {
+		t.Parallel()
 		eng := openInboxTestEngine(t, &fakeDeps{})
 		addBriefingWithDecisions(t, eng, "gcloud", "cli.auth_expiring:gcloud", "other", 3, map[int][]string{
 			0: {"open_thread"},
@@ -350,6 +351,7 @@ func TestSourcePrecisionRankedLowerOverridesPassiveOpens(t *testing.T) {
 	})
 
 	t.Run("1 surfaced 1 opened and rank_lower becomes low_signal with 0 engagement", func(t *testing.T) {
+		t.Parallel()
 		eng := openInboxTestEngine(t, &fakeDeps{})
 		addBriefingWithDecisions(t, eng, "single", "other:single", "other", 1, map[int][]string{
 			0: {"open_thread", "rank_lower"},
@@ -365,6 +367,7 @@ func TestSourcePrecisionRankedLowerOverridesPassiveOpens(t *testing.T) {
 	})
 
 	t.Run("mixed signal 4 surfaced 4 opened 1 rank_lower becomes neutral", func(t *testing.T) {
+		t.Parallel()
 		eng := openInboxTestEngine(t, &fakeDeps{})
 		addBriefingWithDecisions(t, eng, "mixed", "other:mixed", "other", 4, map[int][]string{
 			0: {"open_thread"},
@@ -383,6 +386,7 @@ func TestSourcePrecisionRankedLowerOverridesPassiveOpens(t *testing.T) {
 	})
 
 	t.Run("high engagement healthy source with 1 stray rank_lower stays high_signal", func(t *testing.T) {
+		t.Parallel()
 		eng := openInboxTestEngine(t, &fakeDeps{})
 		decs := map[int][]string{}
 		for i := range 15 {
@@ -401,6 +405,7 @@ func TestSourcePrecisionRankedLowerOverridesPassiveOpens(t *testing.T) {
 	})
 
 	t.Run("rank_higher outweighing prior rank_lower stays high_signal", func(t *testing.T) {
+		t.Parallel()
 		eng := openInboxTestEngine(t, &fakeDeps{})
 		addBriefingWithDecisions(t, eng, "boosted", "other:boosted", "other", 3, map[int][]string{
 			0: {"open_thread", "rank_lower"},

@@ -14,11 +14,34 @@ import (
 
 func main() {
 	args := os.Args[1:]
-	if len(args) >= 2 && args[0] == "session" {
-		os.Exit(runSession(args[1], args[2:]))
+	if len(args) == 0 {
+		os.Exit(2)
 	}
-	if len(args) >= 1 && args[0] == "agent-hook" {
+	switch args[0] {
+	case "session":
+		if len(args) >= 2 {
+			os.Exit(runSession(args[1], args[2:]))
+		}
+	case "agent-hook":
 		os.Exit(runAgentHook(args[1:]))
+	case "__fake-claude":
+		os.Exit(runFakeClaude(args[1:]))
+	case "__fake-agy":
+		os.Exit(runFakeAgy(args[1:]))
+	case "__fake-codex":
+		os.Exit(runFakeCodex(args[1:]))
+	case "__fake-brew":
+		os.Exit(runFakeBrew(args[1:]))
+	case "__fake-rex":
+		os.Exit(runFakeRex(args[1:]))
+	case "__fake-prov-brew":
+		os.Exit(runFakeProvBrew(args[1:]))
+	case "__fake-prov-tmux":
+		os.Exit(runFakeProvTmux(args[1:]))
+	case "__fake-prov-rex":
+		os.Exit(runFakeProvRex(args[1:]))
+	case "__fake-prov-self":
+		os.Exit(runFakeProvSelf(args[1:]))
 	}
 	os.Exit(2)
 }

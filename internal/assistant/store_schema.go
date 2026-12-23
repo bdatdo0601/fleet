@@ -1,10 +1,17 @@
 package assistant
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"strings"
 )
+
+var currentSchemaStamp = func() string {
+	sum := sha256.Sum256([]byte(assistantSchema + "\n" + runsSchema + "\nidx_assistant_messages_external_v1\n"))
+	return hex.EncodeToString(sum[:8])
+}()
 
 const assistantSchema = `
 CREATE TABLE IF NOT EXISTS assistant_meta (
@@ -444,13 +451,21 @@ func runV2SchemaMigrations(db *sql.DB) error {
 }
 
 func ensureV2Schema(db *sql.DB) error {
+	var stamp string
+	if err := db.QueryRow(`SELECT value FROM assistant_meta WHERE key = 'schema_stamp'`).Scan(&stamp); err == nil && stamp == currentSchemaStamp {
+		return nil
+	}
 	var ver string
 	err := db.QueryRow(`SELECT value FROM assistant_meta WHERE key = 'schema_version'`).Scan(&ver)
 	if err == nil && ver == "2" {
 		if _, err = db.Exec(assistantSchema); err != nil {
 			return err
 		}
-		return runV2SchemaMigrations(db)
+		if err := runV2SchemaMigrations(db); err != nil {
+			return err
+		}
+		_, err = db.Exec(`INSERT OR REPLACE INTO assistant_meta(key, value) VALUES ('schema_stamp', ?)`, currentSchemaStamp)
+		return err
 	}
 	if err != nil && !isMissingMetaForReset(err) {
 		return err
@@ -492,5 +507,9 @@ func ensureV2Schema(db *sql.DB) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	return runV2SchemaMigrations(db)
+	if err := runV2SchemaMigrations(db); err != nil {
+		return err
+	}
+	_, err = db.Exec(`INSERT OR REPLACE INTO assistant_meta(key, value) VALUES ('schema_stamp', ?)`, currentSchemaStamp)
+	return err
 }
