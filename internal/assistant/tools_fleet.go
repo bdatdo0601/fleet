@@ -22,6 +22,16 @@ func (e *Engine) dispatchFleetTool(ctx context.Context, name string, args map[st
 	return e.dispatchFleetAuxTool(ctx, name, args, rawArgs, tctx)
 }
 
+func fleetTargetArg(args map[string]any, primary string) string {
+	return cmp.Or(
+		strArg(args, primary),
+		strArg(args, "agent_id"),
+		strArg(args, "session_id"),
+		strArg(args, "to"),
+		strArg(args, "target"),
+	)
+}
+
 func (e *Engine) dispatchFleetSessionTool(ctx context.Context, name string, args map[string]any, rawArgs string, tctx *toolExecContext) (any, bool, error) {
 	switch name {
 	case "fleet_providers":
@@ -31,10 +41,10 @@ func (e *Engine) dispatchFleetSessionTool(ctx context.Context, name string, args
 		res, err := e.deps.ListAgents(strArg(args, "device"), strArg(args, "repo"), strArg(args, "harness"), strArg(args, "state"), boolArg(args, "include_stale"))
 		return res, true, err
 	case "fleet_inspect_agent":
-		res, err := e.deps.InspectAgent(strArg(args, "agent_id"))
+		res, err := e.deps.InspectAgent(fleetTargetArg(args, "agent_id"))
 		return res, true, err
 	case "fleet_session_events":
-		res, err := e.deps.ListSessionEvents(strArg(args, "agent_id"), strSliceArg(args, "kinds"), intArg(args, "limit", 30))
+		res, err := e.deps.ListSessionEvents(fleetTargetArg(args, "agent_id"), strSliceArg(args, "kinds"), intArg(args, "limit", 30))
 		return res, true, err
 	case "fleet_session_artifacts":
 		return e.execFleetSessionArtifactsTool(ctx, args)
@@ -42,7 +52,7 @@ func (e *Engine) dispatchFleetSessionTool(ctx context.Context, name string, args
 		return e.execFleetSessionNoteTool(args, tctx)
 	case "fleet_agent_transcript":
 		res, err := e.deps.FetchAgentTranscript(ctx, AgentTranscriptRequest{
-			Target:    strArg(args, "agent_id"),
+			Target:    fleetTargetArg(args, "agent_id"),
 			LastN:     intArg(args, "last_n", 0),
 			Offset:    intArg(args, "offset", 0),
 			Limit:     intArg(args, "limit", 0),
@@ -55,7 +65,7 @@ func (e *Engine) dispatchFleetSessionTool(ctx context.Context, name string, args
 		if isUntrustedEventTurn(tctx) {
 			return nil, true, newErr("fleet_follow_up is forbidden during event-triggered turns", http.StatusForbidden)
 		}
-		res, err := e.deps.FollowUpAgent(ctx, tctx.ChannelID, strArg(args, "to"), strArg(args, "message"), strArg(args, "mode"))
+		res, err := e.deps.FollowUpAgent(ctx, tctx.ChannelID, fleetTargetArg(args, "to"), strArg(args, "message"), strArg(args, "mode"))
 		return res, true, err
 	case "fleet_respond_agent":
 		res, err := e.execFleetRespondTool(ctx, args, rawArgs, tctx)
@@ -64,7 +74,7 @@ func (e *Engine) dispatchFleetSessionTool(ctx context.Context, name string, args
 		if isUntrustedEventTurn(tctx) {
 			return nil, true, newErr("fleet_ask_agent is forbidden during event-triggered turns", http.StatusForbidden)
 		}
-		res, err := e.deps.AskAgent(ctx, tctx.ChannelID, strArg(args, "to"), strArg(args, "question"), float64(intArg(args, "timeout_sec", 30)))
+		res, err := e.deps.AskAgent(ctx, tctx.ChannelID, fleetTargetArg(args, "to"), strArg(args, "question"), float64(intArg(args, "timeout_sec", 30)))
 		return res, true, err
 	case "fleet_watch_agent":
 		res, err := e.execFleetWatchTool(args, tctx)
@@ -81,23 +91,25 @@ func (e *Engine) dispatchFleetSessionTool(ctx context.Context, name string, args
 }
 
 func (e *Engine) execFleetSessionArtifactsTool(ctx context.Context, args map[string]any) (any, bool, error) {
+	target := fleetTargetArg(args, "agent_id")
 	kind := strArg(args, "kind")
 	if kind == "" && strArg(args, "path") == "" && !boolArg(args, "final_only") && intArg(args, "last_n", 0) == 0 {
-		res, err := e.deps.ListSessionArtifacts(strArg(args, "agent_id"))
+		res, err := e.deps.ListSessionArtifacts(target)
 		return res, true, err
 	}
-	res, err := e.deps.ReadSessionArtifact(ctx, strArg(args, "agent_id"), cmp.Or(kind, "artifact"), strArg(args, "path"), boolArg(args, "final_only"), intArg(args, "last_n", 0), intArg(args, "max_chars", 0))
+	res, err := e.deps.ReadSessionArtifact(ctx, target, cmp.Or(kind, "artifact"), strArg(args, "path"), boolArg(args, "final_only"), intArg(args, "last_n", 0), intArg(args, "max_chars", 0))
 	return res, true, err
 }
 
 func (e *Engine) execFleetSessionNoteTool(args map[string]any, tctx *toolExecContext) (any, bool, error) {
+	target := fleetTargetArg(args, "agent_id")
 	body := strArg(args, "body")
 	action := strings.ToLower(cmp.Or(strArg(args, "action"), ""))
 	if action == "add" || (action == "" && body != "") {
-		res, err := e.deps.AddSessionNote(strArg(args, "agent_id"), "assistant:"+cmp.Or(tctx.ChannelID, "general"), body)
+		res, err := e.deps.AddSessionNote(target, "assistant:"+cmp.Or(tctx.ChannelID, "general"), body)
 		return res, true, err
 	}
-	res, err := e.deps.ListSessionNotes(strArg(args, "agent_id"), intArg(args, "limit", 30))
+	res, err := e.deps.ListSessionNotes(target, intArg(args, "limit", 30))
 	return res, true, err
 }
 
@@ -303,8 +315,66 @@ func (e *Engine) applySpawnRole(req *SpawnAgentRequest, tctx *toolExecContext) (
 	return frozenRoleJSON, nil
 }
 
+func (e *Engine) cleanupKilledSessionWatchesAndInbox(channelID string, targets []string) {
+	if e == nil {
+		return
+	}
+	norm := make(map[string]struct{}, len(targets))
+	cleanTargets := make([]string, 0, len(targets))
+	for _, raw := range targets {
+		clean := strings.TrimSpace(raw)
+		if clean == "" {
+			continue
+		}
+		low := strings.ToLower(clean)
+		if _, seen := norm[low]; seen {
+			continue
+		}
+		norm[low] = struct{}{}
+		cleanTargets = append(cleanTargets, clean)
+	}
+	if len(cleanTargets) == 0 {
+		return
+	}
+	if e.deps != nil {
+		if watches, err := e.deps.ListWatches(""); err == nil {
+			for _, w := range watches {
+				wSess := strings.ToLower(strings.TrimSpace(w.TargetSession))
+				wName := strings.ToLower(strings.TrimSpace(w.TargetName))
+				wDevName := strings.ToLower(strings.TrimSpace(w.TargetDevice + "/" + w.TargetName))
+				matched := false
+				for t := range norm {
+					if t == wSess || t == wDevName || (wName != "" && (t == wName || strings.HasSuffix(t, ":"+wName))) {
+						matched = true
+						break
+					}
+				}
+				if matched {
+					if wSess != "" {
+						norm[wSess] = struct{}{}
+						cleanTargets = append(cleanTargets, w.TargetSession)
+					}
+					if n, dErr := e.deps.DeleteWatch(cmp.Or(w.ChannelID, channelID), w.ID); dErr == nil && n > 0 {
+						e.publishEvent(StreamEvent{
+							Type:      "watch_deleted",
+							ChannelID: cmp.Or(w.ChannelID, channelID),
+							Data:      map[string]any{"id": w.ID, "deleted": n},
+						})
+					}
+				}
+			}
+		}
+	}
+	if e.store != nil {
+		for _, t := range cleanTargets {
+			_ = e.store.DeleteSessionOwner(t)
+		}
+		_, _ = e.store.CancelQueuedAgentWatchInbox(cleanTargets, "session killed by assistant")
+	}
+}
+
 func (e *Engine) execFleetKillTool(ctx context.Context, args map[string]any, rawArgs string, tctx *toolExecContext) (any, error) {
-	sid := strArg(args, "session_id")
+	sid := fleetTargetArg(args, "session_id")
 	if err := e.checkToolHITL(tctx, "agent_kill", "fleet_kill_agent", fmt.Sprintf("Terminate Fleet agent session %s", sid), cmp.Or(rawArgs, "{}")); err != nil {
 		return nil, err
 	}
@@ -312,6 +382,20 @@ func (e *Engine) execFleetKillTool(ctx context.Context, args map[string]any, raw
 	if err != nil {
 		return nil, err
 	}
+	targets := []string{sid}
+	if m, ok := res.(map[string]any); ok {
+		if resolved := strArg(m, "session_id"); resolved != "" {
+			targets = append(targets, resolved)
+		}
+		if name := strArg(m, "name"); name != "" {
+			targets = append(targets, name)
+		}
+	}
+	chID := ""
+	if tctx != nil {
+		chID = tctx.ChannelID
+	}
+	e.cleanupKilledSessionWatchesAndInbox(chID, targets)
 	if hints := e.toolMemoryHints(ctx, "kill session merge cleanup"); len(hints) > 0 {
 		if m, ok := res.(map[string]any); ok {
 			out := maps.Clone(m)

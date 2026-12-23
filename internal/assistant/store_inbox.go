@@ -319,6 +319,119 @@ func (s *Store) CancelQueuedInbox(channelID, reason string) (int64, error) {
 	return n, nil
 }
 
+func agentWatchPayloadMatchesTargets(payloadJSON string, want map[string]struct{}) bool {
+	if strings.TrimSpace(payloadJSON) == "" || len(want) == 0 {
+		return false
+	}
+	var payload struct {
+		SessionID   string `json:"session_id"`
+		OpsBindings []struct {
+			Provider  string `json:"provider"`
+			Account   string `json:"account"`
+			ChannelID string `json:"channel_id"`
+			Subject   string `json:"subject"`
+		} `json:"ops_bindings"`
+	}
+	if err := json.Unmarshal([]byte(payloadJSON), &payload); err != nil {
+		return false
+	}
+	match := func(raw string) bool {
+		clean := strings.ToLower(strings.TrimSpace(raw))
+		if clean == "" {
+			return false
+		}
+		if _, ok := want[clean]; ok {
+			return true
+		}
+		for w := range want {
+			if strings.HasSuffix(clean, ":"+w) || strings.HasSuffix(w, ":"+clean) {
+				return true
+			}
+		}
+		return false
+	}
+	if match(payload.SessionID) {
+		return true
+	}
+	for _, b := range payload.OpsBindings {
+		if b.Provider != "" && !strings.EqualFold(b.Provider, "agent") {
+			continue
+		}
+		if match(b.ChannelID) || match(b.Subject) {
+			return true
+		}
+		if b.Account != "" && b.Subject != "" && match(b.Account+"/"+b.Subject) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) listQueuedAgentWatchIDsLocked(want map[string]struct{}) ([]int64, error) {
+	rows, err := s.db.Query(
+		`SELECT id, payload_json FROM assistant_inbox WHERE status = 'queued' AND source = 'agent_watch'`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var cancelIDs []int64
+	for rows.Next() {
+		var id int64
+		var payloadJSON string
+		if scanErr := rows.Scan(&id, &payloadJSON); scanErr != nil {
+			return nil, scanErr
+		}
+		if agentWatchPayloadMatchesTargets(payloadJSON, want) {
+			cancelIDs = append(cancelIDs, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return cancelIDs, nil
+}
+
+// CancelQueuedAgentWatchInbox cancels queued agent_watch wakeups targeting any session in targets.
+func (s *Store) CancelQueuedAgentWatchInbox(targets []string, reason string) (int64, error) {
+	if s == nil {
+		return 0, nil
+	}
+	want := make(map[string]struct{}, len(targets))
+	for _, t := range targets {
+		if clean := strings.ToLower(strings.TrimSpace(t)); clean != "" {
+			want[clean] = struct{}{}
+		}
+	}
+	if len(want) == 0 {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0, errors.New("assistant store is closed")
+	}
+	cancelIDs, err := s.listQueuedAgentWatchIDsLocked(want)
+	if err != nil || len(cancelIDs) == 0 {
+		return 0, err
+	}
+	now := registry.NowISO()
+	var cancelled int64
+	for _, id := range cancelIDs {
+		res, execErr := s.db.Exec(
+			`UPDATE assistant_inbox SET status = 'cancelled', error = ?, updated_at = ? WHERE id = ? AND status = 'queued'`,
+			reason, now, id,
+		)
+		if execErr != nil {
+			return cancelled, execErr
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			cancelled += n
+		}
+	}
+	return cancelled, nil
+}
+
 // CancelInboxItem atomically cancels a single queued inbox row by ID.
 func (s *Store) CancelInboxItem(id int64, reason string) (InboxEvent, bool, error) {
 	s.mu.Lock()
