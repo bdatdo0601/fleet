@@ -555,7 +555,12 @@ describe('App shell routing and admin console integration', () => {
     await screen.findByText('fleet-worker');
 
     await fireEvent.click(screen.getByRole('tab', { name: 'Devices' }));
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
     await screen.findByText('workstation');
+
+    await fireEvent.click(screen.getByRole('tab', { name: 'Routing & Workspaces' }));
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    await screen.findByText('Machine Workspaces & Default Pool');
 
     window.location.hash = '#inbox/queue';
     window.dispatchEvent(new HashChangeEvent('hashchange'));
