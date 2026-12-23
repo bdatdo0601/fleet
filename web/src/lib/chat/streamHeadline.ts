@@ -200,6 +200,38 @@ export function formatActivityHeadline(
   return queuedCount > 0 ? `${base} · ${queuedCount} queued` : base;
 }
 
+const TRIGGER_SOURCE_LABELS = new Map<string, string>([
+  ['triage_escalate', 'Triggered by Triage'],
+  ['event_digest', 'Triggered by Triage'],
+  ['briefing_synthesize', 'Triggered by Triage'],
+  ['briefing_recheck', 'Triggered by Triage'],
+  ['user_investigate_briefing', 'Briefing investigation'],
+  ['event', 'Triggered by Event'],
+  ['event_batch', 'Triggered by Event'],
+  ['agent_watch', 'Triggered by Agent Watch'],
+  ['agent_handoff', 'Triggered by Agent Handoff'],
+  ['conversation_delegation', 'Triggered by Delegation'],
+  ['timer', 'Triggered by Schedule'],
+  ['discovery', 'Triggered by Discovery'],
+  ['goal', 'Triggered by Goal'],
+]);
+
+/**
+ * Format trigger attribution for non-interactive active stream bubbles.
+ */
+export function formatStreamTriggerInfo(run: ActiveRunState | null | undefined) {
+  const src = (run?.trigger_source || run?.source || '').trim().toLowerCase();
+
+  if (!src || src === 'chat' || src === 'approval') {
+    return null;
+  }
+
+  return {
+    label: TRIGGER_SOURCE_LABELS.get(src) ?? `Triggered by ${src.replaceAll('_', ' ')}`,
+    preview: (run?.trigger_preview || '').trim(),
+  };
+}
+
 /**
  * Return true while a run is still in the brief pure-routing phase before reveal.
  */

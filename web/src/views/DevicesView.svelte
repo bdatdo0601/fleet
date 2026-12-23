@@ -233,7 +233,7 @@
         vncOnline: onlineVncSet.has(dev.name.toLowerCase()),
         onChanged: doRefresh,
       },
-      { fullscreen: true },
+      { fullscreen: true, disableEscapeClose: true },
     );
   }
 

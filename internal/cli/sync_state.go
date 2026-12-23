@@ -131,7 +131,7 @@ func notifyLighthouseReleasePublished(cio *IO, stamp, apiURL string) {
 		"scope":           core.SyncScopeRelease,
 		"reason":          "release_published",
 		"skip_lighthouse": true,
-	}, 5*time.Second, nil, nil)
+	}, 5*time.Second, lighthouseSyncHeaders(apiURL), nil)
 	if err != nil {
 		cio.printf("%s release push warning: %v\n", stamp, err)
 	}

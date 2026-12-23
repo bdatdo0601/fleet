@@ -41,6 +41,7 @@ type ActiveRun struct {
 	TopicTitle     string           `json:"topic_title,omitempty"`
 	Model          string           `json:"model,omitempty"`
 	Source         string           `json:"source,omitempty"`
+	TriggerSource  string           `json:"trigger_source,omitempty"`
 	Lane           string           `json:"lane,omitempty"`
 	Visibility     string           `json:"visibility,omitempty"`
 	ApprovalPolicy string           `json:"approval_policy,omitempty"`
@@ -109,6 +110,33 @@ func (e *Engine) ActiveRunsForChannel(channelID string) []ActiveRun {
 		return cmp.Compare(a.EventID, b.EventID)
 	})
 	return out
+}
+
+// ActiveChatRunsForChannel returns currently running chat-visible turns in channelID.
+func (e *Engine) ActiveChatRunsForChannel(channelID string) []ActiveRun {
+	clean := cmp.Or(strings.TrimSpace(channelID), "general")
+	e.runMu.Lock()
+	defer e.runMu.Unlock()
+	var out []ActiveRun
+	for _, entry := range e.activeRuns {
+		if entry.ChannelID == clean && entry.Visibility != WorkerVisibilitySilent {
+			out = append(out, cloneActiveRun(entry.ActiveRun))
+		}
+	}
+	slices.SortFunc(out, func(a, b ActiveRun) int {
+		return cmp.Compare(a.EventID, b.EventID)
+	})
+	return out
+}
+
+// ActiveChatRun returns a snapshot of the first currently running chat-visible turn for channelID, or nil if idle.
+func (e *Engine) ActiveChatRun(channelID string) *ActiveRun {
+	runs := e.ActiveChatRunsForChannel(channelID)
+	if len(runs) == 0 {
+		return nil
+	}
+	cp := runs[0]
+	return &cp
 }
 
 // ActiveRun returns a snapshot of the first currently running turn for channelID, or nil if idle.

@@ -6,7 +6,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import ModalHost from '../components/ModalHost.svelte';
 import ToastContainer from '../components/ToastContainer.svelte';
 import { appStore } from '../lib/stores/app.svelte';
-import { setVncRfbFactoryForTest, type VncRfbClient } from '../lib/vncClient';
+import {
+  setVncRfbFactoryForTest,
+  type VncCredentials,
+  type VncEventMap,
+  type VncRfbClient,
+} from '../lib/vncClient';
 import {
   buildOverviewPayload,
   mockPostJson,
@@ -533,16 +538,40 @@ describe('DevicesView', () => {
 
       const client: VncRfbClient = {
         scaleViewport: false,
+        clipViewport: false,
+        dragViewport: false,
         resizeSession: false,
+        showDotCursor: false,
+        viewOnly: false,
         addEventListener(type, listener) {
-          listeners.set(type, listener);
+          listeners.set(type, (ev) => {
+            // WARNING: Event map guarantees listener matches the registered event key.
+            listener(ev as VncEventMap[typeof type]);
+          });
 
           if (type === 'connect') {
-            queueMicrotask(() => listener(new Event('connect')));
+            queueMicrotask(() => {
+              listeners.get('connect')?.(new CustomEvent('connect', { detail: {} }));
+            });
           }
         },
         sendCredentials() {
           connectedUrl = url;
+        },
+        sendKey() {
+          return undefined;
+        },
+        sendCtrlAltDel() {
+          return undefined;
+        },
+        clipboardPasteFrom() {
+          return undefined;
+        },
+        focus() {
+          return undefined;
+        },
+        blur() {
+          return undefined;
         },
         disconnect() {
           disconnected = true;
@@ -639,10 +668,328 @@ describe('DevicesView', () => {
     });
     expect(await within(dialog).findByText('Connected')).toBeTruthy();
 
-    await fireEvent.click(within(dialog).getByRole('button', { name: 'Lock & Disconnect' }));
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Lock' }));
     await waitFor(() => {
       expect(disconnected).toBe(true);
       expect(deletedId).toBe('vnc-ui-1');
     });
+  });
+
+  it('supports macOS ARD username+password login, mobile controls, Escape passthrough, and reconnect', async () => {
+    const sentCreds: VncCredentials[] = [];
+    const sentKeys: { keysym: number; code: string | null; down?: boolean }[] = [];
+    const sentClipboard: string[] = [];
+    const createdUrls: string[] = [];
+    const clients: VncRfbClient[] = [];
+
+    const emitterMap = new Map<
+      number,
+      {
+        emit: <K extends keyof VncEventMap>(type: K, ev: VncEventMap[K]) => void;
+      }
+    >();
+
+    setVncRfbFactoryForTest((_target, url) => {
+      const idx = clients.length;
+      const listeners = new Map<string, (ev: Event) => void>();
+
+      createdUrls.push(url);
+      emitterMap.set(idx, {
+        emit(type, ev) {
+          listeners.get(type)?.(ev);
+        },
+      });
+
+      const client: VncRfbClient = {
+        scaleViewport: false,
+        clipViewport: false,
+        dragViewport: false,
+        resizeSession: false,
+        showDotCursor: false,
+        viewOnly: false,
+        addEventListener(type, listener) {
+          listeners.set(type, (ev) => {
+            // WARNING: Event map guarantees listener matches the registered event key.
+            listener(ev as VncEventMap[typeof type]);
+          });
+        },
+        sendCredentials(creds) {
+          sentCreds.push(creds);
+        },
+        sendKey(keysym, code, down) {
+          sentKeys.push({ keysym, code, down });
+        },
+        sendCtrlAltDel() {
+          return undefined;
+        },
+        clipboardPasteFrom(text) {
+          sentClipboard.push(text);
+        },
+        focus() {
+          return undefined;
+        },
+        blur() {
+          return undefined;
+        },
+        disconnect() {
+          return undefined;
+        },
+      };
+
+      clients.push(client);
+
+      return client;
+    });
+
+    testServer.use(
+      http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
+      http.get('/v1/rex/leases', () => HttpResponse.json({ leases: [] })),
+      http.get('/v1/vnc/leases', () =>
+        HttpResponse.json({
+          leases: [
+            {
+              id: 'vnc-ard-1',
+              service: 'vnc',
+              caller_device: 'phone',
+              caller_ip: '10.213.0.3',
+              caller_sub: 'owner',
+              target_device: 'mbp',
+              auth_mode: 'oidc_session',
+              trust_score: 95,
+              trust_tier: 'trusted_workday',
+              trust_factors: [],
+              created_at: '2026-12-22T15:00:00Z',
+              expires_at: '2026-12-22T15:30:00Z',
+              idle_timeout_sec: 900,
+              last_activity_at: '2026-12-22T15:00:00Z',
+            },
+          ],
+          online_agents: ['mbp'],
+        })
+      ),
+      http.get('/v1/rex/trust', () =>
+        HttpResponse.json({
+          score: 95,
+          tier: 'trusted_workday',
+          allowed: true,
+          max_ttl_minutes: 60,
+          idle_timeout_minutes: 15,
+          factors: [],
+        })
+      ),
+      http.get('/v1/devices', () =>
+        HttpResponse.json({
+          ca_id: 'ca-test',
+          devices: [
+            {
+              name: 'mbp',
+              ip: '10.213.0.5',
+              kind: 'mac',
+              group: 'workstation',
+              profile: 'personal',
+              tags: [],
+              last_seen: '2026-12-22T05:00:00Z',
+              not_after: '2027-03-22T00:00:00Z',
+              client_version: 'go/1234567',
+            },
+          ],
+        })
+      )
+    );
+
+    window.location.hash = '#devices';
+    await appStore.refresh();
+
+    render(DevicesView);
+    render(ModalHost);
+    render(ToastContainer);
+
+    const table = await screen.findByRole('table');
+    await fireEvent.click(within(table).getByRole('button', { name: 'VNC' }));
+
+    const dialog = await screen.findByRole('dialog');
+    await waitFor(() => {
+      expect(clients.length).toBe(1);
+    });
+
+    await fireEvent.keyDown(dialog, { key: 'Escape' });
+    await tick();
+    expect(appStore.modalOpen).toBe(true);
+
+    emitterMap
+      .get(0)
+      ?.emit(
+        'credentialsrequired',
+        new CustomEvent('credentialsrequired', { detail: { types: ['username', 'password'] } })
+      );
+
+    const userInput = await within(dialog).findByLabelText<HTMLInputElement>(/^Username$/i);
+    const passInput = within(dialog).getByLabelText<HTMLInputElement>(/^Password$/i);
+    await fireEvent.input(userInput, { target: { value: 'datdo' } });
+    await fireEvent.input(passInput, { target: { value: 'secret' } });
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Sign In' }));
+
+    expect(sentCreds[0]).toEqual({ username: 'datdo', password: 'secret' });
+
+    emitterMap.get(0)?.emit('connect', new CustomEvent('connect', { detail: {} }));
+    expect(await within(dialog).findByText('Connected')).toBeTruthy();
+
+    await fireEvent.click(within(dialog).getByRole('button', { name: '1:1 Pan' }));
+    await tick();
+    expect(clients[0]?.scaleViewport).toBe(false);
+    expect(clients[0]?.clipViewport).toBe(true);
+    expect(clients[0]?.dragViewport).toBe(true);
+
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Keys' }));
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Send Escape' }));
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Cmd' }));
+    expect(sentKeys).toContainEqual({ keysym: 0xff_1b, code: 'Escape', down: undefined });
+    expect(sentKeys).toContainEqual({ keysym: 0xff_eb, code: 'MetaLeft', down: true });
+
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Clip' }));
+    const clipArea = within(dialog).getByLabelText<HTMLTextAreaElement>(/Clipboard or text/i);
+    await fireEvent.input(clipArea, { target: { value: 'hi' } });
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Send Clipboard' }));
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Type Text' }));
+    expect(sentClipboard).toEqual(['hi']);
+    expect(sentKeys).toContainEqual({ keysym: 'h'.codePointAt(0), code: null, down: undefined });
+    expect(sentKeys).toContainEqual({ keysym: 'i'.codePointAt(0), code: null, down: undefined });
+
+    emitterMap.get(0)?.emit(
+      'securityfailure',
+      new CustomEvent('securityfailure', {
+        detail: { status: 1, reason: 'Authentication failed' },
+      })
+    );
+
+    expect(await within(dialog).findByText(/Authentication failed/i)).toBeTruthy();
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Try Again' }));
+    await waitFor(() => {
+      expect(clients.length).toBe(2);
+    });
+    expect(createdUrls[1]).toBe(createdUrls[0]);
+  });
+
+  it('shows password-only prompt when VNCAuth only requests password', async () => {
+    const sentCreds: VncCredentials[] = [];
+
+    const emitter = new Map<string, (ev: VncEventMap['credentialsrequired']) => void>();
+
+    setVncRfbFactoryForTest(() => ({
+      scaleViewport: false,
+      clipViewport: false,
+      dragViewport: false,
+      resizeSession: false,
+      showDotCursor: false,
+      viewOnly: false,
+      addEventListener(type, listener) {
+        if (type === 'credentialsrequired') {
+          // WARNING: Narrowed to credentialsrequired listener registered in this test mock.
+          emitter.set('creds', listener as (ev: VncEventMap['credentialsrequired']) => void);
+        }
+      },
+      sendCredentials(creds) {
+        sentCreds.push(creds);
+      },
+      sendKey() {
+        return undefined;
+      },
+      sendCtrlAltDel() {
+        return undefined;
+      },
+      clipboardPasteFrom() {
+        return undefined;
+      },
+      focus() {
+        return undefined;
+      },
+      blur() {
+        return undefined;
+      },
+      disconnect() {
+        return undefined;
+      },
+    }));
+
+    testServer.use(
+      http.get('/v1/overview', () => HttpResponse.json(buildOverviewPayload(true))),
+      http.get('/v1/rex/leases', () => HttpResponse.json({ leases: [] })),
+      http.get('/v1/vnc/leases', () =>
+        HttpResponse.json({
+          leases: [
+            {
+              id: 'vnc-pw-1',
+              service: 'vnc',
+              caller_device: 'phone',
+              caller_ip: '10.213.0.3',
+              caller_sub: 'owner',
+              target_device: 'mini',
+              auth_mode: 'oidc_session',
+              trust_score: 95,
+              trust_tier: 'trusted_workday',
+              trust_factors: [],
+              created_at: '2026-12-22T15:00:00Z',
+              expires_at: '2026-12-22T15:30:00Z',
+              idle_timeout_sec: 900,
+              last_activity_at: '2026-12-22T15:00:00Z',
+            },
+          ],
+          online_agents: ['mini'],
+        })
+      ),
+      http.get('/v1/rex/trust', () =>
+        HttpResponse.json({
+          score: 95,
+          tier: 'trusted_workday',
+          allowed: true,
+          max_ttl_minutes: 60,
+          idle_timeout_minutes: 15,
+          factors: [],
+        })
+      ),
+      http.get('/v1/devices', () =>
+        HttpResponse.json({
+          ca_id: 'ca-test',
+          devices: [
+            {
+              name: 'mini',
+              ip: '10.213.0.1',
+              kind: 'lighthouse',
+              group: 'lighthouse',
+              profile: 'personal',
+              tags: [],
+              last_seen: '2026-12-22T05:00:00Z',
+              not_after: '2027-03-22T00:00:00Z',
+              client_version: 'go/1234567',
+            },
+          ],
+        })
+      )
+    );
+
+    window.location.hash = '#devices';
+    await appStore.refresh();
+
+    render(DevicesView);
+    render(ModalHost);
+
+    const table = await screen.findByRole('table');
+    await fireEvent.click(within(table).getByRole('button', { name: 'VNC' }));
+
+    const dialog = await screen.findByRole('dialog');
+    await waitFor(() => {
+      expect(emitter.get('creds')).toBeTruthy();
+    });
+
+    emitter.get('creds')?.(
+      new CustomEvent('credentialsrequired', { detail: { types: ['password'] } })
+    );
+
+    const passInput = await within(dialog).findByLabelText<HTMLInputElement>(/^Password$/i);
+    expect(within(dialog).queryByLabelText(/^Username$/i)).toBeNull();
+    await fireEvent.input(passInput, { target: { value: 'vncpass' } });
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Send Password' }));
+
+    expect(sentCreds).toEqual([{ password: 'vncpass' }]);
   });
 });

@@ -39,6 +39,29 @@ func (e *Engine) waitWorkerWake(ctx context.Context) {
 	}
 }
 
+func resolveActiveRunTriggerSource(ev InboxEvent, payload map[string]any) string {
+	if strArg(payload, "trigger_digest_id") != "" && (ev.Source == "triage_escalate" || ev.Source == "event") {
+		return "triage_escalate"
+	}
+	return cmp.Or(strArg(payload, "trigger_source"), ev.Source)
+}
+
+func buildActiveRunTriggerPreview(ev InboxEvent, payload map[string]any, spec InboxWorkerSpec) string {
+	var raw string
+	if ev.Source == "chat" {
+		raw = cmp.Or(strArg(payload, "content"), strArg(payload, "prompt"), spec.Title)
+	} else {
+		raw = cmp.Or(
+			spec.Title,
+			strArg(payload, "topic_summary"),
+			strArg(payload, "topic_title"),
+			strArg(payload, "reason"),
+			stripUntrustedEventFence(cmp.Or(strArg(payload, "content"), strArg(payload, "prompt"))),
+		)
+	}
+	return truncateText(strings.Join(strings.Fields(raw), " "), 90)
+}
+
 func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 	turnCtx, turnCancel := context.WithCancel(parent)
 	var triggerPayload map[string]any
@@ -52,7 +75,9 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 			topicTitle = t.Title
 		}
 	}
-	triggerPreview := truncateText(strings.TrimSpace(cmp.Or(strArg(triggerPayload, "content"), strArg(triggerPayload, "prompt"), spec.Title)), 90)
+	topicTitle = cmp.Or(topicTitle, strArg(triggerPayload, "topic_title"))
+	triggerSource := resolveActiveRunTriggerSource(ev, triggerPayload)
+	triggerPreview := buildActiveRunTriggerPreview(ev, triggerPayload, spec)
 	entry := &activeRunEntry{
 		RunID:          runID,
 		EventID:        ev.ID,
@@ -60,6 +85,7 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 		TopicID:        ev.TopicID,
 		TopicTitle:     topicTitle,
 		Source:         ev.Source,
+		TriggerSource:  triggerSource,
 		Lane:           spec.Lane,
 		Visibility:     spec.Visibility,
 		ApprovalPolicy: spec.ApprovalPolicy,
@@ -94,12 +120,16 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 			turnCancel()
 			removedRun, removed := e.clearActiveRunByEvent(ev.ID)
 			if removed {
+				endedData := map[string]any{"status": terminalStatus, "event_id": ev.ID}
+				if vis := cmp.Or(removedRun.Visibility, spec.Visibility); vis != "" {
+					endedData["visibility"] = vis
+				}
 				e.publishEvent(StreamEvent{
 					Type:      "run.ended",
 					RunID:     cmp.Or(removedRun.RunID, runID),
 					ChannelID: ev.ChannelID,
 					TopicID:   cmp.Or(removedRun.TopicID, ev.TopicID),
-					Data:      map[string]any{"status": terminalStatus, "event_id": ev.ID},
+					Data:      endedData,
 				})
 				e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ev.ChannelID, TopicID: removedRun.TopicID})
 			}
@@ -128,12 +158,16 @@ func (e *Engine) launchInboxTurn(parent context.Context, ev InboxEvent) {
 			e.warnErr("finish run cancelled failed", e.store.FinishRunByInboxEvent(ev.ID, RunStatusCancelled), "event_id", ev.ID)
 			removedRun, _ := e.clearActiveRunByEvent(ev.ID)
 			finalTopic := cmp.Or(removedRun.TopicID, ev.TopicID)
+			cancelledData := map[string]any{"status": "cancelled", "event_id": ev.ID}
+			if vis := cmp.Or(removedRun.Visibility, spec.Visibility); vis != "" {
+				cancelledData["visibility"] = vis
+			}
 			e.publishEvent(StreamEvent{
 				Type:      "run.ended",
 				RunID:     cmp.Or(removedRun.RunID, runID),
 				ChannelID: ev.ChannelID,
 				TopicID:   finalTopic,
-				Data:      map[string]any{"status": "cancelled", "event_id": ev.ID},
+				Data:      cancelledData,
 			})
 			e.publishEvent(StreamEvent{Type: "topics_updated", ChannelID: ev.ChannelID, TopicID: finalTopic})
 			e.publishEvent(StreamEvent{Type: "inbox_updated", ChannelID: ev.ChannelID, TopicID: ev.TopicID, Data: map[string]any{"id": ev.ID, "status": "cancelled"}})

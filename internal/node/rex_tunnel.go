@@ -331,13 +331,20 @@ func dialNodeWSBinary(ctx context.Context, rawURL string, tlsCfg *tls.Config, ad
 	if tok == "" {
 		tok = client.LocalAdminToken(rawURL)
 	}
-	adminHeader := ""
+	var extraHeaders strings.Builder
 	if tok != "" {
-		adminHeader = "X-Fleet-Admin-Token: " + tok + "\r\n"
+		fmt.Fprintf(&extraHeaders, "X-Fleet-Admin-Token: %s\r\n", tok)
+	}
+	if edgeHdrs := client.LocalEdgeHeaders(rawURL); len(edgeHdrs) > 0 {
+		for _, k := range []string{"X-Fleet-Edge-Token", "X-Fleet-Client-IP"} {
+			if v := edgeHdrs[k]; v != "" {
+				fmt.Fprintf(&extraHeaders, "%s: %s\r\n", k, v)
+			}
+		}
 	}
 	reqStr := fmt.Sprintf(
 		"GET %s HTTP/1.1\r\nHost: %s\r\n%sUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
-		u.RequestURI(), u.Host, adminHeader, wsKey,
+		u.RequestURI(), u.Host, extraHeaders.String(), wsKey,
 	)
 	if _, err := io.WriteString(conn, reqStr); err != nil {
 		_ = conn.Close()
