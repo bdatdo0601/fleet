@@ -2,7 +2,11 @@ package codemode
 
 import (
 	"context"
+	"encoding/json"
 	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -88,5 +92,60 @@ func TestExecutePythonBridgeAndPausableTimer(t *testing.T) {
 	}
 	if !res.HasResult || res.Calls != 2 {
 		t.Fatalf("unexpected result: %+v", res)
+	}
+}
+
+func TestBridgeUnixSocketPythonShim(t *testing.T) {
+	pyBin := ResolvePythonBinary("", "")
+	if pyBin == "" {
+		t.Skip("python3 unavailable")
+	}
+	sockPath := filepath.Join(os.TempDir(), "flt-cm-test-"+randomTag()+".sock")
+	ctx, ptimer := NewPausableTimer(context.Background(), 15*time.Second)
+	defer ptimer.Close()
+	disp := &stubDispatcher{}
+	br, err := StartBridgeOnSocket(ctx, sockPath, disp, ptimer, 10)
+	if err != nil {
+		t.Fatalf("StartBridgeOnSocket failed: %v", err)
+	}
+	defer br.Close()
+
+	workDir := t.TempDir()
+	shimPath := filepath.Join(workDir, "shim.py")
+	userPath := filepath.Join(workDir, "user.py")
+	resPath := filepath.Join(workDir, "res.json")
+	if err := os.WriteFile(shimPath, []byte(pythonShimSource), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code := "a = tools.demo.echo(msg='uds')\nb = skills.read('demo')\nf = fetch('https://example.com')\n{'a': a, 'b': b['slug'], 'f': f['body']}"
+	if err := os.WriteFile(userPath, []byte(code), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, pyBin, shimPath)
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"FLEET_TOOL_BRIDGE_URL=" + br.URL(),
+		"FLEET_TOOL_BRIDGE_SOCKET=" + br.SocketPath(),
+		"FLEET_TOOL_BRIDGE_TOKEN=" + br.Token(),
+		"FLEET_USER_SCRIPT_PATH=" + userPath,
+		"FLEET_CODE_RESULT_PATH=" + resPath,
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("python shim over UDS failed: %v\n%s", err, out)
+	}
+	raw, err := os.ReadFile(resPath)
+	if err != nil {
+		t.Fatalf("read result: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("unmarshal result: %v (%s)", err, raw)
+	}
+	if parsed["b"] != "demo" {
+		t.Fatalf("unexpected UDS result: %+v", parsed)
+	}
+	if _, calls := br.Snapshot(); calls != 2 {
+		t.Fatalf("expected 2 bridged calls, got %d", calls)
 	}
 }

@@ -66,6 +66,7 @@ type LocalExecOpts struct {
 	StateRoot    string
 	FleetRPCSock string
 	BridgePort   int
+	BridgeSocket string
 	ProxyPort    int
 	OnStart      func(pgid int)
 }

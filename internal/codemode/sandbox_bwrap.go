@@ -45,6 +45,9 @@ func (r *SeatbeltRunner) execLocalLinux(ctx context.Context, opts LocalExecOpts)
 	if opts.WorkDir != "" {
 		args = append(args, "--bind", opts.WorkDir, opts.WorkDir, "--chdir", opts.WorkDir)
 	}
+	if opts.BridgeSocket != "" {
+		args = append(args, "--bind", opts.BridgeSocket, opts.BridgeSocket)
+	}
 	for _, sub := range secretSubdirs() {
 		if strings.TrimSpace(opts.StateRoot) != "" {
 			args = append(args, "--tmpfs", opts.StateRoot+"/"+sub)

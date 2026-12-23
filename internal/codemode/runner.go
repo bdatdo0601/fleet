@@ -130,6 +130,7 @@ func Execute(ctx context.Context, runner Runner, req ExecRequest) (ExecResult, e
 	}
 	if bridge != nil {
 		opts.BridgePort = bridge.Port()
+		opts.BridgeSocket = bridge.SocketPath()
 	}
 
 	raw, err := runner.ExecLocal(execCtx, opts)
@@ -181,6 +182,9 @@ func prepareBridgeAndArgsEnv(workDir, tag, resPath string, req ExecRequest, brid
 			"FLEET_TOOL_BRIDGE_URL="+bridge.URL(),
 			"FLEET_TOOL_BRIDGE_TOKEN="+bridge.Token(),
 		)
+		if sock := bridge.SocketPath(); sock != "" {
+			env = append(env, "FLEET_TOOL_BRIDGE_SOCKET="+sock)
+		}
 	}
 	if req.Args == nil {
 		return env, func() {}

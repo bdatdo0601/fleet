@@ -2,8 +2,10 @@ package codemode
 
 const pythonShimSource = `import ast
 import concurrent.futures
+import http.client
 import json
 import os
+import socket
 import sys
 import traceback
 import urllib.error
@@ -19,31 +21,67 @@ class ToolError(Exception):
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, sock_path, timeout=660):
+        super().__init__("localhost", timeout=timeout)
+        self._sock_path = sock_path
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._sock_path)
+        self.sock = sock
+
 def _bridge_post(path, payload):
+    sock_path = os.environ.get("FLEET_TOOL_BRIDGE_SOCKET", "")
     base = os.environ["FLEET_TOOL_BRIDGE_URL"].rstrip("/")
     tok = os.environ["FLEET_TOOL_BRIDGE_TOKEN"]
-    req = urllib.request.Request(
-        base + path,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + tok},
-        method="POST",
-    )
-    try:
-        with _NO_PROXY_OPENER.open(req, timeout=660) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
+    body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + tok}
+    if sock_path:
+        conn = _UnixHTTPConnection(sock_path, timeout=660)
         try:
-            obj = json.loads(raw)
-        except Exception:
-            raise ToolError(raw or str(exc), code=f"http_{exc.code}") from None
-        raise ToolError(
-            obj.get("error") or str(exc),
-            code=obj.get("code") or f"http_{exc.code}",
-            approval_id=obj.get("approval_id") or "",
-            approval_url=obj.get("approval_url") or "",
-            note=obj.get("note") or "",
-        ) from None
+            conn.request("POST", path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            status = resp.status
+        finally:
+            conn.close()
+        if status >= 400:
+            try:
+                obj = json.loads(raw)
+            except Exception:
+                raise ToolError(raw or f"HTTP {status}", code=f"http_{status}") from None
+            raise ToolError(
+                obj.get("error") or f"HTTP {status}",
+                code=obj.get("code") or f"http_{status}",
+                approval_id=obj.get("approval_id") or "",
+                approval_url=obj.get("approval_url") or "",
+                note=obj.get("note") or "",
+            ) from None
+        data = json.loads(raw)
+    else:
+        req = urllib.request.Request(
+            base + path,
+            data=body,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with _NO_PROXY_OPENER.open(req, timeout=660) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            try:
+                obj = json.loads(raw)
+            except Exception:
+                raise ToolError(raw or str(exc), code=f"http_{exc.code}") from None
+            raise ToolError(
+                obj.get("error") or str(exc),
+                code=obj.get("code") or f"http_{exc.code}",
+                approval_id=obj.get("approval_id") or "",
+                approval_url=obj.get("approval_url") or "",
+                note=obj.get("note") or "",
+            ) from None
     if not data.get("ok"):
         raise ToolError(
             data.get("error") or "tool call failed",
@@ -195,11 +233,13 @@ export class ToolError extends Error {
 async function bridgePost(path: string, payload: unknown): Promise<any> {
   const base = (process.env.FLEET_TOOL_BRIDGE_URL || "").replace(/\/+$/, "");
   const tok = process.env.FLEET_TOOL_BRIDGE_TOKEN || "";
+  const sock = process.env.FLEET_TOOL_BRIDGE_SOCKET || "";
   const resp = await fetch(base + path, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: "Bearer " + tok },
     body: JSON.stringify(payload),
     proxy: "",
+    ...(sock ? { unix: sock } : {}),
   } as RequestInit);
   const data: any = await resp.json().catch(() => ({ ok: false, error: "invalid bridge JSON" }));
   if (!resp.ok || !data?.ok) {

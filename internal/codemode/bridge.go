@@ -12,6 +12,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -158,12 +161,13 @@ func (pt *PausableTimer) Close() {
 	pt.cancel()
 }
 
-// Bridge exposes an ephemeral loopback HTTP server authenticated with a random bearer token.
+// Bridge exposes an ephemeral loopback HTTP or Unix-socket server authenticated with a random bearer token.
 type Bridge struct {
 	dispatcher Dispatcher
 	timer      *PausableTimer
 	token      string
 	maxCalls   int32
+	socketPath string
 	listener   net.Listener
 	srv        *http.Server
 	sem        chan struct{}
@@ -176,17 +180,48 @@ type Bridge struct {
 	toolsUsed []string
 }
 
-// StartBridge binds a loopback tool bridge for one sandbox execution.
+// StartBridge binds a tool bridge for one sandbox execution.
+// On Linux it binds a Unix domain socket so bubblewrap can keep --unshare-net active.
 func StartBridge(ctx context.Context, dispatcher Dispatcher, timer *PausableTimer, maxCalls int) (*Bridge, error) {
+	if runtime.GOOS == "linux" {
+		sockPath := filepath.Join(os.TempDir(), "flt-cm-"+randomTag()+".sock")
+		return StartBridgeOnSocket(ctx, sockPath, dispatcher, timer, maxCalls)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	return startBridgeOnListener(ctx, ln, "", dispatcher, timer, maxCalls)
+}
+
+// StartBridgeOnSocket binds a tool bridge to a Unix domain socket at sockPath.
+func StartBridgeOnSocket(ctx context.Context, sockPath string, dispatcher Dispatcher, timer *PausableTimer, maxCalls int) (*Bridge, error) {
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+		return nil, err
+	}
+	_ = os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		return nil, err
+	}
+	return startBridgeOnListener(ctx, ln, sockPath, dispatcher, timer, maxCalls)
+}
+
+func startBridgeOnListener(ctx context.Context, ln net.Listener, sockPath string, dispatcher Dispatcher, timer *PausableTimer, maxCalls int) (*Bridge, error) {
 	if maxCalls <= 0 {
 		maxCalls = MaxToolCalls
 	}
 	var rawTok [16]byte
 	if _, err := rand.Read(rawTok[:]); err != nil {
-		return nil, err
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
+		_ = ln.Close()
+		if sockPath != "" {
+			_ = os.Remove(sockPath)
+		}
 		return nil, err
 	}
 	b := &Bridge{
@@ -194,6 +229,7 @@ func StartBridge(ctx context.Context, dispatcher Dispatcher, timer *PausableTime
 		timer:      timer,
 		token:      hex.EncodeToString(rawTok[:]),
 		maxCalls:   int32(maxCalls),
+		socketPath: sockPath,
 		listener:   ln,
 		sem:        make(chan struct{}, MaxParallelCalls),
 		closedCh:   make(chan struct{}),
@@ -213,8 +249,19 @@ func StartBridge(ctx context.Context, dispatcher Dispatcher, timer *PausableTime
 	return b, nil
 }
 
+// SocketPath returns the Unix domain socket path when bound to a UDS listener.
+func (b *Bridge) SocketPath() string {
+	if b == nil {
+		return ""
+	}
+	return b.socketPath
+}
+
 // URL returns the loopback bridge base URL.
 func (b *Bridge) URL() string {
+	if b.socketPath != "" {
+		return "http://localhost"
+	}
 	return "http://" + b.listener.Addr().String()
 }
 
@@ -251,6 +298,9 @@ func (b *Bridge) Close() {
 	select {
 	case <-done:
 	case <-time.After(bridgeShutdownPeriod):
+	}
+	if b.socketPath != "" {
+		_ = os.Remove(b.socketPath)
 	}
 }
 
