@@ -115,14 +115,17 @@ func parseMCPCaller(r *http.Request) mcpCaller {
 	if auth.IsProxiedRequest(r) {
 		return mcpCaller{}
 	}
-	name := strings.TrimSpace(r.Header.Get("X-Fleet-Caller-Name"))
-	group := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Fleet-Caller-Group")))
+	name := cmp.Or(strings.TrimSpace(r.Header.Get("X-Fleet-Device")), strings.TrimSpace(r.Header.Get("X-Fleet-Caller-Name")))
+	group := strings.ToLower(cmp.Or(strings.TrimSpace(r.Header.Get("X-Fleet-Group")), strings.TrimSpace(r.Header.Get("X-Fleet-Caller-Group"))))
+	profile := cmp.Or(strings.TrimSpace(r.Header.Get("X-Fleet-Profile")), strings.TrimSpace(r.Header.Get("X-Fleet-Caller-Profile")))
+	principal := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Fleet-Principal")))
+	isAdmin := group == "admin" || strings.HasPrefix(principal, "admin:") || strings.HasPrefix(principal, "assistant:")
 	return mcpCaller{
 		Name:    name,
 		Group:   group,
-		Kind:    strings.TrimSpace(r.Header.Get("X-Fleet-Caller-Kind")),
-		Profile: strings.TrimSpace(r.Header.Get("X-Fleet-Caller-Profile")),
-		IsAdmin: group == "admin",
+		Kind:    cmp.Or(principal, strings.TrimSpace(r.Header.Get("X-Fleet-Caller-Kind"))),
+		Profile: profile,
+		IsAdmin: isAdmin,
 	}
 }
 

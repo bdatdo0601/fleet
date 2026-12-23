@@ -462,7 +462,7 @@ func TestHardeningCertRenewAndWatchAssistantAllowlist(t *testing.T) {
 	_, watchDev := approveTestDevice(t, f, tmp, "apple-watch", "mobile", "mobile-watch")
 	stubBridge := &AssistantBridge{Fleet: f}
 	authMux := http.NewServeMux()
-	registerAssistantProxyRoutes(authMux, stubBridge, func(adminOnly bool, fn func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
+	registerAssistantProxyRoutes(authMux, stubBridge, false, func(adminOnly bool, fn func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if adminOnly && !core.IsAdmin(watchDev) {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})

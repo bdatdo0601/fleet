@@ -51,6 +51,7 @@ type Engine struct {
 	llm         *openRouterClient
 	mcp         *MCPManager
 	sandbox     *SandboxManager
+	toolPlane   *ToolPlaneClient
 	transcriber AudioTranscriber
 	synthesizer AudioSynthesizer
 	nowFn       func() time.Time

@@ -2,7 +2,7 @@
   import type { Component } from "svelte";
   import type { NavContext } from "./lib/types";
 
-  type AdminRoute = "overview" | "agent" | "fleet" | "plugins" | "system";
+  type AdminRoute = "overview" | "agent" | "fleet" | "tools" | "plugins" | "system";
 
   type AdminViewComponent = Component<{ ctx: NavContext; subRoute: string }>;
 
@@ -29,6 +29,7 @@
     overview: () => import("./views/OverviewView.svelte"),
     agent: () => import("./views/AgentView.svelte"),
     fleet: () => import("./views/AgentsView.svelte"),
+    tools: () => import("./views/ToolsView.svelte"),
     plugins: () => import("./views/PluginsView.svelte"),
     system: () => import("./views/SystemView.svelte"),
   } satisfies { [K in AdminRoute]: () => Promise<{ default: AdminViewComponent }> };
@@ -45,6 +46,7 @@
       ? null
       : appStore.route === "agent" ||
           appStore.route === "fleet" ||
+          appStore.route === "tools" ||
           appStore.route === "plugins" ||
           appStore.route === "system"
         ? appStore.route
