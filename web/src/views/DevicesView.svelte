@@ -1,6 +1,7 @@
 <script lang="ts">
   import Badge from "../components/Badge.svelte";
   import CopyButton from "../components/CopyButton.svelte";
+  import AccessGuideSection from "../components/devices/AccessGuideSection.svelte";
   import ApproveMacModal from "../components/devices/ApproveMacModal.svelte";
   import ApproveMobileModal from "../components/devices/ApproveMobileModal.svelte";
   import DeviceConfigModal from "../components/devices/DeviceConfigModal.svelte";
@@ -559,6 +560,8 @@
       </div>
     {/if}
   </Section>
+
+  <AccessGuideSection devices={allDevices} {onlineVncAgents} />
 
   <Section title="PKI Blocklist">
     <details class="m-0 border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3">
