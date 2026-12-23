@@ -189,6 +189,8 @@ func (p *publishedPathTracker) markPublished(rel string) bool {
 type toolExecContext struct {
 	ChannelID          string
 	TopicID            string
+	ActiveKey          string
+	EventID            int64
 	Source             string
 	TriggerSource      string
 	TriggerActor       string
@@ -232,6 +234,24 @@ type toolExecContext struct {
 	RequiredTool       string
 	CommittedDigestIDs map[string]struct{}
 	CommittedMu        *sync.Mutex
+}
+
+func (t *toolExecContext) activeRunKey(channelID, topicID string) string {
+	if t != nil && strings.TrimSpace(t.ActiveKey) != "" {
+		return t.ActiveKey
+	}
+	return runKey(channelID, topicID)
+}
+
+func (t *toolExecContext) eventID() int64 {
+	if t == nil {
+		return 0
+	}
+	return t.EventID
+}
+
+func (t *toolExecContext) isSilentVisibility() bool {
+	return t != nil && t.Visibility == WorkerVisibilitySilent
 }
 
 func (t *toolExecContext) appendStep(step ToolStep) {

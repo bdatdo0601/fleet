@@ -424,8 +424,18 @@ func (d *Daemon) probeProviders() []agents.ProviderProfile {
 
 func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 	var wsHeaders map[string]string
-	if tok := client.LocalAdminToken(wsURL); tok != "" {
-		wsHeaders = map[string]string{"X-Fleet-Admin-Token": tok}
+	setHeader := func(k, v string) {
+		if v == "" {
+			return
+		}
+		if wsHeaders == nil {
+			wsHeaders = map[string]string{}
+		}
+		wsHeaders[k] = v
+	}
+	setHeader("X-Fleet-Admin-Token", client.LocalAdminToken(wsURL))
+	for k, v := range client.LocalEdgeHeaders(wsURL) {
+		setHeader(k, v)
 	}
 	conn, err := ws.DialWSWithHeaders(ctx, wsURL, client.PQClientTLSConfig(""), wsHeaders)
 	if err != nil {

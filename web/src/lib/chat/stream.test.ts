@@ -6,7 +6,7 @@ import type { ChatMessage } from '../types';
 import { createInitialChatViewState } from './chatActions';
 import { createChatRuntimeMaps } from './chatHelpers';
 import { mergeLoadedMessagesWithUpserts, upsertLoadedMessage } from './messageSync';
-import { createChatStreamController } from './stream';
+import { createChatStreamController, formatStreamTriggerInfo } from './stream';
 import type { StreamEntrySnapshot } from './streamTypes';
 
 function createControllerHarness({ initialStreamStatus = 'live' } = {}) {
@@ -439,5 +439,103 @@ describe('clean-slate stream state & SSE race regressions', () => {
     expect(latestStreams[0]?.run.phase).toBe('thinking');
 
     ctrl.destroy();
+  });
+
+  it('ignores silent worker runs over SSE and snapshots and suppresses error toasts', () => {
+    const toasts: string[] = [];
+
+    const ctrl = createChatStreamController({
+      activeChannel: 'general',
+      initialStreamStatus: 'live',
+      listenWindow: false,
+      api: () => Promise.resolve({}),
+      getFocusedTopicID: () => '',
+      loadChannelData: () => Promise.resolve(),
+      onToast: (msg) => toasts.push(msg),
+    });
+
+    ctrl.syncServerActiveRuns(
+      [
+        {
+          run_id: 'ev-silent-snap',
+          source: 'briefing_recheck',
+          visibility: 'silent',
+          phase: 'thinking',
+        },
+      ],
+      1
+    );
+    expect(ctrl.getStreams()).toHaveLength(0);
+
+    ctrl.handleSSE({
+      type: 'run.started',
+      payload: {
+        seq: 2,
+        run_id: 'ev-silent-1',
+        channel_id: 'general',
+        data: {
+          run_id: 'ev-silent-1',
+          source: 'briefing_synthesize',
+          visibility: 'silent',
+          phase: 'thinking',
+        },
+      },
+    });
+    ctrl.handleSSE({
+      type: 'run.delta',
+      payload: {
+        seq: 3,
+        run_id: 'ev-silent-1',
+        channel_id: 'general',
+        data: { kind: 'reasoning', delta: 'Hidden thought' },
+      },
+    });
+    ctrl.handleSSE({
+      type: 'run.tool',
+      payload: {
+        seq: 4,
+        run_id: 'ev-silent-1',
+        channel_id: 'general',
+        data: { state: 'start', call_id: 'c1', name: 'vault_read' },
+      },
+    });
+    expect(ctrl.getStreams()).toHaveLength(0);
+
+    ctrl.handleSSE({
+      type: 'run.ended',
+      payload: {
+        seq: 5,
+        run_id: 'ev-silent-1',
+        channel_id: 'general',
+        data: { status: 'error', error: 'silent failure', visibility: 'silent' },
+      },
+    });
+    expect(ctrl.getStreams()).toHaveLength(0);
+    expect(toasts).toEqual([]);
+    ctrl.destroy();
+  });
+
+  it('formats trigger attribution for non-interactive runs', () => {
+    expect(formatStreamTriggerInfo({ source: 'chat' })).toBeNull();
+    expect(formatStreamTriggerInfo({ source: 'approval' })).toBeNull();
+    expect(
+      formatStreamTriggerInfo({
+        source: 'event',
+        trigger_source: 'triage_escalate',
+        trigger_preview: 'CI failed on main',
+      })
+    ).toEqual({
+      label: 'Triggered by Triage',
+      preview: 'CI failed on main',
+    });
+    expect(
+      formatStreamTriggerInfo({
+        source: 'agent_watch',
+        trigger_preview: 'worker exited',
+      })
+    ).toEqual({
+      label: 'Triggered by Agent Watch',
+      preview: 'worker exited',
+    });
   });
 });

@@ -175,9 +175,9 @@ func registerAssistantMessageRoutes(
 			"compactions":  compactions,
 			"grant":        eng.ActiveTopicFrontierGrant(ch, topicID),
 			"auth_grants":  eng.ListActiveAuthGrants(ch),
-			"active_run":   eng.ActiveRun(ch),
-			"active_runs":  eng.ActiveRunsForChannel(ch),
-			"queued_count": eng.Store().CountQueuedInbox(ch),
+			"active_run":   eng.ActiveChatRun(ch),
+			"active_runs":  eng.ActiveChatRunsForChannel(ch),
+			"queued_count": eng.Store().CountQueuedChatInbox(ch),
 		})
 		return nil
 	}))

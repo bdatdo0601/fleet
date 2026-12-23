@@ -60,14 +60,14 @@ func appendBoundedReasoning(b *strings.Builder, raw string) {
 	b.WriteString(truncateText(rText, maxReasoningStoredBytes-b.Len()))
 }
 
-func (e *Engine) recordTurnRoundBoundary(channelID, topicID, activeKey string, eventID int64, roundNum int, rawContent string, turnNotes []string) []string {
+func (e *Engine) recordTurnRoundBoundary(channelID, topicID, activeKey string, eventID int64, roundNum int, rawContent string, turnNotes []string, silentVisibility bool) []string {
 	note := strings.TrimSpace(rawContent)
 	runID := e.activeRunID(activeKey, eventID)
 	if note == "" {
 		e.updateActiveRun(activeKey, func(r *ActiveRun) {
 			r.Text = ""
 		})
-		if rawContent != "" {
+		if rawContent != "" && !silentVisibility {
 			e.publishEvent(StreamEvent{
 				Type:      "run.round",
 				RunID:     runID,
@@ -92,16 +92,18 @@ func (e *Engine) recordTurnRoundBoundary(channelID, topicID, activeKey string, e
 			r.Notes = append(r.Notes, boundedNote)
 		}
 	})
-	e.publishEvent(StreamEvent{
-		Type:      "run.round",
-		RunID:     runID,
-		ChannelID: channelID,
-		TopicID:   topicID,
-		Data: map[string]any{
-			"round": roundNum,
-			"note":  boundedNote,
-		},
-	})
+	if !silentVisibility {
+		e.publishEvent(StreamEvent{
+			Type:      "run.round",
+			RunID:     runID,
+			ChannelID: channelID,
+			TopicID:   topicID,
+			Data: map[string]any{
+				"round": roundNum,
+				"note":  boundedNote,
+			},
+		})
+	}
 	return turnNotes
 }
 

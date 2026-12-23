@@ -186,18 +186,101 @@ func resolveLocalAdminToken(apiURL string) string {
 	return ""
 }
 
+func plaintextLoopbackPort(rawURL string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "ws":
+	default:
+		return "", false
+	}
+	host := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
+	isLoopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
+	if addr, aErr := netip.ParseAddr(host); aErr == nil && addr.Unmap().IsLoopback() {
+		isLoopback = true
+	}
+	if !isLoopback {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+	}
+	return port, true
+}
+
+func resolveLocalEdgeToken(apiURL string) string {
+	port, ok := plaintextLoopbackPort(apiURL)
+	if !ok {
+		return ""
+	}
+	if tok := strings.TrimSpace(os.Getenv("FLEET_EDGE_TOKEN")); tok != "" {
+		return tok
+	}
+	nc, err := LoadNode()
+	if err != nil {
+		return ""
+	}
+	// Only read host edge.token files when targeting the node's own loopback API port
+	// so ephemeral httptest servers never inherit the host's edge.token.
+	if nodePort, nodeOK := plaintextLoopbackPort(nc.API); !nodeOK || nodePort != port {
+		return ""
+	}
+	candidates := []string{filepath.Join(paths.DefaultEdgeDir, "edge.token")}
+	if strings.TrimSpace(nc.StateDir) != "" {
+		candidates = append(candidates, paths.EdgeTokenPath(nc.StateDir))
+	}
+	candidates = append(candidates, paths.EdgeTokenPath(paths.StateDir()))
+	if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" && sudoUser != "root" {
+		if home := paths.HomeForUser(sudoUser); home != "" {
+			candidates = append(candidates, paths.EdgeTokenPath(filepath.Join(home, ".fleet")))
+		}
+	}
+	for _, p := range candidates {
+		if raw, err := os.ReadFile(p); err == nil {
+			if tok := strings.TrimSpace(string(raw)); tok != "" {
+				return tok
+			}
+		}
+	}
+	return ""
+}
+
+// LocalEdgeHeaders returns X-Fleet-Edge-Token and X-Fleet-Client-IP headers for plaintext loopback
+// requests targeting the local lighthouse API (or when FLEET_EDGE_TOKEN is set).
+func LocalEdgeHeaders(apiURL string) map[string]string {
+	if tok := resolveLocalEdgeToken(apiURL); tok != "" {
+		return map[string]string{
+			"X-Fleet-Edge-Token": tok,
+			"X-Fleet-Client-IP":  "127.0.0.1",
+		}
+	}
+	return nil
+}
+
 // LocalAdminToken returns the local lighthouse admin token when apiURL targets localhost or the lighthouse mesh IP.
 func LocalAdminToken(apiURL string) string {
 	return resolveLocalAdminToken(apiURL)
 }
 
-// AttachLocalAdminToken attaches X-Fleet-Admin-Token on local-host or lighthouse mesh HTTP requests when available.
+// AttachLocalAdminToken attaches X-Fleet-Admin-Token and local loopback edge headers when available.
 func AttachLocalAdminToken(req *http.Request) {
-	if req == nil || req.URL == nil || req.Header.Get("X-Fleet-Admin-Token") != "" {
+	if req == nil || req.URL == nil {
 		return
 	}
-	if tok := resolveLocalAdminToken(req.URL.String()); tok != "" {
-		req.Header.Set("X-Fleet-Admin-Token", tok)
+	if req.Header.Get("X-Fleet-Admin-Token") == "" {
+		if tok := resolveLocalAdminToken(req.URL.String()); tok != "" {
+			req.Header.Set("X-Fleet-Admin-Token", tok)
+		}
+	}
+	if req.Header.Get("X-Fleet-Edge-Token") == "" {
+		for k, v := range LocalEdgeHeaders(req.URL.String()) {
+			if req.Header.Get(k) == "" {
+				req.Header.Set(k, v)
+			}
+		}
 	}
 	if req.Header.Get(auth.HeaderCLISession) == "" {
 		if cliTok := auth.ReadCLISessionToken(); cliTok != "" {
@@ -244,6 +327,9 @@ func CallRawContext(ctx context.Context, api, method, path, contentType string, 
 	req.Header.Set("X-Fleet-Client", version.ClientID())
 	if tok := resolveLocalAdminToken(api); tok != "" {
 		req.Header.Set("X-Fleet-Admin-Token", tok)
+	}
+	for k, v := range LocalEdgeHeaders(api) {
+		req.Header.Set(k, v)
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
@@ -299,6 +385,9 @@ func DownloadContext(ctx context.Context, api, path, dstPath string, timeout tim
 	req.Header.Set("X-Fleet-Client", version.ClientID())
 	if tok := resolveLocalAdminToken(api); tok != "" {
 		req.Header.Set("X-Fleet-Admin-Token", tok)
+	}
+	for k, v := range LocalEdgeHeaders(api) {
+		req.Header.Set(k, v)
 	}
 	resp, err := sharedClient.Do(req)
 	if err != nil {

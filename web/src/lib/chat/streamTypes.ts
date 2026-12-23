@@ -27,6 +27,10 @@ export interface ActiveRunState {
   channel_id?: string;
   topic_id?: string;
   model?: string;
+  source?: string;
+  trigger_source?: string;
+  lane?: string;
+  visibility?: string;
   phase?: string;
   trigger_preview?: string;
   started_at?: string;

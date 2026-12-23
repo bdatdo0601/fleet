@@ -955,7 +955,7 @@ func TestCodeBridgeAccountingSplitsTopLevelAndInnerCalls(t *testing.T) {
 		Name:   "code_exec",
 		Status: "ok",
 		Round:  1,
-	}, "", 1, 1)
+	}, "", 1, 1, nil)
 
 	var seenInnerStart, seenInnerDone, seenOuterDone bool
 	for range 5 {
