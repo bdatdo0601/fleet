@@ -187,6 +187,7 @@ type NotificationsConfig struct {
 	NotifyApprovals       *bool  `json:"notify_approvals,omitempty"`
 	MinPriority           string `json:"min_priority,omitempty"`
 	AsyncNotifyMinSeconds int    `json:"async_notify_min_seconds,omitempty"`
+	OutboxBatchMinutes    *int   `json:"outbox_batch_minutes,omitempty"`
 }
 
 const (
@@ -194,6 +195,10 @@ const (
 	DefaultDiscordCategoryName = "Fleet Assistant"
 	// DefaultAsyncNotifyMinSec is the elapsed turn duration threshold for Web/chat async done notifications.
 	DefaultAsyncNotifyMinSec = 30
+	// DefaultOutboxBatchMinutes is how long non-urgent outbox notifications coalesce before pushing a digest.
+	DefaultOutboxBatchMinutes = 5
+	// MaxOutboxBatchMinutes caps the outbox batch window.
+	MaxOutboxBatchMinutes = 60
 )
 
 // DiscordConfig configures the outbound Discord Gateway bot for direct Discord chat, slash commands, channel sync, and approvals.

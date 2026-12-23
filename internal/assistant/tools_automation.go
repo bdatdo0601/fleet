@@ -212,12 +212,7 @@ func (e *Engine) dispatchAutomationTool(ctx context.Context, name string, args m
 		if err != nil {
 			return nil, err
 		}
-		e.publishEvent(StreamEvent{Type: "outbox", ChannelID: tctx.ChannelID, Data: item})
-		if (tctx.Config.Discord.Enabled || tctx.Config.Notifications.Enabled) && priorityMeetsMin(item.Priority, tctx.Config.Notifications.MinPriority) {
-			e.spawnBG(ctx, 10*time.Second, func(nCtx context.Context) {
-				e.dispatchOutboxNotification(nCtx, item)
-			})
-		}
+		e.publishAndMaybeDispatchOutbox(ctx, tctx.Config.Notifications, item)
 		return item, nil
 	default:
 		return nil, newErr("unknown automation tool "+name, http.StatusBadRequest)

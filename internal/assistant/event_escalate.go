@@ -270,12 +270,7 @@ func (e *Engine) PostDirectChannelNotice(ctx context.Context, in DirectChannelNo
 	if oErr != nil {
 		return posted, nil, oErr
 	}
-	e.publishEvent(StreamEvent{Type: "outbox", ChannelID: chID, Data: item})
-	if (cfg.Discord.Enabled || cfg.Notifications.Enabled) && priorityMeetsMin(item.Priority, cfg.Notifications.MinPriority) {
-		e.spawnBG(ctx, 10*time.Second, func(nCtx context.Context) {
-			e.dispatchOutboxNotification(nCtx, item)
-		})
-	}
+	e.publishAndMaybeDispatchOutbox(ctx, cfg.Notifications, item)
 	return posted, map[string]any{"escalated": true, "outbox_id": item.ID, "channel_id": chID, "priority": cleanPriority, "message_id": posted.ID}, nil
 }
 

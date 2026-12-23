@@ -23,6 +23,7 @@ type Notification struct {
 	MessageID  int64               `json:"message_id,omitempty"`
 	ApprovalID string              `json:"approval_id,omitempty"`
 	OutboxID   int64               `json:"outbox_id,omitempty"`
+	Tag        string              `json:"tag,omitempty"`
 	Priority   string              `json:"priority,omitempty"` // low, normal, urgent
 	Title      string              `json:"title"`
 	Summary    string              `json:"summary"`
