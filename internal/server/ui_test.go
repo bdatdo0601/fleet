@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -261,7 +262,7 @@ func TestOverviewAdminAndManaged(t *testing.T) {
 	seedTestSession(t, f, "office", "claude", "s1", "waiting_permission")
 	seedTestSession(t, f, "office", "antigravity", "s2", "waiting_process")
 	if _, err := f.Memory.Upsert(memory.UpsertParams{
-		Scope: "global", Key: "style", Kind: "preference", Body: "concise", EnqueueCurate: new(false),
+		Scope: "global", Key: "style", Kind: "preference", Body: "concise",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +297,7 @@ func TestOverviewAdminAndManaged(t *testing.T) {
 			t.Fatalf("managed overview leaked admin field %q", hidden)
 		}
 	}
-	if managedOv["agents"] == nil || managedOv["memory"] == nil || managedOv["curator"] == nil {
+	if managedOv["agents"] == nil || managedOv["memory"] == nil || managedOv["reflector"] == nil {
 		t.Fatalf("managed overview missing non-admin sections: %+v", managedOv)
 	}
 }
@@ -558,13 +559,14 @@ func TestSessionNotesEventsAndAdminControls(t *testing.T) {
 	}
 }
 
-func TestMemoryScopesAndProposalBatch(t *testing.T) {
+func TestMemoryScopesEdgesAndContradictions(t *testing.T) {
 	t.Parallel()
 	f, srv, _ := setupTestServer(t)
 
+	pin := true
 	for _, up := range []memory.UpsertParams{
-		{Scope: "repo:fleet", Key: "k1", Kind: "project", Body: "body 1", EnqueueCurate: new(false)},
-		{Scope: "global", Key: "g1", Kind: "preference", Body: "body 2", EnqueueCurate: new(false)},
+		{Scope: "repo:fleet", Key: "k1", Kind: "project", Body: "body 1"},
+		{Scope: "global", Key: "g1", Kind: "preference", Body: "body 2", Pinned: &pin},
 	} {
 		if _, err := f.Memory.Upsert(up); err != nil {
 			t.Fatal(err)
@@ -581,45 +583,26 @@ func TestMemoryScopesAndProposalBatch(t *testing.T) {
 		t.Fatalf("unexpected scopes: %+v", scopesRes.Scopes)
 	}
 
-	p1, err := f.Memory.CreateProposal(memory.ProposalParams{
-		Action: "promote_global", TargetScope: "global", TargetKey: "prop-one",
-		Kind: "preference", Tier: "always", Summary: "one", Body: "rule one", Reason: "test",
-	})
-	if err != nil {
+	// Add edge + resolve pinned contradiction via HTTP API.
+	var edgeRes struct {
+		Edge memory.EdgeView `json:"edge"`
+	}
+	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/edges", map[string]any{
+		"src_scope": "repo:fleet", "src_key": "k1", "rel": "contradicts", "dst_scope": "global", "dst_key": "g1", "reason": "test conflict",
+	}, 5*time.Second, nil, &edgeRes); err != nil {
 		t.Fatal(err)
 	}
-	p2, err := f.Memory.CreateProposal(memory.ProposalParams{
-		Action: "promote_global", TargetScope: "global", TargetKey: "prop-two",
-		Kind: "preference", Tier: "always", Summary: "two", Body: "rule two", Reason: "test",
-	})
-	if err != nil {
+	var sub memory.SubgraphResult
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/memory/graph", nil, 5*time.Second, nil, &sub); err != nil {
 		t.Fatal(err)
 	}
-
-	var rejRes map[string]any
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/proposals/batch", map[string]any{
-		"ids": []int64{p1.ID}, "decision": "reject",
-	}, 5*time.Second, nil, &rejRes); err != nil {
+	if len(sub.Contradictions) != 1 {
+		t.Fatalf("expected 1 pinned contradiction, got %+v", sub.Contradictions)
+	}
+	if err := client.Call(srv.URL, http.MethodPost, fmt.Sprintf("/v1/memory/contradictions/%d/resolve", edgeRes.Edge.ID), map[string]any{
+		"resolution": "keep_pinned",
+	}, 5*time.Second, nil, nil); err != nil {
 		t.Fatal(err)
-	}
-	if rejRes["count"] != float64(1) {
-		t.Fatalf("expected count=1, got %+v", rejRes)
-	}
-
-	var appRes map[string]any
-	if err := client.Call(srv.URL, http.MethodPost, "/v1/memory/proposals/batch", map[string]any{
-		"all_pending": true, "decision": "approve",
-	}, 5*time.Second, nil, &appRes); err != nil {
-		t.Fatal(err)
-	}
-	if appRes["count"] != float64(1) {
-		t.Fatalf("expected 1 approved pending proposal, got %+v", appRes)
-	}
-	if gotP2, err := f.Memory.GetProposal(p2.ID); err != nil || gotP2.Status != "approved" {
-		t.Fatalf("expected p2 approved, got %+v, err=%v", gotP2, err)
-	}
-	if _, err := f.Memory.Get("global", "prop-two", false); err != nil {
-		t.Fatalf("expected prop-two memory to be created: %v", err)
 	}
 }
 

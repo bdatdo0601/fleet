@@ -288,16 +288,17 @@ func (d *AssistantDeps) LighthouseWorkerStatus() assistant.LighthouseWorkerStatu
 	return st
 }
 
-func (d *AssistantDeps) MemorySearch(query, scope, kind, tier string, limit int) (any, error) {
+func (d *AssistantDeps) MemorySearch(query, scope, kind, _ string, limit int) (any, error) {
 	if strings.EqualFold(strings.TrimSpace(scope), "all") {
 		scope = ""
 	}
 	return d.fleet.Memory.Search(memory.SearchFilter{
-		Query: query,
-		Scope: scope,
-		Kind:  kind,
-		Tier:  tier,
-		Limit: limit,
+		Query:            query,
+		Scope:            scope,
+		Kind:             kind,
+		IncludeGraphHops: true,
+		MaxHops:          1,
+		Limit:            limit,
 	})
 }
 
@@ -305,12 +306,11 @@ func (d *AssistantDeps) MemoryGet(scope, key string) (any, error) {
 	return d.fleet.Memory.Get(scope, key, false)
 }
 
-func (d *AssistantDeps) MemorySet(scope, key, kind, tier, summary, body string) (any, error) {
+func (d *AssistantDeps) MemorySet(scope, key, kind, _, summary, body string) (any, error) {
 	res, err := d.fleet.Memory.Upsert(memory.UpsertParams{
 		Scope:   cmp.Or(scope, "global"),
 		Key:     key,
-		Kind:    cmp.Or(kind, "reference"),
-		Tier:    cmp.Or(tier, "searchable"),
+		Kind:    cmp.Or(kind, "project"),
 		Summary: summary,
 		Body:    body,
 		Source:  "fleet",
@@ -320,8 +320,8 @@ func (d *AssistantDeps) MemorySet(scope, key, kind, tier, summary, body string) 
 	if err != nil {
 		return nil, err
 	}
-	if res.Queued && d.fleet.Curator != nil {
-		d.fleet.Curator.Notify()
+	if (res.Action == "created" || res.Action == "updated") && d.fleet.Embedder != nil {
+		d.fleet.Embedder.Notify()
 	}
 	return res, nil
 }
@@ -347,12 +347,9 @@ func (d *AssistantDeps) MemoryTriageContext() (map[string]any, error) {
 }
 
 func (d *AssistantDeps) MemoryReconcile(writes []memory.ReconcileWrite) ([]memory.ReconcileItemResult, error) {
-	res, anyQueued, err := d.fleet.Memory.Reconcile(writes, "lighthouse", "assistant")
+	res, err := d.fleet.Memory.Reconcile(writes, "lighthouse", "assistant")
 	if err != nil {
 		return nil, err
-	}
-	if anyQueued && d.fleet.Curator != nil {
-		d.fleet.Curator.Notify()
 	}
 	if d.fleet.Embedder != nil {
 		d.fleet.Embedder.Notify()
@@ -376,16 +373,39 @@ func (d *AssistantDeps) MemoryPolicy() (memory.Policy, error) {
 	return d.fleet.Memory.GetPolicy()
 }
 
-func (d *AssistantDeps) ListMemoryProposals(status string, limit int) (any, error) {
-	return d.fleet.Memory.ListProposals(status, limit)
+func (d *AssistantDeps) MemoryAddObservation(p memory.ObservationParams) (memory.Observation, bool, error) {
+	obs, inserted, err := d.fleet.Memory.AddObservation(p)
+	if err != nil {
+		return memory.Observation{}, false, err
+	}
+	if inserted && d.fleet.Reflector != nil {
+		d.fleet.Reflector.Notify()
+	}
+	return obs, inserted, nil
 }
 
-func (d *AssistantDeps) DecideMemoryProposal(id int64, approve bool) (any, error) {
-	prop, item, err := d.fleet.Memory.ResolveProposal(id, approve, "assistant")
-	if err != nil {
-		return nil, err
+func (d *AssistantDeps) MemorySyncWikiResource(p memory.WikiResourceParams) (memory.Item, error) {
+	it, err := d.fleet.Memory.SyncWikiResource(p)
+	if err == nil && d.fleet.Embedder != nil {
+		d.fleet.Embedder.Notify()
 	}
-	return map[string]any{"proposal": prop, "memory": item}, nil
+	return it, err
+}
+
+func (d *AssistantDeps) MemoryArchiveMissingWikiResources(wikiID string, presentKeys map[string]bool) (int, error) {
+	return d.fleet.Memory.ArchiveMissingWikiResources(wikiID, presentKeys)
+}
+
+func (d *AssistantDeps) MemoryRecordUsage(p memory.UsageParams) (memory.Item, error) {
+	return d.fleet.Memory.RecordUsage(p)
+}
+
+func (d *AssistantDeps) MemoryAddEdge(srcScope, srcKey, rel, dstScope, dstKey, reason string) (memory.EdgeView, error) {
+	return d.fleet.Memory.AddEdge(srcScope, srcKey, rel, dstScope, dstKey, 1.0, reason, "assistant", "")
+}
+
+func (d *AssistantDeps) MemoryGetGraph(f memory.GraphFilter) (memory.SubgraphResult, error) {
+	return d.fleet.Memory.GetSubgraph(f)
 }
 
 func (d *AssistantDeps) ListEvents(f events.Filter) ([]events.Event, error) {

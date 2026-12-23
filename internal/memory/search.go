@@ -5,6 +5,7 @@ import (
 	"maps"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -61,13 +62,8 @@ func buildFilterWhere(f SearchFilter) (string, []any, error) {
 		clauses = append(clauses, "m.kind = ?")
 		args = append(args, nk)
 	}
-	if f.Tier != "" {
-		nt, err := NormalizeTier(f.Tier, "", "")
-		if err != nil {
-			return "", nil, err
-		}
-		clauses = append(clauses, "m.tier = ?")
-		args = append(args, nt)
+	if f.PinnedOnly {
+		clauses = append(clauses, "m.pinned != 0")
 	}
 	switch {
 	case f.Status != "":
@@ -77,10 +73,14 @@ func buildFilterWhere(f SearchFilter) (string, []any, error) {
 		}
 		clauses = append(clauses, "m.status = ?")
 		args = append(args, ns)
-	case !f.IncludeArchived && !f.IncludeSuppressed:
-		clauses = append(clauses, "m.status = 'active'")
+	case f.IncludeArchived && f.IncludeSuppressed:
+		// All statuses.
 	case f.IncludeArchived && !f.IncludeSuppressed:
 		clauses = append(clauses, "m.status != 'suppressed'")
+	case f.IncludeDormant:
+		clauses = append(clauses, "m.status IN ('active', 'dormant')")
+	default:
+		clauses = append(clauses, "m.status = 'active'")
 	}
 	if len(clauses) == 0 {
 		return "1=1", args, nil
@@ -88,15 +88,16 @@ func buildFilterWhere(f SearchFilter) (string, []any, error) {
 	return strings.Join(clauses, " AND "), args, nil
 }
 
-func queryItems(db *sql.DB, q string, args []any, withScore bool) ([]Item, error) {
+func queryItems(db *sql.DB, q string, args []any, withScore bool, now ...any) ([]Item, error) {
 	rows, err := db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
+	nowTime := extractNow(now...)
 	out := []Item{}
 	for rows.Next() {
-		it, err := scanItem(rows, withScore)
+		it, err := scanItem(rows, withScore, nowTime)
 		if err != nil {
 			return nil, err
 		}
@@ -132,13 +133,14 @@ func (s *Store) listLocked(db *sql.DB, f SearchFilter) ([]Item, error) {
 	if err != nil {
 		return nil, err
 	}
-	limit := clampLimit(f.Limit, 20)
+	limit := clampLimit(f.Limit, 40)
 	args = append(args, limit)
-	q := "SELECT " + itemSelectCols + " FROM memories m WHERE " + where + " ORDER BY m.updated_at DESC, m.id DESC LIMIT ?"
-	return queryItems(db, q, args, false)
+	q := "SELECT " + itemSelectCols + " FROM memory_nodes m WHERE " + where +
+		" ORDER BY m.pinned DESC, m.strength DESC, m.updated_at DESC, m.id DESC LIMIT ?"
+	return queryItems(db, q, args, false, s.now())
 }
 
-// List returns matching memories ordered by recency.
+// List returns matching memory nodes ordered by pinned, strength, and recency.
 func (s *Store) List(f SearchFilter) ([]Item, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -149,7 +151,7 @@ func (s *Store) List(f SearchFilter) ([]Item, error) {
 	return s.listLocked(db, f)
 }
 
-func (s *Store) searchFTSLocked(db *sql.DB, f SearchFilter, matchExpr string, limit int) ([]Item, error) {
+func (s *Store) searchFTSLocked(db *sql.DB, f SearchFilter, matchExpr string, limit int, now time.Time) ([]Item, error) {
 	where, filterArgs, err := buildFilterWhere(f)
 	if err != nil {
 		return nil, err
@@ -158,22 +160,22 @@ func (s *Store) searchFTSLocked(db *sql.DB, f SearchFilter, matchExpr string, li
 	args = append(args, matchExpr)
 	args = append(args, filterArgs...)
 	args = append(args, limit)
-	q := `SELECT ` + itemSelectCols + `, -bm25(memories_fts, 1.0, 4.0, 1.5, 3.0, 1.0) AS score
-		FROM memories_fts
-		JOIN memories m ON m.id = memories_fts.rowid
-		WHERE memories_fts MATCH ? AND ` + where + `
-		ORDER BY bm25(memories_fts, 1.0, 4.0, 1.5, 3.0, 1.0) ASC, m.updated_at DESC
+	q := `SELECT ` + itemSelectCols + `, -bm25(memory_nodes_fts, 1.0, 4.0, 1.5, 3.0, 1.0) AS score
+		FROM memory_nodes_fts
+		JOIN memory_nodes m ON m.id = memory_nodes_fts.rowid
+		WHERE memory_nodes_fts MATCH ? AND ` + where + `
+		ORDER BY bm25(memory_nodes_fts, 1.0, 4.0, 1.5, 3.0, 1.0) ASC, m.updated_at DESC
 		LIMIT ?`
-	return queryItems(db, q, args, true)
+	return queryItems(db, q, args, true, now)
 }
 
-func (s *Store) searchFTSWithFallbackLocked(db *sql.DB, f SearchFilter, tokens []string, limit int) ([]Item, error) {
-	items, err := s.searchFTSLocked(db, f, strings.Join(tokens, " "), limit)
+func (s *Store) searchFTSWithFallbackLocked(db *sql.DB, f SearchFilter, tokens []string, limit int, now time.Time) ([]Item, error) {
+	items, err := s.searchFTSLocked(db, f, strings.Join(tokens, " "), limit, now)
 	if err != nil {
 		return nil, err
 	}
 	if len(items) == 0 && len(tokens) > 1 {
-		return s.searchFTSLocked(db, f, strings.Join(tokens, " OR "), limit)
+		return s.searchFTSLocked(db, f, strings.Join(tokens, " OR "), limit, now)
 	}
 	return items, nil
 }
@@ -188,7 +190,7 @@ func (s *Store) ensureVectorCacheLocked(db *sql.DB, model string) (map[int64][]f
 	}
 
 	rows, err := db.Query(
-		`SELECT id, embedding FROM memories WHERE status = 'active' AND embedding IS NOT NULL AND embedding_model = ?`,
+		`SELECT id, embedding FROM memory_nodes WHERE status IN ('active', 'dormant') AND embedding IS NOT NULL AND embedding_model = ?`,
 		model,
 	)
 	if err != nil {
@@ -230,7 +232,7 @@ func (s *Store) vectorCandidatesLocked(db *sql.DB, f SearchFilter, qVec []float3
 	}
 	args = append(args, model)
 	rows, err := db.Query(
-		`SELECT m.id FROM memories m WHERE `+where+` AND m.embedding IS NOT NULL AND m.embedding_model = ?`,
+		`SELECT m.id FROM memory_nodes m WHERE `+where+` AND m.embedding IS NOT NULL AND m.embedding_model = ?`,
 		args...,
 	)
 	if err != nil {
@@ -253,96 +255,139 @@ func (s *Store) vectorCandidatesLocked(db *sql.DB, f SearchFilter, qVec []float3
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	sort.Slice(hits, func(i, j int) bool { return hits[i].score > hits[j].score })
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].score != hits[j].score {
+			return hits[i].score > hits[j].score
+		}
+		return hits[i].id < hits[j].id
+	})
 	if len(hits) > limit {
 		hits = hits[:limit]
 	}
 	return hits, nil
 }
 
-func (s *Store) fetchItemsByIDsLocked(db *sql.DB, ids []int64) (map[int64]Item, error) {
-	if len(ids) == 0 {
-		return nil, nil
+func (s *Store) mergeHybridCandidatesLocked(db *sql.DB, ftsItems []Item, vecHits []vecScoreHit, now time.Time) (map[int64]Item, map[int64]float64, error) {
+	byID := make(map[int64]Item, len(ftsItems)+len(vecHits))
+	rrfScores := make(map[int64]float64, len(ftsItems)+len(vecHits))
+	for rank, it := range ftsItems {
+		byID[it.ID] = it
+		rrfScores[it.ID] += 1.0 / (hybridRRFK + float64(rank+1))
 	}
-	ph := make([]string, len(ids))
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		ph[i] = "?"
-		args[i] = id
+	var missingVecIDs []int64
+	for rank, hit := range vecHits {
+		rrfScores[hit.id] += 1.0 / (hybridRRFK + float64(rank+1))
+		if _, ok := byID[hit.id]; !ok {
+			missingVecIDs = append(missingVecIDs, hit.id)
+		}
 	}
-	items, err := queryItems(db, "SELECT "+itemSelectCols+" FROM memories m WHERE m.id IN ("+strings.Join(ph, ",")+")", args, false)
+	if len(missingVecIDs) > 0 {
+		fetched, err := fetchNodesByIDsLocked(db, missingVecIDs, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, it := range fetched {
+			byID[it.ID] = it
+		}
+	}
+	return byID, rrfScores, nil
+}
+
+func (s *Store) expandSearchGraphHopsLocked(db *sql.DB, f SearchFilter, limit int, now time.Time, byID map[int64]Item, rrfScores map[int64]float64) {
+	if !f.IncludeGraphHops || len(byID) == 0 {
+		return
+	}
+	rankedSeeds := make([]int64, 0, len(byID))
+	for id := range byID {
+		rankedSeeds = append(rankedSeeds, id)
+	}
+	sort.Slice(rankedSeeds, func(i, j int) bool { return rrfScores[rankedSeeds[i]] > rrfScores[rankedSeeds[j]] })
+	if len(rankedSeeds) > 8 {
+		rankedSeeds = rankedSeeds[:8]
+	}
+	hops := f.MaxHops
+	if hops <= 0 {
+		hops = 1
+	}
+	nbrHops, err := s.expandNeighborhoodLocked(db, rankedSeeds, hops, limit)
+	if err != nil || len(nbrHops) == 0 {
+		return
+	}
+	var missingNbrIDs []int64
+	for id := range nbrHops {
+		if _, ok := byID[id]; !ok {
+			missingNbrIDs = append(missingNbrIDs, id)
+		}
+	}
+	fetched, err := fetchNodesByIDsLocked(db, missingNbrIDs, now)
 	if err != nil {
-		return nil, err
+		return
 	}
-	byID := make(map[int64]Item, len(items))
-	for _, it := range items {
+	topRRF := 1.0 / (hybridRRFK + 1.0)
+	for _, it := range fetched {
+		if it.Status == "archived" || it.Status == "suppressed" {
+			continue
+		}
+		hop := nbrHops[it.ID]
+		it.Hop = hop
 		byID[it.ID] = it
+		rrfScores[it.ID] = topRRF * (0.55 / float64(max(hop, 1)))
 	}
-	return byID, nil
 }
 
-func (s *Store) hybridFuseLocked(db *sql.DB, f SearchFilter, ftsItems []Item, qVec []float32, model string, limit int) ([]Item, error) {
-	candLimit := max(limit*3, 40)
-	vecHits, err := s.vectorCandidatesLocked(db, f, qVec, model, candLimit)
-	if err != nil || len(vecHits) == 0 {
-		if len(ftsItems) > limit {
-			return ftsItems[:limit], nil
-		}
-		return ftsItems, nil
-	}
-
-	byID := make(map[int64]Item, len(ftsItems))
-	scores := make(map[int64]float64, len(ftsItems)+len(vecHits))
-	for i, it := range ftsItems {
-		byID[it.ID] = it
-		scores[it.ID] += 1.0 / (hybridRRFK + float64(i+1))
-	}
-	var missingIDs []int64
-	for i, h := range vecHits {
-		scores[h.id] += 1.0 / (hybridRRFK + float64(i+1))
-		if _, ok := byID[h.id]; !ok {
-			missingIDs = append(missingIDs, h.id)
+func rankSearchResults(byID map[int64]Item, rrfScores map[int64]float64, limit int) []Item {
+	maxRRF := 0.0
+	for _, sc := range rrfScores {
+		if sc > maxRRF {
+			maxRRF = sc
 		}
 	}
-	if len(missingIDs) > 0 {
-		fetched, fErr := s.fetchItemsByIDsLocked(db, missingIDs)
-		if fErr != nil {
-			return nil, fErr
+	out := make([]Item, 0, len(byID))
+	for it := range maps.Values(byID) {
+		normRRF := 0.0
+		if maxRRF > 0 {
+			normRRF = rrfScores[it.ID] / maxRRF
 		}
-		maps.Copy(byID, fetched)
+		blended := 0.70*normRRF + 0.30*it.Activation
+		if it.Status == "superseded" {
+			blended *= 0.25
+		}
+		if it.Pinned {
+			blended += 0.05
+		}
+		it.Score = blended
+		out = append(out, it)
 	}
-	merged := make([]Item, 0, len(scores))
-	for id, score := range scores {
-		if it, ok := byID[id]; ok {
-			it.Score = score
-			merged = append(merged, it)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
 		}
-	}
-	sort.Slice(merged, func(i, j int) bool {
-		if merged[i].Score != merged[j].Score {
-			return merged[i].Score > merged[j].Score
-		}
-		return merged[i].UpdatedAt > merged[j].UpdatedAt
+		return out[i].UpdatedAt > out[j].UpdatedAt
 	})
-	if len(merged) > limit {
-		merged = merged[:limit]
+	if len(out) > limit {
+		out = out[:limit]
 	}
-	return merged, nil
+	return out
 }
 
-// Search performs FTS5 + optional vector RRF hybrid search, or lists when query is empty.
+// Search executes hybrid FTS5 BM25 + vector cosine RRF + optional 1-2 hop graph expansion + activation reranking.
 func (s *Store) Search(f SearchFilter) ([]Item, error) {
-	trimmed := strings.TrimSpace(f.Query)
-	tokens := tokenizeFTS(f.Query)
+	query := strings.TrimSpace(f.Query)
+	if query == "" {
+		return s.List(f)
+	}
+	if f.Status == "" && !f.IncludeArchived {
+		f.IncludeDormant = true
+	}
 
-	var qVec []float32
-	var embedModel string
-	if trimmed != "" {
-		if fn := s.getQueryEmbedder(); fn != nil {
-			if vec, model, err := fn(trimmed); err == nil && len(vec) > 0 && model != "" {
-				qVec = vec
-				embedModel = model
-			}
+	var (
+		qVec   []float32
+		qModel string
+	)
+	if embedFn := s.getQueryEmbedder(); embedFn != nil {
+		if vec, model, err := embedFn(query); err == nil && len(vec) > 0 && model != "" {
+			qVec = vec
+			qModel = model
 		}
 	}
 
@@ -352,23 +397,32 @@ func (s *Store) Search(f SearchFilter) ([]Item, error) {
 	if err != nil {
 		return nil, err
 	}
-	if trimmed == "" || (len(tokens) == 0 && len(qVec) == 0) {
-		return s.listLocked(db, f)
-	}
+	now := s.now()
 	limit := clampLimit(f.Limit, 20)
-	candLimit := limit
-	if len(qVec) > 0 {
-		candLimit = max(limit*3, 40)
-	}
+	candLimit := min(max(limit*3, 30), maxQueryLimit)
+
 	var ftsItems []Item
-	if len(tokens) > 0 {
-		ftsItems, err = s.searchFTSWithFallbackLocked(db, f, tokens, candLimit)
+	if tokens := tokenizeFTS(query); len(tokens) > 0 {
+		ftsItems, err = s.searchFTSWithFallbackLocked(db, f, tokens, candLimit, now)
 		if err != nil {
 			return nil, err
 		}
 	}
-	if len(qVec) > 0 {
-		return s.hybridFuseLocked(db, f, ftsItems, qVec, embedModel, limit)
+	var vecHits []vecScoreHit
+	if len(qVec) > 0 && qModel != "" {
+		vecHits, err = s.vectorCandidatesLocked(db, f, qVec, qModel, candLimit)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return ftsItems, nil
+
+	byID, rrfScores, err := s.mergeHybridCandidatesLocked(db, ftsItems, vecHits, now)
+	if err != nil {
+		return nil, err
+	}
+	s.expandSearchGraphHopsLocked(db, f, limit, now, byID, rrfScores)
+	if len(byID) == 0 {
+		return []Item{}, nil
+	}
+	return rankSearchResults(byID, rrfScores, limit), nil
 }

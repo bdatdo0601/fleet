@@ -349,8 +349,8 @@ describe('App shell routing and admin console integration', () => {
     await screen.findByRole('button', { name: 'Save Changes' });
     expect(isElementInert(shellEl)).toBe(true);
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Hard Delete' }));
-    await screen.findByText(/Permanently delete global\/release-policy/i);
+    await fireEvent.click(screen.getByRole('button', { name: 'Archive' }));
+    await screen.findByText(/Soft-archive global\/release-policy/i);
 
     let windowEscapeCount = 0;
 
@@ -373,7 +373,7 @@ describe('App shell routing and admin console integration', () => {
 
       expect(windowEscapeCount).toBe(0);
       await waitFor(() => {
-        expect(screen.queryByText(/Permanently delete global\/release-policy/i)).toBeNull();
+        expect(screen.queryByText(/Soft-archive global\/release-policy/i)).toBeNull();
       });
       expect(screen.getByRole('button', { name: 'Save Changes' })).toBeTruthy();
       expect(isElementInert(shellEl)).toBe(true);

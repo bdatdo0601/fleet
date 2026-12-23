@@ -26,8 +26,8 @@ func (f *Fleet) wireEvents() {
 	if f.Events == nil {
 		return
 	}
-	if f.Curator != nil {
-		f.Curator.SetOnEvent(f.publishCuratorEvent)
+	if f.Reflector != nil {
+		f.Reflector.SetOnEvent(f.publishMemoryEvent)
 	}
 }
 
@@ -302,14 +302,14 @@ func (f *Fleet) publishUsageThreshold(prev *agents.HarnessUsage, cur agents.Harn
 	}
 }
 
-func (f *Fleet) publishCuratorEvent(kind, scope, key, detail string) {
+func (f *Fleet) publishMemoryEvent(kind, scope, key, detail string) {
 	if f.Events == nil {
 		return
 	}
 	evType := "memory." + kind
 	sev := "info"
-	if kind == "curator_failed" {
-		sev = "error"
+	if kind == "reflector_failed" || kind == "contradiction" {
+		sev = "warn"
 	}
 	_, _, _ = f.Events.Publish(events.Event{
 		Type:      evType,

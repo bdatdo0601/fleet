@@ -6,36 +6,28 @@
 
   interface Props {
     kind: string;
-    tier: string;
+    validUntil: string;
     summary: string;
     body: string;
-    locked: boolean;
-    enqueueCurate: boolean;
-    includeAutoTier?: boolean;
+    pinned: boolean;
     summaryPlaceholder?: string;
     bodyPlaceholder?: string;
     bodyRows?: number;
-    lockedLabel?: string;
-    enqueueLabel?: string;
-    inlineCheckboxes?: boolean;
-    extraAfterKindTier?: Snippet;
+    pinnedLabel?: string;
+    extraAfterKind?: Snippet;
   }
 
   let {
     kind = $bindable(),
-    tier = $bindable(),
+    validUntil = $bindable(),
     summary = $bindable(),
     body = $bindable(),
-    locked = $bindable(),
-    enqueueCurate = $bindable(),
-    includeAutoTier = false,
+    pinned = $bindable(),
     summaryPlaceholder = '',
     bodyPlaceholder = '',
-    bodyRows = 8,
-    lockedLabel = 'Locked',
-    enqueueLabel = 'Enqueue curate',
-    inlineCheckboxes = false,
-    extraAfterKindTier,
+    bodyRows = 7,
+    pinnedLabel = 'Pin in stable prefix (exempt from decay and silent overwrites)',
+    extraAfterKind,
   }: Props = $props();
 
   const checkboxCls = 'w-[17px] h-[17px] flex-none accent-accent cursor-pointer';
@@ -52,21 +44,20 @@
     {/snippet}
   </Field>
 
-  <Field label="Tier">
+  <Field label="Valid Until (optional TTL)">
     {#snippet children(controlId)}
-      <select id={controlId} bind:value={tier}>
-        {#if includeAutoTier}
-          <option value="">(auto: always for global pref/feedback)</option>
-        {/if}
-        <option value="always">always</option>
-        <option value="searchable">searchable</option>
-      </select>
+      <input
+        id={controlId}
+        type="text"
+        placeholder="YYYY-MM-DD or RFC3339 (for commitments)"
+        bind:value={validUntil}
+      />
     {/snippet}
   </Field>
 </div>
 
-{#if extraAfterKindTier}
-  {@render extraAfterKindTier()}
+{#if extraAfterKind}
+  {@render extraAfterKind()}
 {/if}
 
 <Field label="Summary">
@@ -92,24 +83,7 @@
   {/snippet}
 </Field>
 
-{#if inlineCheckboxes}
-  <div class="flex flex-wrap items-center gap-1.5">
-    <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
-      <input type="checkbox" class={checkboxCls} bind:checked={locked} />
-      {lockedLabel}
-    </label>
-    <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
-      <input type="checkbox" class={checkboxCls} bind:checked={enqueueCurate} />
-      {enqueueLabel}
-    </label>
-  </div>
-{:else}
-  <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
-    <input type="checkbox" class={checkboxCls} bind:checked={locked} />
-    {lockedLabel}
-  </label>
-  <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
-    <input type="checkbox" class={checkboxCls} bind:checked={enqueueCurate} />
-    {enqueueLabel}
-  </label>
-{/if}
+<label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
+  <input type="checkbox" class={checkboxCls} bind:checked={pinned} />
+  <span>{pinnedLabel}</span>
+</label>

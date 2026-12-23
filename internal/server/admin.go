@@ -203,7 +203,7 @@ func buildOverviewPayload(ctx context.Context, fleet *core.Fleet, c *registry.De
 	}
 	usageList = filterUsageForCaller(usageList, c)
 	memStats := memory.Stats{Scopes: []string{}}
-	var curatorStatus memory.CuratorStatus
+	var reflectorStatus memory.ReflectorStatus
 	if isAdmin {
 		if fleet.Memory != nil {
 			memStats, err = fleet.Memory.Stats()
@@ -211,8 +211,8 @@ func buildOverviewPayload(ctx context.Context, fleet *core.Fleet, c *registry.De
 				return nil, err
 			}
 		}
-		if fleet.Curator != nil {
-			curatorStatus = fleet.Curator.Status()
+		if fleet.Reflector != nil {
+			reflectorStatus = fleet.Reflector.Status()
 		}
 	}
 	serverInfo := map[string]any{
@@ -241,12 +241,12 @@ func buildOverviewPayload(ctx context.Context, fleet *core.Fleet, c *registry.De
 			"profile":  c.Profile,
 			"is_admin": isAdmin,
 		},
-		"server":  serverInfo,
-		"agents":  agentSummary,
-		"usage":   usageList,
-		"memory":  memStats,
-		"curator": curatorStatus,
-		"plugins": buildPluginsSummary(fleet),
+		"server":    serverInfo,
+		"agents":    agentSummary,
+		"usage":     usageList,
+		"memory":    memStats,
+		"reflector": reflectorStatus,
+		"plugins":   buildPluginsSummary(fleet),
 	}
 	if !isAdmin {
 		return payload, nil

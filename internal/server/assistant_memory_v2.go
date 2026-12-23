@@ -60,14 +60,6 @@ func registerAssistantMemoryV2Routes(
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "status": req.Status})
 		return nil
 	}))
-	mux.HandleFunc("POST /v1/assistant/memory/migrate-legacy", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
-		extracted, err := eng.RunLegacyMemoryCutover(r.Context())
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "extracted": extracted})
-		return nil
-	}))
 	mux.HandleFunc("GET /v1/assistant/compactions", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		rows, err := eng.Store().ListCompactions(r.URL.Query().Get("topic_id"), queryInt(r, "limit"))
 		if err != nil {

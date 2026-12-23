@@ -159,7 +159,7 @@ type Fleet struct {
 	Agents                  *agents.Hub
 	Broker                  *agents.NodeBroker
 	Memory                  *memory.Store
-	Curator                 *memory.Curator
+	Reflector               *memory.Reflector
 	Embedder                *memory.Embedder
 	Events                  *events.Bus
 	PluginWebhooks          *PluginWebhookDispatcher
@@ -238,9 +238,8 @@ func Open(root string) (*Fleet, error) {
 		_ = reg.Close()
 		return nil, err
 	}
-	curator := memory.NewCurator(mem, filepath.Join(root, "curator.json"))
+	reflector := memory.NewReflector(mem, filepath.Join(root, "reflector.json"))
 	embedder := memory.NewEmbedder(mem, filepath.Join(root, "embed.json"))
-	curator.SetTrustedDeviceFunc(func(device string) bool { return isTrustedAdminDevice(reg, device) })
 	mem.SetQueryEmbedder(embedder.QueryEmbedFunc())
 	f := &Fleet{
 		Root:            root,
@@ -251,7 +250,7 @@ func Open(root string) (*Fleet, error) {
 		Agents:          hub,
 		Broker:          agents.NewNodeBroker(),
 		Memory:          mem,
-		Curator:         curator,
+		Reflector:       reflector,
 		Embedder:        embedder,
 		Events:          evBus,
 		PluginWebhooks:  NewPluginWebhookDispatcher(evBus, root, nil),
@@ -372,8 +371,8 @@ func Initialize(opts InitOpts) (*Fleet, error) {
 func (f *Fleet) Close() error {
 	dropEdgeStateHub(f)
 	var errs []error
-	if f.Curator != nil {
-		f.Curator.Stop()
+	if f.Reflector != nil {
+		f.Reflector.Stop()
 	}
 	if f.Embedder != nil {
 		f.Embedder.Stop()

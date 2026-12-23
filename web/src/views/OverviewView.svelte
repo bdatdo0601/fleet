@@ -154,14 +154,14 @@
   {@const server = ov.server || {}}
   {@const agents = ov.agents || {}}
   {@const memory = ov.memory || {}}
-  {@const curator = ov.curator || {}}
-  {@const curLabel = curator.enabled ? "Enabled" : curator.configured ? "Disabled" : "Not set"}
-  {@const curBadge =
-    (memory.pending_proposals || 0) > 0
-      ? { text: `${memory.pending_proposals} proposals`, variant: "info" as BadgeVariant }
-      : curator.last_error
-        ? { text: "curator error", variant: "danger" as BadgeVariant }
-        : { text: `Curator ${curLabel}`, variant: (curator.enabled ? "ok" : "neutral") as BadgeVariant }}
+  {@const reflector = ov.reflector || {}}
+  {@const refLabel = reflector.enabled ? "Enabled" : reflector.configured ? "Disabled" : "Not set"}
+  {@const memBadge =
+    (memory.contradiction_count || 0) > 0
+      ? { text: `${memory.contradiction_count} conflicts`, variant: "danger" as BadgeVariant }
+      : reflector.last_error
+        ? { text: "reflector error", variant: "danger" as BadgeVariant }
+        : { text: `Reflector ${refLabel}`, variant: (reflector.enabled ? "ok" : "neutral") as BadgeVariant }}
   {@const nodeSummaryText = ov.nodes ? ` · ${ov.nodes.online || 0}/${ov.nodes.total || 0} nodes` : ""}
 
   <header class="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-2.5 mb-4 max-md:items-start">
@@ -232,12 +232,12 @@
         class="bg-surface border border-border-subtle rounded-[12px] px-4 py-3.5 min-w-0 shadow-card max-md:p-3 block text-inherit no-underline cursor-pointer transition-[border-color,box-shadow,transform] duration-150 hover:border-[color-mix(in_srgb,var(--accent)_55%,var(--border-strong))] hover:shadow-elevated hover:-translate-y-px hover:no-underline"
       >
         <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-          <h3 class="m-0 text-[14px] font-semibold text-text">Shared Memory</h3>
-          <Badge text={curBadge.text} variant={curBadge.variant} />
+          <h3 class="m-0 text-[14px] font-semibold text-text">Memory Graph</h3>
+          <Badge text={memBadge.text} variant={memBadge.variant} />
         </div>
         <div class="text-[26px] font-bold tracking-[-0.02em] leading-[1.15]">{memory.active ?? 0} active</div>
         <div class="mt-1.5 text-[12px] text-text-soft">
-          {memory.always_count ?? 0} always · {memory.searchable_count ?? 0} searchable · Curator: {curLabel}{curator.pending_jobs ? ` (${curator.pending_jobs} queued)` : ""}
+          {memory.pinned_count ?? 0} pinned · {memory.edge_count ?? 0} edges · {memory.unreflected_observations ?? 0} obs
         </div>
       </a>
 

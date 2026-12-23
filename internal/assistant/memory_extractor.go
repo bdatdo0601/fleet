@@ -335,6 +335,34 @@ func parseExtractedMemories(raw string) []extractedMemoryItem {
 	return nil
 }
 
+func recordAssistantTopicObservation(v2 MemoryV2Deps, chID, topicID string, msgs []Message, items []extractedMemoryItem) {
+	if len(msgs) == 0 {
+		return
+	}
+	obsBody := make([]string, 0, len(items))
+	for _, it := range items {
+		if s := strings.TrimSpace(cmp.Or(it.Summary, it.Body)); s != "" {
+			obsBody = append(obsBody, s)
+		}
+	}
+	if len(obsBody) == 0 {
+		return
+	}
+	obsScope := "assistant"
+	if chSlug := memory.NormalizeSlug(chID, 80); chSlug != "" && chSlug != "general" {
+		obsScope = "channel:" + chSlug
+	}
+	_, _, _ = v2.MemoryAddObservation(memory.ObservationParams{
+		Scope:      obsScope,
+		SourceKind: "assistant_topic",
+		SourceID:   topicID,
+		Priority:   "med",
+		Body:       strings.Join(obsBody, "; "),
+		AfterSeq:   msgs[0].ID,
+		ThroughSeq: msgs[len(msgs)-1].ID,
+	})
+}
+
 func (e *Engine) extractMemoriesFromTranscript(ctx context.Context, cfg Config, chID, topicID, instruction string, msgs []Message) (int, error) {
 	v2, ok := e.deps.(MemoryV2Deps)
 	if !ok {
@@ -350,7 +378,7 @@ func (e *Engine) extractMemoriesFromTranscript(ctx context.Context, cfg Config, 
 		fmt.Fprintf(&sb, "[msg_id=%d %s %s] %s\n", m.ID, m.CreatedAt, m.Role, m.Content)
 	}
 	sys := fmt.Sprintf(`Extract ONLY durable, reusable long-term memories from the transcript as a JSON array.
-Each element: {"scope":"assistant|channel:%s|project:<slug>|global","key":"short-slug","kind":"preference|feedback|project|reference|commitment|person","tier":"always|searchable","summary":"<=180 chars","body":"concise durable fact","evidence_msg_ids":[123]}.
+Each element: {"scope":"assistant|channel:%s|project:<slug>|global","key":"short-slug","kind":"preference|constraint|decision|procedure|project|commitment|person","summary":"<=180 chars","body":"concise durable fact","evidence_msg_ids":[123]}.
 Omit ephemeral chatter, tool noise, and secrets. Return [] if nothing durable occurred.`, chID)
 	if strings.TrimSpace(instruction) != "" {
 		sys += "\nExplicit user instruction: " + strings.TrimSpace(instruction)
@@ -371,6 +399,7 @@ Omit ephemeral chatter, tool noise, and secrets. Return [] if nothing durable oc
 	if len(items) == 0 {
 		return 0, nil
 	}
+	recordAssistantTopicObservation(v2, chID, topicID, msgs, items)
 	writes := make([]memory.ReconcileWrite, 0, len(items))
 	for _, it := range items {
 		if strings.TrimSpace(it.Key) == "" || strings.TrimSpace(it.Body) == "" {
@@ -393,8 +422,7 @@ Omit ephemeral chatter, tool noise, and secrets. Return [] if nothing durable oc
 		writes = append(writes, memory.ReconcileWrite{
 			Scope:    sc,
 			Key:      it.Key,
-			Kind:     cmp.Or(strings.TrimSpace(it.Kind), "reference"),
-			Tier:     it.Tier,
+			Kind:     cmp.Or(strings.TrimSpace(it.Kind), "project"),
 			Summary:  it.Summary,
 			Body:     it.Body,
 			Source:   "assistant_extract",

@@ -98,6 +98,34 @@ func (d *Daemon) callGatewayToolsSearch(ctx context.Context, rawArgs json.RawMes
 	return map[string]any{"effective_tags": effTags, "tools": out}, nil
 }
 
+func (d *Daemon) callGatewayMemoryTool(ctx context.Context, toolName string, argsRaw json.RawMessage, meta mcpCallerMeta, sessionID string) (any, bool, error) {
+	switch toolName {
+	case "fleet_memory_search":
+		res, err := d.callGatewayMemorySearch(ctx, argsRaw, meta, sessionID)
+		return res, true, err
+	case "fleet_memory_get":
+		res, err := d.callGatewayMemoryGet(ctx, argsRaw)
+		return res, true, err
+	case "fleet_memory_set":
+		res, err := d.callGatewayMemorySet(ctx, argsRaw, meta, sessionID)
+		return res, true, err
+	case "fleet_memory_delete":
+		res, err := d.callGatewayMemoryDelete(ctx, argsRaw, meta, sessionID)
+		return res, true, err
+	case "fleet_memory_link":
+		res, err := d.callGatewayMemoryLink(ctx, argsRaw, meta, sessionID)
+		return res, true, err
+	case "fleet_memory_feedback":
+		res, err := d.callGatewayMemoryFeedback(ctx, argsRaw, meta, sessionID)
+		return res, true, err
+	case "fleet_memory_graph":
+		res, err := d.callGatewayMemoryGraph(ctx, argsRaw)
+		return res, true, err
+	default:
+		return nil, false, nil
+	}
+}
+
 func (d *Daemon) callGatewayToolCall(ctx context.Context, rawArgs json.RawMessage, meta mcpCallerMeta) (any, error) {
 	a, err := decodeMCPArgs[struct {
 		Tool      string          `json:"tool"`
@@ -119,15 +147,11 @@ func (d *Daemon) callGatewayToolCall(ctx context.Context, rawArgs json.RawMessag
 		argsRaw = json.RawMessage(`{}`)
 	}
 
+	if res, handled, err := d.callGatewayMemoryTool(ctx, toolName, argsRaw, meta, a.SessionID); handled {
+		return res, err
+	}
+
 	switch toolName {
-	case "fleet_memory_search":
-		return d.callGatewayMemorySearch(ctx, argsRaw, meta, a.SessionID)
-	case "fleet_memory_get":
-		return d.callGatewayMemoryGet(ctx, argsRaw)
-	case "fleet_memory_set":
-		return d.callGatewayMemorySet(ctx, argsRaw, meta, a.SessionID)
-	case "fleet_memory_delete":
-		return d.callGatewayMemoryDelete(ctx, argsRaw, meta, a.SessionID)
 	case "fleet_events_emit":
 		return d.callGatewayEventsEmit(ctx, argsRaw)
 	case "fleet_events_list":

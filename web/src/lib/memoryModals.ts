@@ -1,11 +1,15 @@
 import MemoryDetailModal from '../components/memory/MemoryDetailModal.svelte';
 import NewMemoryModal from '../components/memory/NewMemoryModal.svelte';
 import { api } from './api';
-import type { MemoryEntry, MemoryRevision } from './memory';
+import type { MemoryEdgeView, MemoryEntry, MemoryRevision, MemoryUsageRecord } from './memory';
+import type { MemoryEvidence } from './memoryV2';
 import { appStore } from './stores/app.svelte';
 
 export interface MemoryDetailResponse {
   memory: MemoryEntry;
+  edges?: MemoryEdgeView[];
+  evidence?: MemoryEvidence[];
+  recent_usage?: MemoryUsageRecord[];
   history?: MemoryRevision[];
 }
 
@@ -34,9 +38,11 @@ export async function openMemoryDetailModal(
 
     const it = detail.memory;
     appStore.openModal(`${it.scope}/${it.key}`, MemoryDetailModal, {
-      scope,
-      key,
-      initialDetail: detail,
+      item: it,
+      edges: detail.edges || [],
+      evidence: detail.evidence || [],
+      recentUsage: detail.recent_usage || [],
+      history: detail.history || [],
       onDone,
     });
   } catch (err) {

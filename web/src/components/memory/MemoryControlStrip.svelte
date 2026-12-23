@@ -1,7 +1,10 @@
 <script lang="ts">
-  import { api } from "../../lib/api";
-  import { isNumber } from "../../lib/decode";
-  import { type MemoryPolicy, runMemoryExtractor, updateMemoryPolicy } from "../../lib/memoryV2";
+  import {
+    triggerDecaySweep,
+    triggerObserveSessions,
+    triggerReflectNow,
+  } from "../../lib/memory";
+  import { type MemoryPolicy, updateMemoryPolicy } from "../../lib/memoryV2";
   import { appStore } from "../../lib/stores/app.svelte";
   import Badge from "../Badge.svelte";
   import Card from "../ui/Card.svelte";
@@ -9,10 +12,11 @@
   interface Props {
     policy: MemoryPolicy;
     activeCount: number;
-    suppressedCount: number;
-    pendingExtractions: number;
-    pendingProposals: number;
-    embeddedCount?: number;
+    dormantCount: number;
+    pinnedCount: number;
+    edgeCount: number;
+    unreflectedCount: number;
+    contradictionCount: number;
     onPolicyChange: (next: MemoryPolicy) => void;
     onNewMemory: () => void;
     onRefresh: () => Promise<void>;
@@ -21,18 +25,18 @@
   let {
     policy,
     activeCount,
-    suppressedCount,
-    pendingExtractions,
-    pendingProposals,
-    embeddedCount,
+    dormantCount,
+    pinnedCount,
+    edgeCount,
+    unreflectedCount,
+    contradictionCount,
     onPolicyChange,
     onNewMemory,
     onRefresh,
   }: Props = $props();
 
   let savingPolicy = $state(false);
-  let runningExtractor = $state(false);
-  let runningCurator = $state(false);
+  let busyOp = $state<"" | "observe" | "reflect" | "decay">("");
 
   async function togglePolicy(field: "enabled" | "agent_read_enabled") {
     if (savingPolicy) {
@@ -53,47 +57,36 @@
     }
   }
 
-  async function handleRunExtractor() {
-    if (runningExtractor) {
+  async function runAction(kind: "observe" | "reflect" | "decay") {
+    if (busyOp) {
       return;
     }
 
-    runningExtractor = true;
+    busyOp = kind;
 
     try {
-      const res = await runMemoryExtractor(20);
-      appStore.toast(`Extracted ${res.processed} job(s) (${res.pending} pending)`, "ok");
+      if (kind === "observe") {
+        const res = await triggerObserveSessions(20);
+        appStore.toast(`Observed ${res.observed} new session note(s)`, "ok");
+      } else if (kind === "reflect") {
+        const res = await triggerReflectNow("");
+        const count = (res.reports || []).reduce((acc, r) => acc + r.nodes_created + r.nodes_updated, 0);
+        appStore.toast(`Reflect complete (${count} node change(s))`, "ok");
+      } else {
+        const rep = await triggerDecaySweep();
+        appStore.toast(
+          `Decay sweep: ${rep.demoted_dormant} dormant, ${rep.archived} archived`,
+          "ok",
+        );
+      }
+
       await onRefresh();
     } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : "Extractor failed", "error");
+      appStore.toast(err instanceof Error ? err.message : `${kind} failed`, "error");
     } finally {
-      runningExtractor = false;
+      busyOp = "";
     }
   }
-
-  async function handleRunCurator() {
-    if (runningCurator) {
-      return;
-    }
-
-    runningCurator = true;
-
-    try {
-      await api("POST", "/v1/memory/curator/run", {});
-      appStore.toast("Curator run complete", "ok");
-      await onRefresh();
-    } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : "Curator failed", "error");
-    } finally {
-      runningCurator = false;
-    }
-  }
-
-  const vectorPct = $derived(
-    activeCount > 0 && isNumber(embeddedCount)
-      ? `${Math.round((embeddedCount / activeCount) * 100)}%`
-      : "—"
-  );
 </script>
 
 <Card className="mb-4 flex flex-wrap items-center justify-between gap-3">
@@ -116,25 +109,32 @@
         disabled={savingPolicy}
         onchange={() => void togglePolicy("agent_read_enabled")}
       />
-      <span>Agent Read Enabled</span>
+      <span>Agent Read</span>
     </label>
     <div class="flex flex-wrap items-center gap-1.5">
-      <Badge text={`Active ${activeCount}`} variant="ok" />
-      <Badge text={`Suppressed ${suppressedCount}`} variant={suppressedCount > 0 ? "warn" : "neutral"} />
-      <Badge text={`Extractions ${pendingExtractions}`} variant={pendingExtractions > 0 ? "info" : "neutral"} />
-      <Badge text={`Proposals ${pendingProposals}`} variant={pendingProposals > 0 ? "warn" : "neutral"} />
-      <Badge text={`Vectors ${vectorPct}`} variant="neutral" />
+      <Badge text={`${activeCount} active`} variant="ok" />
+      {#if dormantCount > 0}
+        <Badge text={`${dormantCount} dormant`} variant="warn" />
+      {/if}
+      <Badge text={`${pinnedCount} pinned`} variant="info" />
+      <Badge text={`${edgeCount} edges`} variant="neutral" />
+      <Badge text={`${unreflectedCount} obs`} variant={unreflectedCount > 0 ? "info" : "neutral"} />
+      {#if contradictionCount > 0}
+        <Badge text={`${contradictionCount} conflict(s)`} variant="danger" />
+      {/if}
     </div>
   </div>
+
   <div class="flex flex-wrap items-center gap-1.5">
-    <button type="button" class="btn btn-sm" disabled={runningExtractor} onclick={() => void handleRunExtractor()}>
-      {runningExtractor ? "Extracting…" : "Run Extractor"}
+    <button type="button" class="btn btn-sm btn-primary" onclick={onNewMemory}>+ New Memory</button>
+    <button type="button" class="btn btn-sm" disabled={busyOp !== ""} onclick={() => void runAction("observe")}>
+      {busyOp === "observe" ? "Observing…" : "Observe"}
     </button>
-    <button type="button" class="btn btn-sm" disabled={runningCurator} onclick={() => void handleRunCurator()}>
-      {runningCurator ? "Curating…" : "Run Curator"}
+    <button type="button" class="btn btn-sm" disabled={busyOp !== ""} onclick={() => void runAction("reflect")}>
+      {busyOp === "reflect" ? "Reflecting…" : "Reflect Now"}
     </button>
-    <button type="button" class="btn btn-sm btn-primary" onclick={onNewMemory}>
-      + New Memory
+    <button type="button" class="btn btn-sm" disabled={busyOp !== ""} onclick={() => void runAction("decay")}>
+      {busyOp === "decay" ? "Decaying…" : "Decay Sweep"}
     </button>
   </div>
 </Card>

@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeAll } from 'vitest';
 import { type JsonObject, parseJsonObject } from './lib/decode';
 import { sessionsStore } from './lib/stores/sessions.svelte';
 import { createBriefingTestHandlers } from './test-assistant-handlers.test-utils';
+import { createMemoryTestHandlers } from './test-memory-handlers.test-utils';
 
 export function buildOverviewPayload(isAdmin = true) {
   return {
@@ -27,9 +28,19 @@ export function buildOverviewPayload(isAdmin = true) {
     memory: {
       total: 12,
       active: 10,
-      always_count: 3,
-      searchable_count: 7,
-      pending_proposals: 2,
+      dormant: 2,
+      pinned_count: 3,
+      edge_count: 5,
+      unreflected_observations: 1,
+      contradiction_count: 0,
+    },
+    reflector: {
+      enabled: true,
+      configured: true,
+      provider: 'openrouter',
+      model: 'anthropic/claude-sonnet-4',
+      pending_jobs: 0,
+      failed_jobs: 0,
     },
     assistant: {
       enabled: true,
@@ -242,13 +253,7 @@ export function createDefaultHandlers() {
     http.get('/v1/plugins/:name/store/search', () => HttpResponse.json({ records: [] })),
     http.get('/v1/plugins/:name/store/:collection', () => HttpResponse.json({ records: [] })),
     http.get('/v1/nebula/status', () => HttpResponse.json({ running: true, restart_count: 0 })),
-    http.get('/v1/memory', () => HttpResponse.json({ entries: [] })),
-    http.get('/v1/memory/context', () => HttpResponse.json({ content: '', items: [] })),
-    http.get('/v1/memory/item', () => HttpResponse.json({ entry: null })),
-    http.get('/v1/memory/scopes', () => HttpResponse.json({ scopes: [] })),
-    http.get('/v1/memory/history', () => HttpResponse.json({ revisions: [] })),
-    http.get('/v1/memory/proposals', () => HttpResponse.json({ proposals: [] })),
-    http.get('/v1/memory/curator', () => HttpResponse.json({ status: { configured: false } })),
+    ...createMemoryTestHandlers(),
     http.post('/v1/telemetry/machines/sample', () =>
       HttpResponse.json({ ok: true, sampled: [], errors: {} })
     ),

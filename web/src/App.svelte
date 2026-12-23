@@ -129,7 +129,7 @@
     }
 
     if (id === "agent") {
-      return ov.memory?.pending_proposals || 0;
+      return ov.memory?.contradiction_count || 0;
     }
 
     return id === "chat" ? appStore.chatBadgeCount(ov) : 0;

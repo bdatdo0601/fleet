@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 )
 
 func contextScopes(repo, device string) ([]string, string) {
@@ -25,52 +26,87 @@ func contextScopes(repo, device string) ([]string, string) {
 	return scopes, repoScope
 }
 
-func (s *Store) queryAlwaysForContext(db *sql.DB, scopes []string) ([]Item, error) {
+func (s *Store) queryPinnedAndHotLocked(db *sql.DB, scopes []string, now time.Time) (pinned []Item, hot []Item, err error) {
 	ph := strings.Repeat(",?", len(scopes))[1:]
 	args := make([]any, 0, len(scopes))
 	for _, sc := range scopes {
 		args = append(args, sc)
 	}
-	q := "SELECT " + itemSelectCols + ` FROM memories m
-		WHERE m.status = 'active' AND m.tier = 'always' AND m.scope IN (` + ph + `)
-		ORDER BY CASE
-		  WHEN m.scope = 'global' THEN 0
-		  WHEN m.scope LIKE 'repo:%' THEN 1
-		  ELSE 2
-		END, CASE WHEN m.kind IN ('preference', 'feedback') THEN 0 ELSE 1 END, m.updated_at DESC`
-	return queryItems(db, q, args, false)
+	// Deterministic ordering keeps the LLM prompt prefix cache-stable across turns.
+	qPinned := "SELECT " + itemSelectCols + ` FROM memory_nodes m
+		WHERE m.status IN ('active', 'dormant') AND m.pinned != 0 AND m.scope IN (` + ph + `)
+		ORDER BY m.scope ASC, m.kind ASC, m.key ASC`
+	pinned, err = queryItems(db, qPinned, args, false, now)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	qHot := "SELECT " + itemSelectCols + ` FROM memory_nodes m
+		WHERE m.status = 'active' AND m.pinned = 0 AND m.kind != 'resource' AND m.scope IN (` + ph + `)
+		ORDER BY CASE WHEN m.kind IN ('constraint', 'preference', 'decision') THEN 0 ELSE 1 END,
+		         m.scope ASC, m.key ASC
+		LIMIT 18`
+	hot, err = queryItems(db, qHot, args, false, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	return pinned, hot, nil
 }
 
-func (s *Store) querySearchableForContext(db *sql.DB, repoScope string) ([]Item, error) {
-	scopes := []string{"global"}
-	if repoScope != "" {
-		scopes = append(scopes, repoScope)
+func (s *Store) queryRecentObservationsLocked(db *sql.DB, scopes []string, limit int) ([]Observation, error) {
+	if len(scopes) == 0 {
+		return nil, nil
 	}
 	ph := strings.Repeat(",?", len(scopes))[1:]
-	args := make([]any, 0, len(scopes))
+	args := make([]any, 0, len(scopes)+1)
 	for _, sc := range scopes {
 		args = append(args, sc)
 	}
-	q := "SELECT " + itemSelectCols + ` FROM memories m
-		WHERE m.status = 'active' AND m.tier = 'searchable' AND m.scope IN (` + ph + `)
-		ORDER BY CASE WHEN m.scope = 'global' THEN 0 ELSE 1 END,
-		         CASE WHEN m.kind IN ('preference', 'feedback') THEN 0 ELSE 1 END,
-		         m.updated_at DESC
-		LIMIT 12`
-	return queryItems(db, q, args, false)
+	args = append(args, limit)
+	rows, err := db.Query(
+		`SELECT `+obsSelectCols+` FROM observations
+		 WHERE reflected_at = '' AND scope IN (`+ph+`)
+		 ORDER BY observed_at ASC, id ASC LIMIT ?`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []Observation{}
+	for rows.Next() {
+		o, sErr := scanObservation(rows, false)
+		if sErr != nil {
+			return nil, sErr
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
 }
 
-func formatAlwaysLine(it Item) string {
+func formatPinnedLine(it Item) string {
 	text := cmp.Or(it.Summary, DeriveSummary("", it.Body))
-	return fmt.Sprintf("- [%s/%s] %s", it.Scope, it.Key, TruncateRunes(text, MaxSummaryRunes))
+	return fmt.Sprintf("- [%s/%s] (%s) %s", it.Scope, it.Key, it.Kind, TruncateRunes(text, MaxSummaryRunes))
 }
 
-func formatIndexLine(it Item) string {
+func formatActiveLine(it Item) string {
 	text := cmp.Or(it.Summary, DeriveSummary("", it.Body))
-	return fmt.Sprintf("- %s/%s (%s): %s", it.Scope, it.Key, it.Kind, TruncateRunes(text, 140))
+	return fmt.Sprintf("- %s/%s (%s): %s", it.Scope, it.Key, it.Kind, TruncateRunes(text, 150))
 }
 
-// RenderContext renders the SessionStart fleet memory prompt block capped at MaxContextBytes.
+func formatObservationLine(o Observation) string {
+	date := o.ObservedAt
+	if len(date) >= 10 {
+		date = date[:10]
+	}
+	ref := ""
+	if o.ReferencedAt != "" && len(o.ReferencedAt) >= 10 {
+		ref = " (ref " + o.ReferencedAt[:10] + ")"
+	}
+	return fmt.Sprintf("- [%s %s%s] %s", date, o.Priority, ref, TruncateRunes(strings.Join(strings.Fields(o.Body), " "), 180))
+}
+
+// RenderContext renders the cache-stable SessionStart fleet memory prompt block capped at MaxContextBytes.
 func (s *Store) RenderContext(repo, device string) (ContextResult, error) {
 	scopes, repoScope := contextScopes(repo, device)
 
@@ -85,12 +121,17 @@ func (s *Store) RenderContext(repo, device string) (ContextResult, error) {
 		s.mu.Unlock()
 		return ContextResult{Scopes: scopes, ReadDisabled: true}, nil
 	}
-	always, err := s.queryAlwaysForContext(db, scopes)
+	now := s.now()
+	pinned, hot, err := s.queryPinnedAndHotLocked(db, scopes, now)
 	if err != nil {
 		s.mu.Unlock()
 		return ContextResult{}, err
 	}
-	searchable, err := s.querySearchableForContext(db, repoScope)
+	obsScopes := []string{}
+	if repoScope != "" {
+		obsScopes = append(obsScopes, repoScope)
+	}
+	obs, err := s.queryRecentObservationsLocked(db, obsScopes, 8)
 	s.mu.Unlock()
 	if err != nil {
 		return ContextResult{}, err
@@ -99,8 +140,8 @@ func (s *Store) RenderContext(repo, device string) (ContextResult, error) {
 	saveScope := cmp.Or(repoScope, "global")
 	header := fmt.Sprintf("[Fleet Memory] (scopes: %s)", strings.Join(scopes, ", "))
 	footer := fmt.Sprintf(
-		"Fleet memory (`fleet-memory` skill): `fleet memory search|get|set|rm` — save standing preferences (`global`, `--tier always`) "+
-			"or durable repo notes (%q, `--source fleet`). Never save ephemeral task state or code facts derivable from git; update existing keys.",
+		"Fleet memory (`fleet-memory` skill): `fleet memory search|get|set|link|feedback|rm` — fluid, zero-approval graph memory. "+
+			"Save durable preferences, constraints, decisions, or procedures (default %q, `--pinned` for standing rules); link related keys with `--link`.",
 		saveScope,
 	)
 
@@ -120,16 +161,23 @@ func (s *Store) RenderContext(repo, device string) (ContextResult, error) {
 		return true
 	}
 
-	if len(always) > 0 && appendLine("Standing preferences:") {
-		for _, it := range always {
-			if !appendLine(formatAlwaysLine(it)) {
+	if len(pinned) > 0 && appendLine("Pinned rules & preferences:") {
+		for _, it := range pinned {
+			if !appendLine(formatPinnedLine(it)) {
 				break
 			}
 		}
 	}
-	if len(searchable) > 0 && appendLine("Indexed memories:") {
-		for _, it := range searchable {
-			if !appendLine(formatIndexLine(it)) {
+	if len(hot) > 0 && appendLine("Active graph memories:") {
+		for _, it := range hot {
+			if !appendLine(formatActiveLine(it)) {
+				break
+			}
+		}
+	}
+	if len(obs) > 0 && appendLine("Recent observations:") {
+		for _, o := range obs {
+			if !appendLine(formatObservationLine(o)) {
 				break
 			}
 		}
@@ -146,16 +194,62 @@ func (s *Store) RenderContext(repo, device string) (ContextResult, error) {
 		rendered = truncateUTF8Bytes(rendered, MaxContextBytes-len(ellipsis)) + ellipsis
 	}
 	return ContextResult{
-		Scopes:          scopes,
-		AlwaysCount:     len(always),
-		SearchableCount: len(searchable),
-		TotalCount:      len(always) + len(searchable),
-		Rendered:        rendered,
+		Scopes:           scopes,
+		PinnedCount:      len(pinned),
+		ActiveCount:      len(hot),
+		ObservationCount: len(obs),
+		TotalCount:       len(pinned) + len(hot) + len(obs),
+		Rendered:         rendered,
 	}, nil
 }
 
-// RenderAssistantContext renders the deterministic prompt-cache-stable assistant memory prefix
-// (global always + assistant always/commitments/projects + channel:<id> always), capped at MaxAssistantContextBytes.
+func formatContextSections(header string, maxBytes int, pinned, hot []Item, obs []Observation) string {
+	var b strings.Builder
+	b.WriteString(header)
+	truncated := false
+	appendLine := func(ln string) bool {
+		if b.Len()+len(ln)+1 > maxBytes-64 {
+			truncated = true
+			return false
+		}
+		b.WriteByte('\n')
+		b.WriteString(ln)
+		return true
+	}
+	if len(pinned) > 0 && appendLine("Pinned rules & preferences:") {
+		for _, it := range pinned {
+			if !appendLine(formatPinnedLine(it)) {
+				break
+			}
+		}
+	}
+	if len(hot) > 0 && appendLine("Active commitments, decisions & projects:") {
+		for _, it := range hot {
+			if !appendLine(formatActiveLine(it)) {
+				break
+			}
+		}
+	}
+	if len(obs) > 0 && appendLine("Recent observations (append-only log):") {
+		for _, o := range obs {
+			if !appendLine(formatObservationLine(o)) {
+				break
+			}
+		}
+	}
+	if truncated {
+		b.WriteString("\n... (truncated; use fleet_memory_search)")
+	}
+	rendered := b.String()
+	if len(rendered) > maxBytes {
+		const ellipsis = "…"
+		rendered = truncateUTF8Bytes(rendered, maxBytes-len(ellipsis)) + ellipsis
+	}
+	return rendered
+}
+
+// RenderAssistantContext renders the deterministic prompt-cache-stable assistant memory prefix,
+// combining pinned rules, high-activation assistant/channel nodes, and append-only observations.
 func (s *Store) RenderAssistantContext(channelID string) (ContextResult, error) {
 	scopes := []string{"global", "assistant"}
 	chScope := ""
@@ -177,96 +271,38 @@ func (s *Store) RenderAssistantContext(channelID string) (ContextResult, error) 
 		s.mu.Unlock()
 		return ContextResult{Scopes: scopes, ReadDisabled: true}, nil
 	}
-	always, err := queryDeterministicAlways(db, scopes)
+	now := s.now()
+	pinned, hot, err := s.queryPinnedAndHotLocked(db, scopes, now)
 	if err != nil {
 		s.mu.Unlock()
 		return ContextResult{}, err
 	}
-	activeProjects, err := queryAssistantTopItems(db, chScope, 12)
+	obsScopes := []string{"assistant"}
+	if chScope != "" {
+		obsScopes = append(obsScopes, chScope)
+	}
+	obs, err := s.queryRecentObservationsLocked(db, obsScopes, 12)
 	s.mu.Unlock()
 	if err != nil {
 		return ContextResult{}, err
 	}
-
-	var b strings.Builder
-	b.WriteString("[Unified Fleet Memory] (scopes: " + strings.Join(scopes, ", ") + ")")
-	truncated := false
-	appendLine := func(ln string) bool {
-		if b.Len()+len(ln)+1 > MaxAssistantContextBytes-64 {
-			truncated = true
-			return false
-		}
-		b.WriteByte('\n')
-		b.WriteString(ln)
-		return true
-	}
-	if len(always) > 0 && appendLine("Standing rules & preferences:") {
-		for _, it := range always {
-			if !appendLine(formatAlwaysLine(it)) {
-				break
-			}
-		}
-	}
-	if len(activeProjects) > 0 && appendLine("Active commitments & projects:") {
-		for _, it := range activeProjects {
-			if !appendLine(formatIndexLine(it)) {
-				break
-			}
-		}
-	}
-	if truncated {
-		b.WriteString("\n... (truncated; use fleet_memory_search)")
-	}
-	if len(always) == 0 && len(activeProjects) == 0 {
+	if len(pinned) == 0 && len(hot) == 0 && len(obs) == 0 {
 		return ContextResult{Scopes: scopes}, nil
 	}
-	rendered := b.String()
-	if len(rendered) > MaxAssistantContextBytes {
-		const ellipsis = "…"
-		rendered = truncateUTF8Bytes(rendered, MaxAssistantContextBytes-len(ellipsis)) + ellipsis
-	}
+
+	header := "[Unified Fleet Memory] (scopes: " + strings.Join(scopes, ", ") + ")"
+	rendered := formatContextSections(header, MaxAssistantContextBytes, pinned, hot, obs)
 	return ContextResult{
-		Scopes:          scopes,
-		AlwaysCount:     len(always),
-		SearchableCount: len(activeProjects),
-		TotalCount:      len(always) + len(activeProjects),
-		Rendered:        rendered,
+		Scopes:           scopes,
+		PinnedCount:      len(pinned),
+		ActiveCount:      len(hot),
+		ObservationCount: len(obs),
+		TotalCount:       len(pinned) + len(hot) + len(obs),
+		Rendered:         rendered,
 	}, nil
 }
 
-func queryDeterministicAlways(db *sql.DB, scopes []string) ([]Item, error) {
-	ph := strings.Repeat(",?", len(scopes))[1:]
-	args := make([]any, 0, len(scopes))
-	for _, sc := range scopes {
-		args = append(args, sc)
-	}
-	q := "SELECT " + itemSelectCols + ` FROM memories m
-		WHERE m.status = 'active' AND m.tier = 'always' AND m.scope IN (` + ph + `)
-		ORDER BY m.scope ASC, m.kind ASC, m.key ASC`
-	return queryItems(db, q, args, false)
-}
-
-func queryAssistantTopItems(db *sql.DB, chScope string, limit int) ([]Item, error) {
-	scopes := []string{"assistant"}
-	if chScope != "" {
-		scopes = append(scopes, chScope)
-	}
-	ph := strings.Repeat(",?", len(scopes))[1:]
-	args := make([]any, 0, len(scopes)+1)
-	for _, sc := range scopes {
-		args = append(args, sc)
-	}
-	args = append(args, limit)
-	q := "SELECT " + itemSelectCols + ` FROM memories m
-		WHERE m.status = 'active' AND m.tier = 'searchable'
-		  AND m.kind IN ('commitment', 'project', 'preference', 'feedback')
-		  AND m.scope IN (` + ph + `)
-		ORDER BY m.scope ASC, m.kind ASC, m.key ASC
-		LIMIT ?`
-	return queryItems(db, q, args, false)
-}
-
-// RenderTriageContext returns concise active assistant preferences/commitments and channel:fleet-ops items for event triage.
+// RenderTriageContext returns compact structured memory slices for assistant triage routines.
 func (s *Store) RenderTriageContext() (map[string]any, error) {
 	s.mu.Lock()
 	db, err := s.dbLocked()
@@ -277,27 +313,23 @@ func (s *Store) RenderTriageContext() (map[string]any, error) {
 	pol := getPolicyLocked(db)
 	if !pol.Enabled || !pol.AgentReadEnabled {
 		s.mu.Unlock()
-		return map[string]any{"read_disabled": true}, nil
+		return map[string]any{"enabled": pol.Enabled, "agent_read_enabled": pol.AgentReadEnabled}, nil
 	}
-	items, err := queryItems(db, "SELECT "+itemSelectCols+` FROM memories m
-		WHERE m.status = 'active'
-		  AND (m.scope = 'assistant' OR m.scope = 'channel:fleet-ops' OR (m.scope = 'global' AND m.tier = 'always'))
-		ORDER BY m.scope ASC, m.kind ASC, m.key ASC
-		LIMIT 24`, nil, false)
+	now := s.now()
+	pinned, hot, err := s.queryPinnedAndHotLocked(db, []string{"global", "assistant"}, now)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	obs, err := s.queryRecentObservationsLocked(db, []string{"assistant"}, 10)
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	if len(items) == 0 {
-		return nil, nil
-	}
-	lines := make([]string, 0, len(items))
-	for _, it := range items {
-		lines = append(lines, formatAlwaysLine(it))
-	}
-	joined := strings.Join(lines, "\n")
-	if len(joined) > 2200 {
-		joined = truncateUTF8Bytes(joined, 2200)
-	}
-	return map[string]any{"memories": joined}, nil
+	return map[string]any{
+		"enabled":      true,
+		"pinned":       pinned,
+		"active":       hot,
+		"observations": obs,
+	}, nil
 }

@@ -1,253 +1,258 @@
 <script module lang="ts">
-  export { type MemoryDetailResponse, openMemoryDetailModal } from "../../lib/memoryModals";
+  export { openMemoryDetailModal } from "../../lib/memoryModals";
 </script>
 
 <script lang="ts">
   import { untrack } from "svelte";
   import { ApiError, api, relTime } from "../../lib/api";
-  import type { MemoryEntry, MemoryRevision } from "../../lib/memory";
-  import type { MemoryDetailResponse } from "../../lib/memoryModals";
+  import {
+    activationLabel,
+    activationVariant,
+    addMemoryEdge,
+    deleteMemoryEdge,
+    type MemoryEdgeView,
+    type MemoryEntry,
+    type MemoryRevision,
+    type MemoryUsageRecord,
+    sendMemoryFeedback,
+  } from "../../lib/memory";
+  import { openMemoryDetailModal } from "../../lib/memoryModals";
   import {
     extractRevisionConflict,
-    fetchMemoryEvidence,
+    MEMORY_EDGE_RELS,
     type MemoryEvidence,
     suppressMemory,
     unsuppressMemory,
   } from "../../lib/memoryV2";
   import { appStore } from "../../lib/stores/app.svelte";
-  import { CODE_PRE_CLS } from "../../lib/uiClasses";
+  import {
+    TABLE_CLS,
+    TABLE_TD_CLS,
+    TABLE_TH_CLS,
+    TABLE_TR_CLS,
+    TABLE_WRAP_CLS,
+    TBODY_CLS,
+    THEAD_CLS,
+  } from "../../lib/uiClasses";
   import Badge from "../Badge.svelte";
-  import Field from "../Field.svelte";
   import AlertBanner from "../ui/AlertBanner.svelte";
-  import Card from "../ui/Card.svelte";
-  import EmptyState from "../ui/EmptyState.svelte";
   import MemoryEntryFields from "./MemoryEntryFields.svelte";
   import MemoryEvidenceList from "./MemoryEvidenceList.svelte";
 
   interface Props {
-    scope: string;
-    key: string;
-    initialDetail?: MemoryDetailResponse | null;
+    item: MemoryEntry;
+    edges?: MemoryEdgeView[];
+    evidence?: MemoryEvidence[];
+    recentUsage?: MemoryUsageRecord[];
+    history?: MemoryRevision[];
     onDone?: () => void | Promise<void>;
   }
 
-  let { scope, key, initialDetail = null, onDone }: Props = $props();
+  let {
+    item,
+    edges = [],
+    evidence = [],
+    recentUsage = [],
+    history = [],
+    onDone,
+  }: Props = $props();
 
-  let entry = $state<MemoryEntry | null>(untrack(() => initialDetail?.memory ?? null));
-  let history = $state<MemoryRevision[]>(untrack(() => initialDetail?.history || []));
-  let loading = $state(untrack(() => !initialDetail));
-  let loadError = $state("");
+  let currentItem = $state<MemoryEntry>(untrack(() => item));
+  let currentEdges = $state<MemoryEdgeView[]>(untrack(() => edges));
+  let currentEvidence = $state<MemoryEvidence[]>(untrack(() => evidence));
+  let currentHistory = $state<MemoryRevision[]>(untrack(() => history));
+  let currentUsage = $state<MemoryUsageRecord[]>(untrack(() => recentUsage));
 
-  let kind = $state(untrack(() => initialDetail?.memory.kind || "preference"));
-  let tier = $state(untrack(() => initialDetail?.memory.tier || "searchable"));
-  let status = $state(untrack(() => initialDetail?.memory.status || "active"));
-  let summary = $state(untrack(() => initialDetail?.memory.summary || ""));
-  let body = $state(untrack(() => initialDetail?.memory.body || ""));
-  let reason = $state("");
-  let locked = $state(untrack(() => Boolean(initialDetail?.memory.locked)));
-  let enqueueCurate = $state(false);
-  let saving = $state(false);
-
-  let showPromote = $state(false);
-  let toScope = $state("global");
-  let toKey = $state(untrack(() => initialDetail?.memory.key || key));
-  let toTier = $state("always");
-  let toLock = $state(false);
-  let promoting = $state(false);
-  let evidence = $state<MemoryEvidence[]>([]);
-  let evidenceLoading = $state(false);
+  let kind = $state(untrack(() => item.kind || "project"));
+  let validUntil = $state(untrack(() => item.valid_until || ""));
+  let summary = $state(untrack(() => item.summary || ""));
+  let body = $state(untrack(() => item.body || ""));
+  let pinned = $state(untrack(() => Boolean(item.pinned)));
+  let expectedRevision = $state(untrack(() => item.revision));
   let conflictMsg = $state("");
+  let busy = $state(false);
 
-  function syncFormFromEntry(it: MemoryEntry) {
-    kind = it.kind;
-    tier = it.tier;
-    status = it.status;
-    summary = it.summary || "";
-    body = it.body || "";
-    reason = "";
-    locked = Boolean(it.locked);
-    enqueueCurate = false;
-    toKey = it.key;
-  }
+  let linkRel = $state<string>("references");
+  let linkTarget = $state("");
+  let linkReason = $state("");
 
-  async function reloadDetail() {
-    try {
-      const res = await api<MemoryDetailResponse>(
-        "GET",
-        `/v1/memory/item?scope=${encodeURIComponent(scope)}&key=${encodeURIComponent(key)}&history=true`,
-      );
+  async function reloadLatest() {
+    const q = new URLSearchParams({ scope: currentItem.scope, key: currentItem.key, history: "true" });
 
-      entry = res.memory;
-      history = res.history || [];
-      syncFormFromEntry(res.memory);
-      loadError = "";
-    } catch (err) {
-      loadError = err instanceof Error ? err.message : "Failed to load memory";
-    } finally {
-      loading = false;
-    }
-  }
+    const fresh = await api<{
+      memory: MemoryEntry;
+      edges?: MemoryEdgeView[];
+      evidence?: MemoryEvidence[];
+      recent_usage?: MemoryUsageRecord[];
+      history?: MemoryRevision[];
+    }>("GET", `/v1/memory/item?${q.toString()}`);
 
-  async function loadEvidenceList() {
-    evidenceLoading = true;
-
-    try {
-      evidence = await fetchMemoryEvidence(scope, key);
-    } catch {
-      evidence = [];
-    } finally {
-      evidenceLoading = false;
-    }
-  }
-
-  $effect(() => {
-    if (!initialDetail) {
-      void reloadDetail();
-    }
-
-    void loadEvidenceList();
-  });
-
-  function reportWriteError(err: Error | null, fallback: string) {
-    const conflict = err instanceof ApiError ? extractRevisionConflict(err) : null;
-
-    if (conflict) {
-      conflictMsg = `${conflict.message}${conflict.currentRevision ? ` (server rev ${conflict.currentRevision})` : ""} Reload to merge changes.`;
-
-      return;
-    }
-
-    appStore.toast(err ? err.message : fallback, "error");
+    currentItem = fresh.memory;
+    currentEdges = fresh.edges || [];
+    currentEvidence = fresh.evidence || currentEvidence;
+    currentUsage = fresh.recent_usage || [];
+    currentHistory = fresh.history || [];
+    kind = fresh.memory.kind || "project";
+    validUntil = fresh.memory.valid_until || "";
+    summary = fresh.memory.summary || "";
+    body = fresh.memory.body || "";
+    pinned = Boolean(fresh.memory.pinned);
+    expectedRevision = fresh.memory.revision;
+    conflictMsg = "";
   }
 
   async function handleSave(ev: SubmitEvent) {
     ev.preventDefault();
 
-    if (!entry || saving) {
+    if (busy) {
       return;
     }
 
-    saving = true;
+    busy = true;
     conflictMsg = "";
 
     try {
       const res = await api<{ action: string; memory: MemoryEntry }>("POST", "/v1/memory", {
-        scope: entry.scope,
-        key: entry.key,
+        scope: currentItem.scope,
+        key: currentItem.key,
         kind,
-        tier,
-        status,
+        valid_until: validUntil.trim(),
+        status: currentItem.status === "archived" ? "active" : currentItem.status,
         summary: summary.trim(),
         body,
         source: "human",
-        locked,
-        expected_revision: entry.revision,
-        reason: reason.trim() || "web_edit",
-        enqueue_curate: enqueueCurate,
+        pinned,
+        reason: "web_edit",
+        expected_revision: expectedRevision,
       });
 
-      appStore.toast(`${res.action} ${entry.scope}/${entry.key} (rev ${res.memory.revision})`, "ok");
+      appStore.toast(`${res.action} ${res.memory.scope}/${res.memory.key}`, "ok");
+      appStore.closeModal();
       await onDone?.();
-      await reloadDetail();
     } catch (err) {
-      reportWriteError(err instanceof Error ? err : null, "Failed to save changes");
-    } finally {
-      saving = false;
-    }
-  }
+      if (err instanceof ApiError) {
+        const conflict = extractRevisionConflict(err);
 
-  async function handleToggleSuppress() {
-    if (!entry || saving) {
-      return;
-    }
+        if (conflict) {
+          conflictMsg = conflict.currentRevision
+            ? `${conflict.message} (server rev ${conflict.currentRevision})`
+            : conflict.message;
+          appStore.toast(conflictMsg, "warn");
 
-    saving = true;
-    conflictMsg = "";
-
-    try {
-      if (entry.status === "suppressed") {
-        await unsuppressMemory(entry.scope, entry.key, entry.revision);
-        appStore.toast(`Restored ${entry.scope}/${entry.key}`, "ok");
-      } else {
-        await suppressMemory(entry.scope, entry.key, entry.revision);
-        appStore.toast(`Suppressed ${entry.scope}/${entry.key}`, "ok");
+          return;
+        }
       }
 
-      await onDone?.();
-      await reloadDetail();
-    } catch (err) {
-      reportWriteError(err instanceof Error ? err : null, "Action failed");
+      appStore.toast(err instanceof Error ? err.message : "Failed to save memory", "error");
     } finally {
-      saving = false;
+      busy = false;
     }
   }
 
-  async function handlePromote() {
-    if (!entry || promoting) {
+  async function handleFeedback(outcome: "helpful" | "corrected") {
+    if (busy) {
       return;
     }
 
-    promoting = true;
+    busy = true;
 
     try {
-      const res = await api<{ memory: MemoryEntry }>("POST", "/v1/memory/promote", {
-        from_scope: entry.scope,
-        from_key: entry.key,
-        to_scope: toScope.trim(),
-        to_key: toKey.trim(),
-        tier: toTier,
-        summary: summary.trim(),
-        lock: toLock,
-      });
-
-      appStore.toast(`Promoted -> ${res.memory.scope}/${res.memory.key}`, "ok");
-      showPromote = false;
+      await sendMemoryFeedback({ scope: currentItem.scope, key: currentItem.key, outcome });
+      appStore.toast(outcome === "helpful" ? "Boosted memory strength" : "Flagged memory (MeaCulpa decay applied)", "ok");
+      await reloadLatest();
       await onDone?.();
     } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : "Failed to promote memory", "error");
+      appStore.toast(err instanceof Error ? err.message : "Feedback failed", "error");
     } finally {
-      promoting = false;
+      busy = false;
+    }
+  }
+
+  async function handleAddLink(ev: SubmitEvent) {
+    ev.preventDefault();
+
+    const raw = linkTarget.trim();
+
+    if (!raw || busy) {
+      return;
+    }
+
+    const slash = raw.indexOf("/");
+    const dstScope = slash > 0 ? raw.slice(0, slash) : currentItem.scope;
+    const dstKey = slash > 0 ? raw.slice(slash + 1) : raw;
+
+    busy = true;
+
+    try {
+      await addMemoryEdge({
+        src_scope: currentItem.scope,
+        src_key: currentItem.key,
+        rel: linkRel,
+        dst_scope: dstScope,
+        dst_key: dstKey,
+        reason: linkReason.trim(),
+      });
+      linkTarget = "";
+      linkReason = "";
+      appStore.toast("Added graph edge", "ok");
+      await reloadLatest();
+      await onDone?.();
+    } catch (err) {
+      appStore.toast(err instanceof Error ? err.message : "Failed to add edge", "error");
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleRemoveEdge(id: number) {
+    if (busy) {
+      return;
+    }
+
+    busy = true;
+
+    try {
+      await deleteMemoryEdge(id);
+      appStore.toast("Removed edge", "ok");
+      await reloadLatest();
+      await onDone?.();
+    } catch (err) {
+      appStore.toast(err instanceof Error ? err.message : "Failed to delete edge", "error");
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleSuppressToggle() {
+    if (busy) {
+      return;
+    }
+
+    busy = true;
+
+    try {
+      if (currentItem.status === "suppressed") {
+        await unsuppressMemory(currentItem.scope, currentItem.key, expectedRevision, "web_unsuppress");
+        appStore.toast("Restored memory", "ok");
+      } else {
+        await suppressMemory(currentItem.scope, currentItem.key, expectedRevision, "web_suppress");
+        appStore.toast("Suppressed memory (won't re-extract)", "ok");
+      }
+
+      appStore.closeModal();
+      await onDone?.();
+    } catch (err) {
+      appStore.toast(err instanceof Error ? err.message : "Failed to update suppression", "error");
+    } finally {
+      busy = false;
     }
   }
 
   async function handleArchive() {
-    if (!entry) {
-      return;
-    }
-
     const ok = await appStore.confirmDialog(
       "Archive Memory?",
-      `Archive ${entry.scope}/${entry.key}? Human archives are locked against curator re-application.`,
+      `Soft-archive ${currentItem.scope}/${currentItem.key}? You can revert later from Activity.`,
       "Archive",
-      false,
-    );
-
-    if (!ok) {
-      return;
-    }
-
-    try {
-      await api(
-        "DELETE",
-        `/v1/memory/item?scope=${encodeURIComponent(entry.scope)}&key=${encodeURIComponent(entry.key)}`,
-      );
-      appStore.toast(`Archived ${entry.scope}/${entry.key}`, "ok");
-      appStore.closeModal();
-      await onDone?.();
-    } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : "Failed to archive memory", "error");
-    }
-  }
-
-  async function handleHardDelete() {
-    if (!entry) {
-      return;
-    }
-
-    const ok = await appStore.confirmDialog(
-      "Hard Delete Memory?",
-      `Permanently delete ${entry.scope}/${entry.key}? Revision history is retained.`,
-      "Delete Permanently",
       true,
     );
 
@@ -255,197 +260,181 @@
       return;
     }
 
+    busy = true;
+
     try {
-      await api(
-        "DELETE",
-        `/v1/memory/item?scope=${encodeURIComponent(entry.scope)}&key=${encodeURIComponent(entry.key)}&hard=true`,
-      );
-      appStore.toast(`Deleted ${entry.scope}/${entry.key}`, "ok");
+      const q = new URLSearchParams({ scope: currentItem.scope, key: currentItem.key, reason: "web_archive" });
+      await api("DELETE", `/v1/memory/item?${q.toString()}`);
+      appStore.toast(`Archived ${currentItem.scope}/${currentItem.key}`, "ok");
       appStore.closeModal();
       await onDone?.();
     } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : "Failed to delete memory", "error");
+      appStore.toast(err instanceof Error ? err.message : "Archive failed", "error");
+    } finally {
+      busy = false;
     }
   }
 
-  async function handleRevert(rev: MemoryRevision) {
-    if (!entry) {
-      return;
-    }
-
+  async function handleRevert(rev: number) {
     const ok = await appStore.confirmDialog(
       "Revert Memory?",
-      `Restore ${entry.scope}/${entry.key} to revision r${rev.revision}?`,
+      `Restore ${currentItem.scope}/${currentItem.key} to revision r${rev}?`,
       "Revert",
-      false,
     );
 
     if (!ok) {
       return;
     }
 
+    busy = true;
+
     try {
-      await api("POST", "/v1/memory/revert", {
-        scope: entry.scope,
-        key: entry.key,
-        revision: rev.revision,
-      });
-      appStore.toast(`Reverted ${entry.scope}/${entry.key} -> r${rev.revision}`, "ok");
+      await api("POST", "/v1/memory/revert", { scope: currentItem.scope, key: currentItem.key, revision: rev });
+      appStore.toast(`Reverted to r${rev}`, "ok");
+      appStore.closeModal();
       await onDone?.();
-      await reloadDetail();
     } catch (err) {
-      appStore.toast(err instanceof Error ? err.message : "Failed to revert memory", "error");
+      appStore.toast(err instanceof Error ? err.message : "Revert failed", "error");
+    } finally {
+      busy = false;
     }
   }
 </script>
 
-{#if loading}
-  <EmptyState description="Loading memory…" />
-{:else if loadError && !entry}
-  <AlertBanner variant="danger" role="alert">{loadError}</AlertBanner>
-{:else if entry}
-  <div class="grid gap-3 min-w-0">
-    <form class="grid gap-3 min-w-0" onsubmit={handleSave}>
-      {#if conflictMsg}
-        <AlertBanner variant="warn" role="alert">
-          <div class="flex flex-wrap items-center justify-between gap-2 w-full">
-            <span>{conflictMsg}</span>
-            <button type="button" class="btn btn-sm" onclick={() => { conflictMsg = ""; void reloadDetail(); }}>
-              Reload Latest
-            </button>
-          </div>
-        </AlertBanner>
-      {/if}
-      <div class="flex flex-wrap items-center justify-between gap-1.5">
-        <div class="flex flex-wrap items-center gap-1.5">
-          <Badge text={`rev ${entry.revision}`} variant="info" />
-          <Badge text={`source: ${entry.source}`} variant="neutral" />
-          {#if entry.device}
-            <Badge text={entry.device} variant="neutral" />
-          {/if}
-        </div>
-        <span class="text-xs text-text-soft">{`Updated ${relTime(entry.updated_at)}`}</span>
-      </div>
-
-      <MemoryEntryFields
-        bind:kind
-        bind:tier
-        bind:summary
-        bind:body
-        bind:locked
-        bind:enqueueCurate
-        bodyRows={8}
-        lockedLabel="Locked"
-        enqueueLabel="Enqueue curate"
-        inlineCheckboxes={true}
-      >
-        {#snippet extraAfterKindTier()}
-          <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
-            <Field label="Status">
-              {#snippet children(controlId)}
-                <select id={controlId} bind:value={status}>
-                  {#each ["active", "suppressed", "archived", "superseded"] as s (s)}
-                    <option value={s}>{s}</option>
-                  {/each}
-                </select>
-              {/snippet}
-            </Field>
-
-            <Field label="Edit Reason">
-              {#snippet children(controlId)}
-                <input id={controlId} type="text" placeholder="web_edit" bind:value={reason} />
-              {/snippet}
-            </Field>
-          </div>
-        {/snippet}
-      </MemoryEntryFields>
-
-      <div class="flex flex-wrap items-center justify-between gap-1.5">
-        <div class="flex flex-wrap items-center gap-1.5">
-          <button type="button" class="btn btn-sm" onclick={() => (showPromote = !showPromote)}>
-            Promote…
-          </button>
-          <button type="button" class="btn btn-sm" disabled={saving} onclick={() => void handleToggleSuppress()}>
-            {entry.status === "suppressed" ? "Restore" : "Suppress"}
-          </button>
-          <button type="button" class="btn btn-sm" onclick={() => (locked = !locked)}>
-            {locked ? "Unlock" : "Lock"}
-          </button>
-          {#if entry.status !== "archived"}
-            <button type="button" class="btn btn-sm" onclick={handleArchive}>
-              Archive (Opt-out)
-            </button>
-          {/if}
-          <button type="button" class="btn btn-sm btn-danger" onclick={handleHardDelete}>
-            Hard Delete
-          </button>
-        </div>
-        <button type="submit" class="btn btn-primary" disabled={saving}>Save Changes</button>
-      </div>
-    </form>
-
-    <Card className={`${showPromote ? "" : "hidden "}mt-2`}>
-      <div class="grid gap-3 min-w-0">
-        <h3 class="m-0 text-[14px] font-semibold text-text">Promote / Copy Entry</h3>
-        <div class="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-3 [&>*]:min-w-0">
-          <Field label="To Scope">
-            {#snippet children(controlId)}
-              <input id={controlId} type="text" bind:value={toScope} />
-            {/snippet}
-          </Field>
-          <Field label="To Key">
-            {#snippet children(controlId)}
-              <input id={controlId} type="text" bind:value={toKey} />
-            {/snippet}
-          </Field>
-        </div>
-
-        <Field label="Destination Tier">
-          {#snippet children(controlId)}
-            <select id={controlId} bind:value={toTier}>
-              <option value="always">always</option>
-              <option value="searchable">searchable</option>
-            </select>
-          {/snippet}
-        </Field>
-
-        <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer">
-          <input
-            type="checkbox"
-            class="w-[17px] h-[17px] flex-none accent-accent cursor-pointer"
-            bind:checked={toLock}
-          />
-          Lock destination
-        </label>
-
-        <div class="flex flex-wrap items-center justify-end gap-1.5">
-          <button type="button" class="btn btn-sm" onclick={() => (showPromote = false)}>Hide</button>
-          <button type="button" class="btn btn-sm btn-primary" disabled={promoting} onclick={handlePromote}>
-            Promote
-          </button>
-        </div>
-      </div>
-    </Card>
-
-    <MemoryEvidenceList {evidence} loading={evidenceLoading} />
-
-    <Card className="mt-3">
-      <h3 class="mt-0 mb-2 text-[14px] font-semibold text-text">{`Revision History (${history.length})`}</h3>
-      {#each history as r (r.revision)}
-        <details class="border border-border-subtle rounded-[12px] bg-surface shadow-card px-3.5 py-3 mt-2">
-          <summary class="cursor-pointer font-semibold text-[13px] text-text">
-            {`r${r.revision} · ${r.status} · ${r.source} · ${relTime(r.created_at)} · ${r.reason}`}
-          </summary>
-          <div class="mt-2 grid gap-3 min-w-0">
-            <pre class={CODE_PRE_CLS}>{r.body}</pre>
-            <div class="flex flex-wrap items-center justify-end gap-1.5">
-              <button type="button" class="btn btn-sm" onclick={() => handleRevert(r)}>
-                {`Revert to r${r.revision}`}
-              </button>
-            </div>
-          </div>
-        </details>
-      {/each}
-    </Card>
+<div class="grid gap-3 min-w-0">
+  <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-text-soft">
+    <div class="flex flex-wrap items-center gap-1.5">
+      <Badge text={currentItem.kind} variant="neutral" />
+      <Badge text={activationLabel(currentItem)} variant={activationVariant(currentItem)} />
+      <Badge text={currentItem.status} variant={currentItem.status === "active" ? "ok" : currentItem.status === "suppressed" ? "danger" : "warn"} />
+      <span class="font-mono">{`r${expectedRevision} · ${currentItem.access_count ?? 0} recalls · ${relTime(currentItem.updated_at)}`}</span>
+    </div>
+    <div class="flex flex-wrap items-center gap-1">
+      <button type="button" class="btn btn-sm" disabled={busy} onclick={() => void handleFeedback("helpful")}>+ Helpful</button>
+      <button type="button" class="btn btn-sm btn-danger" disabled={busy} onclick={() => void handleFeedback("corrected")}>Flag Wrong</button>
+    </div>
   </div>
-{/if}
+
+  {#if currentItem.origin_path}
+    <div class="text-xs font-mono text-text-soft">
+      Origin: {currentItem.origin_path}
+    </div>
+  {/if}
+
+  {#if conflictMsg}
+    <AlertBanner variant="warn" role="alert">
+      {conflictMsg}
+      {#snippet actions()}
+        <button type="button" class="btn btn-sm" onclick={() => void reloadLatest()}>Reload Latest</button>
+      {/snippet}
+    </AlertBanner>
+  {/if}
+
+  <form class="grid gap-3 min-w-0" onsubmit={handleSave}>
+    <MemoryEntryFields bind:kind bind:validUntil bind:summary bind:body bind:pinned bodyRows={7} />
+
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button type="button" class="btn btn-sm" disabled={busy} onclick={() => void handleSuppressToggle()}>
+          {currentItem.status === "suppressed" ? "Restore" : "Forget (Suppress)"}
+        </button>
+        <button type="button" class="btn btn-sm btn-danger" disabled={busy} onclick={() => void handleArchive()}>Archive</button>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button type="button" class="btn" onclick={() => appStore.closeModal()}>Close</button>
+        <button type="submit" class="btn btn-primary" disabled={busy}>Save Changes</button>
+      </div>
+    </div>
+  </form>
+
+  <div class="border-t border-border-subtle pt-3 grid gap-2">
+    <h4 class="m-0 text-xs font-semibold uppercase tracking-[0.04em] text-text-muted">
+      {`Graph Connections (${currentEdges.length})`}
+    </h4>
+    {#if currentEdges.length > 0}
+      <div class="grid gap-1.5">
+        {#each currentEdges as e (e.id)}
+          <div class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-[8px] border border-border-subtle bg-surface-alt text-xs">
+            <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+              <span class="font-mono text-text-soft">{e.direction === "in" ? "←" : "→"}</span>
+              <Badge text={e.rel} variant={e.rel === "contradicts" ? "danger" : "info"} />
+              <button
+                type="button"
+                class="font-mono text-left text-accent-text hover:underline cursor-pointer bg-transparent border-0 p-0"
+                onclick={() => void openMemoryDetailModal(e.neighbor_scope || e.dst_scope, e.neighbor_key || e.dst_key, onDone)}
+              >
+                {`${e.neighbor_scope || e.dst_scope}/${e.neighbor_key || e.dst_key}`}
+              </button>
+              {#if e.reason}
+                <span class="text-text-soft truncate">{`· ${e.reason}`}</span>
+              {/if}
+            </div>
+            <button type="button" class="btn btn-sm btn-ghost" disabled={busy} onclick={() => void handleRemoveEdge(e.id)}>×</button>
+          </div>
+        {/each}
+      </div>
+    {/if}
+    <form class="flex flex-wrap items-center gap-1.5" onsubmit={handleAddLink}>
+      <select class="w-[140px]" aria-label="Relation" bind:value={linkRel}>
+        {#each MEMORY_EDGE_RELS as rel (rel)}
+          <option value={rel}>{rel}</option>
+        {/each}
+      </select>
+      <input type="text" class="flex-1 min-w-[160px]" aria-label="Target node" placeholder="scope/key or key" bind:value={linkTarget} />
+      <input type="text" class="w-[140px]" aria-label="Reason" placeholder="reason (optional)" bind:value={linkReason} />
+      <button type="submit" class="btn btn-sm" disabled={busy || !linkTarget.trim()}>+ Link</button>
+    </form>
+  </div>
+
+  <MemoryEvidenceList evidence={currentEvidence} />
+
+  {#if currentUsage.length > 0}
+    <div class="border-t border-border-subtle pt-3 grid gap-1.5">
+      <h4 class="m-0 text-xs font-semibold uppercase tracking-[0.04em] text-text-muted">Recent Recall & Feedback</h4>
+      <div class="flex flex-wrap gap-1.5">
+        {#each currentUsage.slice(0, 8) as u (u.id)}
+          <Badge
+            text={`${u.mode}:${u.outcome} · ${relTime(u.created_at)}`}
+            variant={u.outcome === "helpful" ? "ok" : u.outcome === "corrected" ? "danger" : "neutral"}
+          />
+        {/each}
+      </div>
+    </div>
+  {/if}
+
+  {#if currentHistory.length > 0}
+    <div class="border-t border-border-subtle pt-3 grid gap-2">
+      <h4 class="m-0 text-xs font-semibold uppercase tracking-[0.04em] text-text-muted">Revision History (1-Click Undo)</h4>
+      <div class={TABLE_WRAP_CLS}>
+        <table class={TABLE_CLS}>
+          <thead class={THEAD_CLS}>
+            <tr>
+              <th class={TABLE_TH_CLS}>Rev</th>
+              <th class={TABLE_TH_CLS}>Status</th>
+              <th class={TABLE_TH_CLS}>Source</th>
+              <th class={TABLE_TH_CLS}>Reason</th>
+              <th class={TABLE_TH_CLS}>When</th>
+              <th class={TABLE_TH_CLS}></th>
+            </tr>
+          </thead>
+          <tbody class={TBODY_CLS}>
+            {#each currentHistory as r (`${r.revision}:${r.created_at}`)}
+              <tr class={TABLE_TR_CLS}>
+                <td class={`${TABLE_TD_CLS} font-mono text-xs`}>{`r${r.revision}`}</td>
+                <td class={TABLE_TD_CLS}><Badge text={r.status} variant="neutral" /></td>
+                <td class={`${TABLE_TD_CLS} text-xs`}>{r.source}</td>
+                <td class={`${TABLE_TD_CLS} text-xs`}>{r.reason}</td>
+                <td class={`${TABLE_TD_CLS} text-xs text-text-soft`}>{relTime(r.created_at)}</td>
+                <td class={TABLE_TD_CLS}>
+                  {#if r.revision !== expectedRevision}
+                    <button type="button" class="btn btn-sm" disabled={busy} onclick={() => void handleRevert(r.revision)}>Revert</button>
+                  {/if}
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  {/if}
+</div>

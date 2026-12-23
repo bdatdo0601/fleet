@@ -10,24 +10,33 @@ func fleetToolSpecs() []ToolSpec {
 
 func memoryRecallToolSpecs() []ToolSpec {
 	return []ToolSpec{
-		makeToolSpec("fleet_memory_proposals", "List, approve, or reject curated Fleet shared memory proposals.", schemaObj(map[string]any{
-			"action":      strProp("list, approve, or reject (default list)"),
-			"status":      strProp("Optional status filter for list (pending, approved, rejected)"),
-			"limit":       intProp("Max items to return"),
-			"proposal_id": intProp("Proposal ID for approve/reject"),
+		makeToolSpec("fleet_memory_search", "Search shared cross-device Fleet graph memories (hybrid BM25 + vector + 1-hop graph expansion).", schemaObj(map[string]any{
+			"query": strProp("Search keywords"), "scope": strProp("global, assistant, repo:<name>, device:<name>, wiki:agent, or all"),
+			"kind": strProp("preference|constraint|decision|procedure|project|commitment|person|resource"), "limit": intProp("Max results"),
 		})),
-		makeToolSpec("fleet_memory_search", "Search shared cross-device Fleet memories.", schemaObj(map[string]any{
-			"query": strProp("Search keywords"), "scope": strProp("global, repo:<name>, device:<name>, or all"),
-			"kind": strProp("preference|feedback|project|reference"), "tier": strProp("always|searchable"), "limit": intProp("Max results"),
-		})),
-		makeToolSpec("fleet_memory_get", "Read full body of one shared Fleet memory.", schemaObj(map[string]any{
+		makeToolSpec("fleet_memory_get", "Read full body, graph links, evidence, and usage receipts of one Fleet memory node.", schemaObj(map[string]any{
 			"scope": strProp("Memory scope"), "key": strProp("Memory key"),
 		}, "scope", "key")),
-		makeToolSpec("fleet_memory_set", "Save or update a shared cross-device Fleet memory.", schemaObj(map[string]any{
+		makeToolSpec("fleet_memory_set", "Save or update a shared cross-device Fleet memory node directly (zero approval).", schemaObj(map[string]any{
 			"scope": strProp("Target scope (global, assistant, channel:<name>, project:<name>, repo:<name>, device:<name>)"), "key": strProp("Slug key"),
-			"kind": strProp("preference|feedback|project|reference|commitment|person"), "tier": strProp("always|searchable"),
+			"kind":    strProp("preference|constraint|decision|procedure|project|commitment|person"),
 			"summary": strProp("Concise 1-line summary"), "body": strProp("Full markdown body"),
 		}, "scope", "key", "body")),
+		makeToolSpec("fleet_memory_link", "Create a typed directed edge between two Fleet memory nodes.", schemaObj(map[string]any{
+			"src_scope": strProp("Source memory scope"), "src_key": strProp("Source memory key"),
+			"rel":       strProp("supersedes|overrides|derived_from|requires|supports|contradicts|references|part_of"),
+			"dst_scope": strProp("Target memory scope"), "dst_key": strProp("Target memory key"),
+			"reason": strProp("Short reason for link"),
+		}, "src_scope", "src_key", "rel", "dst_key")),
+		makeToolSpec("fleet_memory_feedback", "Record helpful or corrected (MeaCulpa) feedback on a memory node to reinforce or decay it.", schemaObj(map[string]any{
+			"scope": strProp("Memory scope"), "key": strProp("Memory key"),
+			"outcome": strProp("helpful or corrected"), "note": strProp("Optional context"),
+		}, "scope", "key", "outcome")),
+		makeToolSpec("fleet_memory_graph", "Inspect a subgraph neighborhood and pinned contradictions in Fleet memory.", schemaObj(map[string]any{
+			"scope": strProp("Optional scope filter"), "kind": strProp("Optional kind filter"), "rel": strProp("Optional edge relation filter"),
+			"center_scope": strProp("Optional center node scope"), "center_key": strProp("Optional center node key"),
+			"max_hops": intProp("Neighborhood hops (1-3, default 2)"), "limit": intProp("Max nodes"),
+		})),
 		makeToolSpec("topic_recall", "Search or expand verbatim transcript history across topics (excluding incognito topics) with monotonic watermarks.", schemaObj(map[string]any{
 			"mode":             strProp("search (default) or context"),
 			"query":            strProp("FTS5 search query (required for search mode)"),

@@ -262,19 +262,19 @@ func foregroundLatencyHealth(lanes []telemetry.LaneProfile) telemetry.SubsystemH
 }
 
 func curatorSubsystemHealth(fleet *core.Fleet) telemetry.SubsystemHealth {
-	if fleet == nil || fleet.Curator == nil {
-		return telemetry.SubsystemHealth{Name: "Memory Curator", Status: "off", Detail: "Not initialized", Metric: "off"}
+	if fleet == nil || fleet.Reflector == nil {
+		return telemetry.SubsystemHealth{Name: "Memory Reflector", Status: "off", Detail: "Not initialized", Metric: "off"}
 	}
-	st := fleet.Curator.Status()
+	st := fleet.Reflector.Status()
 	if !st.Enabled {
 		detail := "Disabled"
 		if st.Configured {
 			detail = "Configured (disabled)"
 		}
-		return telemetry.SubsystemHealth{Name: "Memory Curator", Status: "off", Detail: detail, Metric: "off"}
+		return telemetry.SubsystemHealth{Name: "Memory Reflector", Status: "off", Detail: detail, Metric: "off"}
 	}
 	status := "ok"
-	detail := fmt.Sprintf("%s · %d pending · %d failed", st.Model, st.PendingJobs, st.FailedJobs)
+	detail := fmt.Sprintf("%s · %d unreflected · %d failed", st.Model, st.UnreflectedObservations, st.FailedJobs)
 	if st.LastError != "" || st.FailedJobs > 0 {
 		status = "warn"
 		if st.LastError != "" {
@@ -282,10 +282,10 @@ func curatorSubsystemHealth(fleet *core.Fleet) telemetry.SubsystemHealth {
 		}
 	}
 	return telemetry.SubsystemHealth{
-		Name:   "Memory Curator",
+		Name:   "Memory Reflector",
 		Status: status,
 		Detail: detail,
-		Metric: fmt.Sprintf("%d queued", st.PendingJobs),
+		Metric: fmt.Sprintf("%d obs", st.UnreflectedObservations),
 	}
 }
 

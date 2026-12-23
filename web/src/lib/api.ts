@@ -278,12 +278,9 @@ export function shouldSkipAutoRefresh(section: string, sub = '') {
     section === 'plugins' ||
     (section === 'overview' && (sub === 'events' || sub.startsWith('events/'))) ||
     (section === 'agent' &&
-      (sub === 'skills' ||
-        sub.startsWith('skills/') ||
-        sub === 'memory/curator' ||
-        sub === 'memory/context')) ||
+      (sub === 'skills' || sub.startsWith('skills/') || sub === 'memory/activity')) ||
     (section === 'fleet' && (sub === 'messages' || sub === 'routing')) ||
-    (section === 'memory' && (sub === 'curator' || sub === 'context')) ||
+    (section === 'memory' && sub === 'activity') ||
     (section === 'agents' && (sub === 'messages' || sub === 'routing'))
   );
 }

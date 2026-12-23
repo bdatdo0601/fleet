@@ -168,17 +168,29 @@ func (svc *Service) invokeVaultTool(id string, args map[string]any) (any, error)
 func (svc *Service) invokeMemoryTool(p Principal, id string, args map[string]any) (any, error) {
 	switch id {
 	case "memory.search":
-		return svc.memory.Search(memory.SearchFilter{Query: strFrom(args, "query"), Scope: strFrom(args, "scope"), Limit: intFrom(args, "limit", 20)})
+		return svc.memory.Search(memory.SearchFilter{
+			Query:            strFrom(args, "query"),
+			Scope:            strFrom(args, "scope"),
+			IncludeGraphHops: true,
+			Limit:            intFrom(args, "limit", 20),
+		})
 	case "memory.get":
 		return svc.memory.Get(strFrom(args, "scope"), strFrom(args, "key"), false)
 	case "memory.set":
+		var pinned *bool
+		if raw, ok := args["pinned"].(bool); ok {
+			pinned = &raw
+		} else if strings.EqualFold(strFrom(args, "tier"), "always") {
+			v := true
+			pinned = &v
+		}
 		return svc.memory.Upsert(memory.UpsertParams{
 			Scope:     strFrom(args, "scope"),
 			Key:       strFrom(args, "key"),
 			Summary:   strFrom(args, "summary"),
 			Body:      strFrom(args, "content"),
 			Kind:      strFrom(args, "kind"),
-			Tier:      strFrom(args, "tier"),
+			Pinned:    pinned,
 			Device:    p.Device,
 			Harness:   string(p.Kind),
 			SessionID: p.SessionID,

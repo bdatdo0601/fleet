@@ -36,7 +36,7 @@ func newMemoryTestDeps(t *testing.T) *memoryTestDeps {
 	}
 }
 
-func (d *memoryTestDeps) MemorySearch(query, scope, kind, tier string, limit int) (any, error) {
+func (d *memoryTestDeps) MemorySearch(query, scope, kind, _ string, limit int) (any, error) {
 	d.mu.Lock()
 	d.searchCalls++
 	d.lastQuery = query
@@ -52,7 +52,6 @@ func (d *memoryTestDeps) MemorySearch(query, scope, kind, tier string, limit int
 		Query: query,
 		Scope: scope,
 		Kind:  kind,
-		Tier:  tier,
 		Limit: limit,
 	})
 }
@@ -76,7 +75,6 @@ func seedSpawnMergeMemories(t *testing.T, st *memory.Store) {
 			Scope:   "global",
 			Key:     "spawn-merge-proactively",
 			Kind:    "preference",
-			Tier:    "always",
 			Summary: "Let spawned Fleet sessions merge their PRs proactively unless told otherwise",
 			Body:    "When the assistant spawns a Fleet session for code work, the session should merge its own PR once it is ready (CI green, mergeable), without waiting for a separate user go-ahead. Pass 'merge when ready' in spawn prompts. Hold only for explicit no-merge instruction, risky changes, unresolved review threads, or failing CI.",
 			Source:  "fleet",
@@ -86,7 +84,6 @@ func seedSpawnMergeMemories(t *testing.T, st *memory.Store) {
 			Scope:   "global",
 			Key:     "kill-session-after-merge",
 			Kind:    "preference",
-			Tier:    "always",
 			Summary: "When a spawned Fleet session's work is done and merged, kill it; ask before killing if not merged.",
 			Body:    "When a spawned Fleet session's work is done and merged, kill it. If the work is not clearly merged or still in progress, ask the user before killing.",
 			Source:  "fleet",
@@ -95,8 +92,7 @@ func seedSpawnMergeMemories(t *testing.T, st *memory.Store) {
 		{
 			Scope:   "global",
 			Key:     "espresso-grind-setting",
-			Kind:    "reference",
-			Tier:    "searchable",
+			Kind:    "project",
 			Summary: "Espresso grinder baseline is setting 14 on Niche Zero",
 			Body:    "Use 18g dose in, 36g espresso out in 28 seconds on Niche Zero setting 14.",
 			Source:  "human",
@@ -232,7 +228,6 @@ func TestProactiveMemoryFailureSafetyNoHitsAndBudget(t *testing.T) {
 		Scope:   "global",
 		Key:     "deploy-verification-long",
 		Kind:    "preference",
-		Tier:    "searchable",
 		Summary: "Verify rollout health before closing deployment PRs.",
 		Body:    longBody,
 		Source:  "fleet",
@@ -245,7 +240,6 @@ func TestProactiveMemoryFailureSafetyNoHitsAndBudget(t *testing.T) {
 			Scope:   "repo:fleet",
 			Key:     fmt.Sprintf("deploy-extra-%d", i),
 			Kind:    "project",
-			Tier:    "searchable",
 			Summary: fmt.Sprintf("Extra deployment note %d with rollout guidance", i),
 			Body:    fmt.Sprintf("Extra deployment body %d: %s", i, strings.Repeat("check rollout metrics ", 12)),
 			Source:  "fleet",
