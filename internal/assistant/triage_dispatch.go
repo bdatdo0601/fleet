@@ -704,6 +704,7 @@ func (e *Engine) executeEscalateTopicCard(
 		"source":             origSource,
 		"trigger_actor":      cmp.Or(dec.ActorType, ActorTypeSystem),
 		"prompt":             promptBody,
+		"title":              cmp.Or(dec.Headline, pkt.Title, top.Title),
 		"topic_title":        top.Title,
 		"topic_summary":      cmp.Or(dec.Summary, pkt.Summary, pkt.Title),
 		"proactive_decision": "escalate",
@@ -731,44 +732,7 @@ func (e *Engine) executeEscalateTopicCard(
 	}
 
 	target := e.findBriefingTargetForCard(*card)
-	var brief BriefingItem
-	if target != nil {
-		brief, _ = e.store.UpdateBriefingFromTriage(target.ID, BriefingUpdatePatch{
-			ChannelID:      ch.ID,
-			Urgency:        "action",
-			State:          BriefingStateInvestigating,
-			PriorityScore:  max(dec.PriorityScore, 80),
-			PriorityReason: dec.PriorityReason,
-			Headline:       cmp.Or(dec.Headline, pkt.Title),
-			Summary:        cmp.Or(dec.Summary, pkt.Summary),
-			LiveStatus:     cmp.Or(dec.LiveStatus, "Investigating in topic"),
-			Bindings:       pkt.Bindings,
-			ExternalLinks:  pkt.ExternalLinks,
-		}, pkt.ID, BriefingDigestRoleUpdated)
-	} else {
-		brief, _ = e.store.CreateBriefingItem(BriefingItem{
-			ChannelID:       ch.ID,
-			TraceKey:        pkt.TraceKey,
-			Category:        pkt.Category,
-			Subject:         pkt.Subject,
-			Severity:        pkt.Severity,
-			Trusted:         pkt.Trusted,
-			GroupKey:        cmp.Or(dec.GroupKey, "topic:"+top.ID),
-			GroupLabel:      cmp.Or(dec.GroupLabel, derivePacketGroupLabel(pkt)),
-			State:           BriefingStateInvestigating,
-			Urgency:         "action",
-			PriorityScore:   max(dec.PriorityScore, 80),
-			PriorityReason:  dec.PriorityReason,
-			Headline:        cmp.Or(dec.Headline, pkt.Title),
-			Summary:         cmp.Or(dec.Summary, pkt.Summary),
-			LiveStatus:      cmp.Or(dec.LiveStatus, "Investigating in topic"),
-			ExternalLinks:   pkt.ExternalLinks,
-			Bindings:        pkt.Bindings,
-			UntrustedEvents: pkt.EffectiveUntrustedEvents(),
-			CreatedAt:       nowISO,
-			UpdatedAt:       nowISO,
-		}, pkt.ID, BriefingDigestRoleCreated)
-	}
+	brief := e.upsertEscalationBriefing(target, ch, top, pkt, dec, nowISO)
 	if brief.ID != "" {
 		_ = e.store.LinkBriefingTopic(brief.ID, top.ID)
 		role := BriefingDigestRoleCreated
@@ -789,6 +753,47 @@ func (e *Engine) executeEscalateTopicCard(
 	e.publishEvent(StreamEvent{Type: "event_routed", ChannelID: ch.ID, TopicID: top.ID, Data: map[string]any{"digest_id": pkt.ID, "briefing_id": brief.ID}})
 	e.notify()
 	e.stageBriefingDelivery(cfg, tCfg, ch.ID, brief, pkt.ID, dec, notifyByChannel, now)
+}
+
+func (e *Engine) upsertEscalationBriefing(target *BriefingItem, ch Channel, top Topic, pkt DigestPacket, dec triageDecisionItem, nowISO string) BriefingItem {
+	if target != nil {
+		brief, _ := e.store.UpdateBriefingFromTriage(target.ID, BriefingUpdatePatch{
+			ChannelID:      ch.ID,
+			Urgency:        "action",
+			State:          BriefingStateInvestigating,
+			PriorityScore:  max(dec.PriorityScore, 80),
+			PriorityReason: dec.PriorityReason,
+			Headline:       cmp.Or(dec.Headline, pkt.Title),
+			Summary:        cmp.Or(dec.Summary, pkt.Summary),
+			LiveStatus:     cmp.Or(dec.LiveStatus, "Investigating in topic"),
+			Bindings:       pkt.Bindings,
+			ExternalLinks:  pkt.ExternalLinks,
+		}, pkt.ID, BriefingDigestRoleUpdated)
+		return brief
+	}
+	brief, _ := e.store.CreateBriefingItem(BriefingItem{
+		ChannelID:       ch.ID,
+		TraceKey:        pkt.TraceKey,
+		Category:        pkt.Category,
+		Subject:         pkt.Subject,
+		Severity:        pkt.Severity,
+		Trusted:         pkt.Trusted,
+		GroupKey:        cmp.Or(dec.GroupKey, "topic:"+top.ID),
+		GroupLabel:      cmp.Or(dec.GroupLabel, derivePacketGroupLabel(pkt)),
+		State:           BriefingStateInvestigating,
+		Urgency:         "action",
+		PriorityScore:   max(dec.PriorityScore, 80),
+		PriorityReason:  dec.PriorityReason,
+		Headline:        cmp.Or(dec.Headline, pkt.Title),
+		Summary:         cmp.Or(dec.Summary, pkt.Summary),
+		LiveStatus:      cmp.Or(dec.LiveStatus, "Investigating in topic"),
+		ExternalLinks:   pkt.ExternalLinks,
+		Bindings:        pkt.Bindings,
+		UntrustedEvents: pkt.EffectiveUntrustedEvents(),
+		CreatedAt:       nowISO,
+		UpdatedAt:       nowISO,
+	}, pkt.ID, BriefingDigestRoleCreated)
+	return brief
 }
 
 func (e *Engine) stageBriefingDelivery(

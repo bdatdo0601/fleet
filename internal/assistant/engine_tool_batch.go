@@ -30,7 +30,7 @@ func (e *Engine) executeSingleToolCall(
 	tc ToolCall,
 	tctx *toolExecContext,
 ) toolBatchOutcome {
-	activeKey := runKey(channelID, topicID)
+	activeKey := tctx.activeRunKey(channelID, topicID)
 	startedAt := time.Now()
 	startedISO := formatTimerUTC(startedAt)
 	callID := effectiveToolCallID(roundNum, idx, tc.ID)
@@ -52,27 +52,29 @@ func (e *Engine) executeSingleToolCall(
 			StartedAt:   startedISO,
 		})
 	})
-	runID := e.activeRunID(activeKey, 0)
-	e.publishEvent(StreamEvent{
-		Type:      "run.tool",
-		RunID:     runID,
-		ChannelID: channelID,
-		TopicID:   topicID,
-		Data: map[string]any{
-			"state":            "start",
-			"call_id":          callID,
-			"name":             tc.Function.Name,
-			"summary":          summary,
-			"args_preview":     argsPreview,
-			"model":            model,
-			"round":            roundNum,
-			"max_rounds":       e.effectiveMaxToolRounds(),
-			"tool_calls":       toolCount,
-			"inner_tool_calls": innerCount,
-			"batch_size":       batchSize,
-			"started_at":       startedISO,
-		},
-	})
+	runID := e.activeRunID(activeKey, tctx.eventID())
+	if !tctx.isSilentVisibility() {
+		e.publishEvent(StreamEvent{
+			Type:      "run.tool",
+			RunID:     runID,
+			ChannelID: channelID,
+			TopicID:   topicID,
+			Data: map[string]any{
+				"state":            "start",
+				"call_id":          callID,
+				"name":             tc.Function.Name,
+				"summary":          summary,
+				"args_preview":     argsPreview,
+				"model":            model,
+				"round":            roundNum,
+				"max_rounds":       e.effectiveMaxToolRounds(),
+				"tool_calls":       toolCount,
+				"inner_tool_calls": innerCount,
+				"batch_size":       batchSize,
+				"started_at":       startedISO,
+			},
+		})
+	}
 	var localWidgets []WidgetPayload
 	var localMedia []ContentPart
 	var localSteps []ToolStep
@@ -109,7 +111,7 @@ func (e *Engine) executeSingleToolCall(
 	if reasErr, isReassign := errors.AsType[*topicReassignedError](execErr); isReassign {
 		durMs := time.Since(startedAt).Milliseconds()
 		step, errPreview := buildCompletedToolStep(callID, tc, roundNum, summary, argsPreview, reasErr.Error(), durMs, nil)
-		e.finishToolRunMetrics(activeKey, channelID, topicID, callID, tc.Function.Name, summary, argsPreview, step, errPreview, roundNum, toolCount)
+		e.finishToolRunMetrics(activeKey, channelID, topicID, callID, tc.Function.Name, summary, argsPreview, step, errPreview, roundNum, toolCount, tctx)
 		return toolBatchOutcome{
 			outStr:  reasErr.Error(),
 			execErr: reasErr,
@@ -125,7 +127,7 @@ func (e *Engine) executeSingleToolCall(
 	if step.Status != "approval" && ctx.Err() == nil {
 		formattedOut = e.persistToolStepOutcome(channelID, topicID, roundNum, idx, callID, tc, step, outStr, execErr, localWidgets, &localMedia, tctx)
 	}
-	e.finishToolRunMetrics(activeKey, channelID, topicID, callID, tc.Function.Name, summary, argsPreview, step, errPreview, roundNum, toolCount)
+	e.finishToolRunMetrics(activeKey, channelID, topicID, callID, tc.Function.Name, summary, argsPreview, step, errPreview, roundNum, toolCount, tctx)
 	return toolBatchOutcome{
 		outStr:        outStr,
 		formattedOut:  formattedOut,
@@ -242,12 +244,16 @@ func (e *Engine) finishToolRunMetrics(
 	step ToolStep,
 	errPreview string,
 	roundNum, toolCount int,
+	tctx *toolExecContext,
 ) {
 	runTools, innerCount := e.completeActiveToolRun(activeKey, callID, step)
+	if tctx.isSilentVisibility() {
+		return
+	}
 	if runTools > 0 {
 		toolCount = runTools
 	}
-	runID := e.activeRunID(activeKey, 0)
+	runID := e.activeRunID(activeKey, tctx.eventID())
 	e.publishEvent(StreamEvent{
 		Type:      "run.tool",
 		RunID:     runID,

@@ -20,7 +20,7 @@ func (b *codeToolBridge) codeApprovalTimeout() time.Duration {
 }
 
 func (b *codeToolBridge) emitApprovalPrompt(ctx context.Context, apr Approval, _ time.Duration) {
-	activeKey := runKey(b.tctx.ChannelID, b.tctx.TopicID)
+	activeKey := b.tctx.activeRunKey(b.tctx.ChannelID, b.tctx.TopicID)
 	b.eng.updateActiveRun(activeKey, func(r *ActiveRun) {
 		r.Phase = "approval"
 		r.ToolName = apr.ToolName
@@ -31,7 +31,7 @@ func (b *codeToolBridge) emitApprovalPrompt(ctx context.Context, apr Approval, _
 	snap, ok := b.eng.activeRunSnapshot(activeKey)
 	if !ok {
 		snap = ActiveRun{
-			RunID:      activeKey,
+			RunID:      cmp.Or(runIDOfEvent(b.tctx.eventID()), activeKey),
 			ChannelID:  b.tctx.ChannelID,
 			TopicID:    b.tctx.TopicID,
 			Phase:      "approval",
@@ -41,7 +41,7 @@ func (b *codeToolBridge) emitApprovalPrompt(ctx context.Context, apr Approval, _
 	}
 	b.eng.publishEvent(StreamEvent{
 		Type:      "run.updated",
-		RunID:     cmp.Or(snap.RunID, activeKey),
+		RunID:     cmp.Or(snap.RunID, runIDOfEvent(b.tctx.eventID()), activeKey),
 		ChannelID: b.tctx.ChannelID,
 		TopicID:   b.tctx.TopicID,
 		Data:      snap,
@@ -57,7 +57,7 @@ func (b *codeToolBridge) emitApprovalPrompt(ctx context.Context, apr Approval, _
 }
 
 func (b *codeToolBridge) restoreActiveRunAfterApproval() {
-	activeKey := runKey(b.tctx.ChannelID, b.tctx.TopicID)
+	activeKey := b.tctx.activeRunKey(b.tctx.ChannelID, b.tctx.TopicID)
 	b.eng.updateActiveRun(activeKey, func(r *ActiveRun) {
 		r.ApprovalID = ""
 		if len(r.ActiveTools) > 0 {
@@ -71,7 +71,7 @@ func (b *codeToolBridge) restoreActiveRunAfterApproval() {
 	snap, ok := b.eng.activeRunSnapshot(activeKey)
 	if !ok {
 		snap = ActiveRun{
-			RunID:     activeKey,
+			RunID:     cmp.Or(runIDOfEvent(b.tctx.eventID()), activeKey),
 			ChannelID: b.tctx.ChannelID,
 			TopicID:   b.tctx.TopicID,
 			Phase:     "thinking",
@@ -79,7 +79,7 @@ func (b *codeToolBridge) restoreActiveRunAfterApproval() {
 	}
 	b.eng.publishEvent(StreamEvent{
 		Type:      "run.updated",
-		RunID:     cmp.Or(snap.RunID, activeKey),
+		RunID:     cmp.Or(snap.RunID, runIDOfEvent(b.tctx.eventID()), activeKey),
 		ChannelID: b.tctx.ChannelID,
 		TopicID:   b.tctx.TopicID,
 		Data:      snap,
