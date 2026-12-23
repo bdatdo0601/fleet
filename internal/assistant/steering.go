@@ -259,7 +259,7 @@ func (e *Engine) drainTopicSteerMessages(ctx context.Context, ts *turnExecState,
 		claimedSet[id] = true
 	}
 	if strings.TrimSpace(priorAssistantText) != "" {
-		ts.notes = e.recordTurnRoundBoundary(ts.ch.ID, topicID, ts.activeKey, ts.opts.EventID, roundNum, priorAssistantText, ts.notes)
+		ts.notes = e.recordTurnRoundBoundary(ts.ch.ID, topicID, ts.activeKey, ts.opts.EventID, roundNum, priorAssistantText, ts.notes, ts.opts.Visibility == WorkerVisibilitySilent)
 		ts.msgs = append(ts.msgs, ChatMessage{Role: "assistant", Content: priorAssistantText})
 	}
 	steeredCnt, lastPreview, msgIDs := e.applyCommittedSteerItems(ts, topicID, items, claimedSet)

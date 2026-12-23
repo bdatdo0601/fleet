@@ -17,6 +17,7 @@ import {
   cancelFrame,
   createEmptyStreamEntry,
   decodeSSEPayload,
+  isSilentRunVisibility,
   resolveActiveRunKey,
   snapshotEntry,
   streamKeyOf,
@@ -33,6 +34,7 @@ import type {
 export {
   classifyStreamStatusDot,
   formatActivityHeadline,
+  formatStreamTriggerInfo,
   isPureRoutingRun,
   shortModelName,
 } from './streamHeadline';
@@ -89,6 +91,7 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
   const callApi = injectedApi ?? defaultApi;
   const activeStreams = new Map<string, StreamEntry>();
   const endedRunIDs = new Set<string>();
+  const silentRunIDs = new Set<string>();
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
 
   const state: StreamRuntimeState = {
@@ -226,26 +229,29 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
     }
   };
 
-  const markRunEnded = (runKey: string) => {
-    if (!runKey) {
+  const addBoundedID = (set: Set<string>, id: string) => {
+    if (!id) {
       return;
     }
 
-    endedRunIDs.add(runKey);
+    set.add(id);
 
-    if (endedRunIDs.size > 200) {
-      const oldest = endedRunIDs.values().next().value;
+    if (set.size > 200) {
+      const oldest = set.values().next().value;
 
       if (oldest !== undefined) {
-        endedRunIDs.delete(oldest);
+        set.delete(oldest);
       }
     }
   };
 
+  const markRunEnded = (runKey: string) => addBoundedID(endedRunIDs, runKey);
+  const markRunSilent = (runKey: string) => addBoundedID(silentRunIDs, runKey);
+
   const syncOneRun = (r: ActiveRunState, snapshotSeq: number, seen: Set<string>) => {
     const k = resolveActiveRunKey(r);
 
-    if (!k || endedRunIDs.has(k)) {
+    if (!k || endedRunIDs.has(k) || isSilentRunVisibility(r.visibility)) {
       return;
     }
 
@@ -359,9 +365,11 @@ export function createChatStreamController(deps: ChatStreamControllerDeps) {
     state,
     activeStreams,
     endedRunIDs,
+    silentRunIDs,
     clearRevealTimer: (key) => clearTimer(`r:${key}`),
     scheduleGapResync: () => setTimer('d:gap', 150, () => void loadChannelData()),
     markRunEnded,
+    markRunSilent,
     setStatus,
     emitStreams,
     ensureStreamEntry,

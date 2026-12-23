@@ -88,7 +88,7 @@ func (e *Engine) streamTurnRound(
 	roundNum int,
 	msgs []ChatMessage,
 	tools []ToolSpec,
-	canBeSilent bool,
+	canBeSilent, silentVisibility bool,
 ) (ChatTurnResult, error) {
 	runID := e.activeRunID(activeKey, eventID)
 	e.updateActiveRun(activeKey, func(r *ActiveRun) {
@@ -121,17 +121,19 @@ func (e *Engine) streamTurnRound(
 			}
 		})
 		streamed = true
-		e.publishEvent(StreamEvent{
-			Type:      "run.delta",
-			RunID:     runID,
-			ChannelID: chID,
-			TopicID:   topicID,
-			Data: map[string]any{
-				"kind":  "text",
-				"delta": delta,
-				"round": roundNum,
-			},
-		})
+		if !silentVisibility {
+			e.publishEvent(StreamEvent{
+				Type:      "run.delta",
+				RunID:     runID,
+				ChannelID: chID,
+				TopicID:   topicID,
+				Data: map[string]any{
+					"kind":  "text",
+					"delta": delta,
+					"round": roundNum,
+				},
+			})
+		}
 	}
 	onReasoning := func(rDelta string) {
 		if rDelta == "" {
@@ -140,17 +142,19 @@ func (e *Engine) streamTurnRound(
 		e.updateActiveRun(activeKey, func(r *ActiveRun) {
 			r.Reasoning = appendBoundedText(r.Reasoning, rDelta, maxReasoningStoredBytes)
 		})
-		e.publishEvent(StreamEvent{
-			Type:      "run.delta",
-			RunID:     runID,
-			ChannelID: chID,
-			TopicID:   topicID,
-			Data: map[string]any{
-				"kind":  "reasoning",
-				"delta": rDelta,
-				"round": roundNum,
-			},
-		})
+		if !silentVisibility {
+			e.publishEvent(StreamEvent{
+				Type:      "run.delta",
+				RunID:     runID,
+				ChannelID: chID,
+				TopicID:   topicID,
+				Data: map[string]any{
+					"kind":  "reasoning",
+					"delta": rDelta,
+					"round": roundNum,
+				},
+			})
+		}
 	}
 	return e.llm.StreamChat(ctx, cfg, model, msgs, tools, onDelta, onReasoning)
 }
@@ -230,9 +234,36 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		}
 	}
 
-	tctx := &toolExecContext{
+	tctx := newTurnToolExecContext(ch, source, activeKey, disableHostTools, cfg, route, opts, ts)
+	if ts.run != nil {
+		tctx.RunID = ts.run.ID
+		e.linkDiscoveryRunID(opts.InboxPayload, ts.run.ID)
+	}
+
+	paused, err := e.restoreDurableRunState(ctx, ts, tctx, existingSteps, crashRequeued, directCrashResume)
+	if err != nil || paused {
+		return err
+	}
+
+	e.publishThinkingRunStart(ch, ts)
+
+	return e.runTurnRoundsLoop(ctx, ts, tctx)
+}
+
+func newTurnToolExecContext(
+	ch Channel,
+	source, activeKey string,
+	disableHostTools bool,
+	cfg Config,
+	route turnRoute,
+	opts turnOptions,
+	ts *turnExecState,
+) *toolExecContext {
+	return &toolExecContext{
 		ChannelID:          ch.ID,
 		TopicID:            opts.TopicID,
+		ActiveKey:          activeKey,
+		EventID:            opts.EventID,
 		Source:             source,
 		TriggerSource:      opts.TriggerSource,
 		TriggerActor:       opts.TriggerActor,
@@ -262,19 +293,6 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		CommittedDigestIDs: ts.committedDigestIDs,
 		CommittedMu:        &ts.committedMu,
 	}
-	if ts.run != nil {
-		tctx.RunID = ts.run.ID
-		e.linkDiscoveryRunID(opts.InboxPayload, ts.run.ID)
-	}
-
-	paused, err := e.restoreDurableRunState(ctx, ts, tctx, existingSteps, crashRequeued, directCrashResume)
-	if err != nil || paused {
-		return err
-	}
-
-	e.publishThinkingRunStart(ch, ts)
-
-	return e.runTurnRoundsLoop(ctx, ts, tctx)
 }
 
 func (e *Engine) applyTurnCompactionAndHandoff(ctx context.Context, cfg Config, ch Channel, source, userText string, opts turnOptions, tail []Message, model string, msgs []ChatMessage, tools []ToolSpec) []ChatMessage {
@@ -316,6 +334,9 @@ func (e *Engine) publishThinkingRunStart(ch Channel, ts *turnExecState) {
 		r.ActiveTools = nil
 		r.ApprovalID = ""
 	})
+	if ts.opts.Visibility == WorkerVisibilitySilent {
+		return
+	}
 	runSnap, ok := e.activeRunSnapshot(ts.activeKey)
 	if !ok {
 		runSnap = ActiveRun{
@@ -324,6 +345,10 @@ func (e *Engine) publishThinkingRunStart(ch Channel, ts *turnExecState) {
 			ChannelID:      ch.ID,
 			TopicID:        ts.opts.TopicID,
 			Model:          ts.model,
+			Source:         ts.source,
+			TriggerSource:  ts.opts.TriggerSource,
+			Lane:           ts.opts.Lane,
+			Visibility:     ts.opts.Visibility,
 			TriggerPreview: truncateText(strings.Join(strings.Fields(ts.opts.TriggerUserText), " "), 90),
 			Phase:          "thinking",
 			GrantTurn:      grantTurn,
@@ -426,7 +451,7 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 		}
 		estTokens := estimatePromptTokens(ts.msgs, ts.tools)
 		roundCtx := telemetry.WithInferenceMeta(ctx, turnInferenceMeta(ts.source, ts.opts.TriggerSource, ts.ch.ID, ts.opts.TopicID, roundNum))
-		turn, err := e.streamTurnRound(roundCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, ts.opts.EventID, roundNum, ts.msgs, ts.tools, canBeSilent)
+		turn, err := e.streamTurnRound(roundCtx, ts.cfg, ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.model, ts.opts.EventID, roundNum, ts.msgs, ts.tools, canBeSilent, ts.opts.Visibility == WorkerVisibilitySilent)
 		if err != nil {
 			return err
 		}
@@ -454,7 +479,7 @@ func (e *Engine) runTurnRoundsLoop(ctx context.Context, ts *turnExecState, tctx 
 			return err
 		}
 		tctx.TurnFinishReason = turn.FinishReason
-		ts.notes = e.recordTurnRoundBoundary(ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.opts.EventID, roundNum, turn.Content, ts.notes)
+		ts.notes = e.recordTurnRoundBoundary(ts.ch.ID, ts.opts.TopicID, ts.activeKey, ts.opts.EventID, roundNum, turn.Content, ts.notes, ts.opts.Visibility == WorkerVisibilitySilent)
 		ts.lastUIToolRoundText = nextUIToolRoundText(turn, ts.lastUIToolRoundText)
 		e.checkpointRoundIntents(ts.run, roundNum, ts.model, ts.opts.TopicID, turn, ts.totalUsage, ts.notes, ts.reasoning.String(), ts.widgets, ts.lastUIToolRoundText, ts.topicResolved)
 		ts.msgs = append(ts.msgs, ChatMessage{Role: "assistant", Content: turn.Content, ToolCalls: sanitizeToolCallsForHistory(turn.ToolCalls, roundNum)})
@@ -524,6 +549,7 @@ func (e *Engine) applyReboundTopic(ts *turnExecState, tctx *toolExecContext) {
 	ts.reboundTopic = nil
 	ts.opts.TopicID = rb.ID
 	ts.activeKey = runKey(rb.ChannelID, rb.ID)
+	tctx.ActiveKey = ts.activeKey
 	tctx.TopicID = rb.ID
 	tctx.ChannelID = rb.ChannelID
 	if newCh, chErr := e.store.GetChannel(rb.ChannelID); chErr == nil && newCh != nil {

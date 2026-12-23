@@ -9,6 +9,7 @@
   import type { createChatScrollFollow } from '../../lib/chat/scrollFollow';
   import {
     formatActivityHeadline,
+    formatStreamTriggerInfo,
     messageDOMKey,
     type StreamEntrySnapshot,
     shortModelName,
@@ -18,6 +19,7 @@
   import { isNumber, type JsonObject, type JsonValue } from '../../lib/decode';
   import type { ChatMessage, ChatTopic } from '../../lib/types';
   import { ALERT_DANGER_CLS } from '../../lib/uiClasses';
+  import Badge from '../Badge.svelte';
   import SvgIcon from '../SvgIcon.svelte';
   import EmptyState from '../ui/EmptyState.svelte';
   import ChatApprovalCard from './ChatApprovalCard.svelte';
@@ -261,6 +263,8 @@
       <div class={visibleStreams.length === 0 ? 'hidden' : LIST_COL_CLS}>
         {#each visibleStreams as st (st.key)}
           {@const top = st.run.topic_id ? topicByID.get(st.run.topic_id) : null}
+          {@const pillTitle = top ? top.title || top.slug : st.run.topic_title || ''}
+          {@const triggerInfo = formatStreamTriggerInfo(st.run)}
           {@const tone = st.run.topic_id ? resolveTopicTone(st.run.topic_id) : -1}
           {@const hasTimeline = Boolean(st.run.steps?.length || st.run.active_tools?.length || st.reasoning || st.notes.length)}
           <div class={STREAM_BUBBLE_CLS} data-topic-tone={tone >= 0 ? String(tone) : undefined}>
@@ -268,10 +272,10 @@
               <span class={MODEL_CHIP_CLS}>
                 {st.run.model ? shortModelName(st.run.model) : 'Assistant'}
               </span>
-              {#if top}
+              {#if pillTitle}
                 <span class={TOPIC_PILL_BASE_CLS} data-topic-tone={tone >= 0 ? String(tone) : undefined}>
-                  <span class={topicDotClass(top.attention_state)}></span>
-                  <span class="block flex-[0_1_auto] min-w-0 truncate">{top.title || top.slug}</span>
+                  <span class={topicDotClass(top?.attention_state)}></span>
+                  <span class="block flex-[0_1_auto] min-w-0 truncate">{pillTitle}</span>
                 </span>
               {/if}
               <span class="text-xs text-text-soft">{formatActivityHeadline(st.run, 0)}</span>
@@ -284,6 +288,17 @@
                 {st.run.stopping ? 'Stopping…' : 'Stop'}
               </button>
             </div>
+            {#if triggerInfo}
+              <div
+                data-stream-trigger
+                class="flex flex-wrap items-center gap-1.5 mb-2 text-xs text-text-muted min-w-0"
+              >
+                <Badge text={triggerInfo.label} variant="neutral" />
+                {#if triggerInfo.preview}
+                  <span class="min-w-0 truncate">{triggerInfo.preview}</span>
+                {/if}
+              </div>
+            {/if}
             {#if hasTimeline}
               <ChatWorkTimeline
                 steps={st.run.steps || []}
