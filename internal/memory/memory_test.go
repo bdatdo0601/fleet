@@ -46,9 +46,22 @@ func TestV3CutoverMigrationFromLegacyV2(t *testing.T) {
 		CREATE TABLE memory_proposals (id INTEGER PRIMARY KEY, status TEXT);
 		CREATE TABLE curation_jobs (id INTEGER PRIMARY KEY, memory_id INTEGER);
 		CREATE TABLE memory_revisions (
-			id INTEGER PRIMARY KEY, memory_id INTEGER, scope TEXT, key TEXT, revision INTEGER,
-			kind TEXT, tier TEXT, status TEXT, summary TEXT, body TEXT, source TEXT,
-			device TEXT, harness TEXT, session_id TEXT, reason TEXT, created_at TEXT
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			memory_id INTEGER NOT NULL,
+			scope TEXT NOT NULL,
+			key TEXT NOT NULL,
+			revision INTEGER NOT NULL,
+			kind TEXT NOT NULL,
+			tier TEXT NOT NULL,
+			status TEXT NOT NULL,
+			summary TEXT NOT NULL,
+			body TEXT NOT NULL,
+			source TEXT NOT NULL,
+			device TEXT NOT NULL,
+			harness TEXT NOT NULL,
+			session_id TEXT NOT NULL,
+			reason TEXT NOT NULL,
+			created_at TEXT NOT NULL
 		);
 		CREATE TABLE memory_evidence (
 			id INTEGER PRIMARY KEY, memory_id INTEGER, revision INTEGER, source_kind TEXT,
@@ -57,6 +70,8 @@ func TestV3CutoverMigrationFromLegacyV2(t *testing.T) {
 		);
 		INSERT INTO memories (scope, key, kind, tier, status, summary, body, source, locked, created_at, updated_at)
 		VALUES ('global', 'use-go', 'feedback', 'always', 'active', 'Use Go', 'Always use Go', 'human', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+		INSERT INTO memory_revisions (memory_id, scope, key, revision, kind, tier, status, summary, body, source, device, harness, session_id, reason, created_at)
+		VALUES (1, 'global', 'use-go', 1, 'feedback', 'always', 'active', 'Use Go', 'Always use Go', 'human', 'laptop', 'cli', '', 'created', '2026-01-01T00:00:00Z');
 		INSERT INTO memories (scope, key, kind, tier, status, summary, body, source, superseded_by, created_at, updated_at)
 		VALUES ('repo:fleet', 'old-db', 'reference', 'searchable', 'superseded', 'Old DB', 'Old approach', 'fleet', 'new-db', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
 		INSERT INTO memories (scope, key, kind, tier, status, summary, body, source, created_at, updated_at)
@@ -105,6 +120,132 @@ func TestV3CutoverMigrationFromLegacyV2(t *testing.T) {
 		if err != nil || exists {
 			t.Fatalf("expected legacy table %q dropped, exists=%v err=%v", tbl, exists, err)
 		}
+	}
+
+	// Verify writes succeed on migrated DB and historical revision backfilled pinned=true.
+	upRes, err := st.Upsert(UpsertParams{
+		Scope:   "assistant",
+		Key:     "post-cutover-note",
+		Kind:    "project",
+		Summary: "Assistant memory write",
+		Body:    "Memory writes must succeed after v3 migration.",
+		Source:  "fleet",
+		Device:  "lighthouse",
+		Harness: "assistant",
+	})
+	if err != nil {
+		t.Fatalf("Upsert after v3 migration: %v", err)
+	}
+	if upRes.Action != "created" || upRes.Item.Revision != 1 {
+		t.Fatalf("unexpected upsert result after migration: %+v", upRes)
+	}
+	histDet, err := st.Get("global", "use-go", true)
+	if err != nil {
+		t.Fatalf("Get use-go history: %v", err)
+	}
+	if len(histDet.History) != 1 || !histDet.History[0].Pinned {
+		t.Fatalf("expected legacy revision with pinned=true, got %+v", histDet.History)
+	}
+}
+
+func TestV3MigrationDropsStaleMemoryRevisionsTierColumn(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "memory.db")
+
+	// Simulate a DB already migrated to schema_version=3 before the tier drop fix:
+	// memory_nodes exists and memories was dropped, but memory_revisions still has
+	// the legacy NOT NULL tier column alongside pinned.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rawDB.Exec(`
+		CREATE TABLE memory_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		INSERT INTO memory_meta(key, value) VALUES ('schema_version', '3');
+		CREATE TABLE memory_revisions (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			memory_id INTEGER NOT NULL,
+			scope TEXT NOT NULL,
+			key TEXT NOT NULL,
+			revision INTEGER NOT NULL,
+			kind TEXT NOT NULL,
+			tier TEXT NOT NULL,
+			status TEXT NOT NULL,
+			pinned INTEGER NOT NULL DEFAULT 0,
+			summary TEXT NOT NULL,
+			body TEXT NOT NULL,
+			source TEXT NOT NULL,
+			device TEXT NOT NULL,
+			harness TEXT NOT NULL,
+			session_id TEXT NOT NULL,
+			reason TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		);
+		INSERT INTO memory_revisions (memory_id, scope, key, revision, kind, tier, status, pinned, summary, body, source, device, harness, session_id, reason, created_at)
+		VALUES (1, 'global', 'legacy-note', 1, 'project', 'searchable', 'active', 0, 'Legacy', 'Legacy body', 'fleet', 'lighthouse', 'assistant', '', 'created', '2026-01-01T00:00:00Z');
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open post-v3 DB with stale tier column: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	res, err := st.Upsert(UpsertParams{
+		Scope:   "assistant",
+		Key:     "save-memory-note",
+		Kind:    "preference",
+		Summary: "Save memory note",
+		Body:    "Verify end-to-end save succeeds without memory_revisions.tier NOT NULL error.",
+		Source:  "fleet",
+		Device:  "lighthouse",
+		Harness: "assistant",
+	})
+	if err != nil {
+		t.Fatalf("Upsert failed after reopening post-v3 DB: %v", err)
+	}
+	if res.Action != "created" {
+		t.Fatalf("expected created action, got %+v", res)
+	}
+	det, err := st.Get("assistant", "save-memory-note", true)
+	if err != nil {
+		t.Fatalf("Get saved note: %v", err)
+	}
+	if len(det.History) != 1 || det.History[0].Key != "save-memory-note" {
+		t.Fatalf("expected 1 revision in history, got %+v", det.History)
+	}
+
+	// Verify update, reopen idempotency, and revert all succeed.
+	if _, err := st.Upsert(UpsertParams{
+		Scope:   "assistant",
+		Key:     "save-memory-note",
+		Kind:    "preference",
+		Summary: "Save memory note v2",
+		Body:    "Updated note body.",
+		Source:  "fleet",
+		Device:  "lighthouse",
+		Harness: "assistant",
+	}); err != nil {
+		t.Fatalf("second Upsert failed: %v", err)
+	}
+	if _, err := st.Revert("assistant", "save-memory-note", 1, "lighthouse"); err != nil {
+		t.Fatalf("Revert failed: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("idempotent reopen failed: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	hasTier, err := sqliteColumnExists(reopened.db, "memory_revisions", "tier")
+	if err != nil || hasTier {
+		t.Fatalf("expected memory_revisions.tier dropped, hasTier=%v err=%v", hasTier, err)
 	}
 }
 
