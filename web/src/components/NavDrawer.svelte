@@ -100,7 +100,7 @@
         <img src="/assets/favicon.svg" alt="" class="size-[22px] rounded-[5px]" />
         <span class="fn-brand">fleet</span>
       </a>
-      <HardReloadButton className="btn btn-ghost size-10 shrink-0 p-0" />
+      <HardReloadButton className="btn btn-ghost size-[40px] shrink-0 p-0" />
       <button
         bind:this={closeBtnEl}
         id="drawer-close"

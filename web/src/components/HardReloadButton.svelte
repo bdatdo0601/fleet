@@ -11,7 +11,7 @@
 
 <button
   type="button"
-  class={className}
+  class={`${className} pointer-coarse:min-h-[40px]`}
   aria-label="Hard reload"
   title="Hard reload"
   onclick={() => window.location.reload()}
