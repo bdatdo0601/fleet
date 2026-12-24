@@ -97,7 +97,46 @@ func (e *Engine) releaseTopicLifecycleSlot() {
 	e.archiveMu.Unlock()
 }
 
-func (e *Engine) isTopicBlockedForArchive(t Topic) bool {
+func isTopicDeferredAt(t Topic, nowUTC time.Time) bool {
+	return t.DeferredUntil != "" && t.DeferredUntil > formatTimerUTC(nowUTC)
+}
+
+func (e *Engine) loadAgentStatesIfNeeded(topics []Topic) (map[string]string, bool) {
+	if e == nil || e.deps == nil {
+		return nil, false
+	}
+	for _, t := range topics {
+		if len(t.ActiveSessions) > 0 {
+			return e.lookupOpsAgentStates()
+		}
+	}
+	return nil, false
+}
+
+func (e *Engine) topicHasLiveOwnedSession(t Topic, agentStates map[string]string, statesLoaded bool) bool {
+	if e != nil && e.store != nil {
+		if owners, err := e.store.ListSessionsOwnedBy(SessionOwnerKindTopic, t.ID); err == nil {
+			for _, o := range owners {
+				if o.ExplicitWatch {
+					return true
+				}
+				if statesLoaded && isLiveOrWatchedSessionState(agentStates[strings.ToLower(strings.TrimSpace(o.SessionID))]) {
+					return true
+				}
+			}
+		}
+	}
+	if statesLoaded {
+		for _, sid := range t.ActiveSessions {
+			if isLiveOrWatchedSessionState(agentStates[strings.ToLower(strings.TrimSpace(sid))]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (e *Engine) hasCommonLifecycleBlocker(t Topic, nowUTC time.Time, agentStates map[string]string, statesLoaded bool) bool {
 	if e.ActiveRunForTopic(t.ChannelID, t.ID) != nil {
 		return true
 	}
@@ -110,19 +149,13 @@ func (e *Engine) isTopicBlockedForArchive(t Topic) bool {
 	if timers := e.store.ActiveTimersByTopic(t.ChannelID); timers[t.ID] > 0 {
 		return true
 	}
-	if t.DeferredUntil != "" && t.DeferredUntil > formatTimerUTC(e.nowUTC()) {
+	if isTopicDeferredAt(t, nowUTC) {
 		return true
 	}
-	if t.NeedsUser {
-		maxBlock := staleNeedsUserDecayHours * time.Hour
-		if e.hasConversationBinding(t.ID) {
-			maxBlock = 12 * time.Hour
-		}
-		if ts, ok := parseMessageTime(t.UpdatedAt); ok && time.Since(ts) < maxBlock {
-			return true
-		}
+	if e.topicHasActiveWatch(t) {
+		return true
 	}
-	return e.topicHasActiveWatch(t)
+	return e.topicHasLiveOwnedSession(t, agentStates, statesLoaded)
 }
 
 func (e *Engine) topicHasActiveWatch(t Topic) bool {
@@ -142,7 +175,7 @@ func (e *Engine) topicHasActiveWatch(t Topic) bool {
 }
 
 func (e *Engine) scheduleArchiveRetry(t Topic, nowUTC time.Time, delay time.Duration, bumpCount bool) {
-	nextAt := nowUTC.Add(delay).Format(time.RFC3339)
+	nextAt := formatTimerUTC(nowUTC.Add(delay))
 	cnt := t.ArchiveCheckCount
 	if bumpCount {
 		cnt++
@@ -228,14 +261,17 @@ func (e *Engine) runTopicLifecyclePass(ctx context.Context, cfg Config, now time
 }
 
 func (e *Engine) pruneEmptyOrphanTopics(nowUTC time.Time) int {
-	cutoffISO := nowUTC.Add(-orphanTopicGraceWindow).Format(time.RFC3339)
+	cutoffISO := formatTimerUTC(nowUTC.Add(-orphanTopicGraceWindow))
 	orphans, err := e.store.FindEmptyOrphanTopics(cutoffISO, 15)
 	if err != nil || len(orphans) == 0 {
 		return 0
 	}
 	pruned := 0
 	for _, t := range orphans {
-		if t.NeedsUser || e.ActiveRunForTopic(t.ChannelID, t.ID) != nil {
+		if t.NeedsUser || isTopicDeferredAt(t, nowUTC) || len(t.ActiveSessions) > 0 || e.ActiveRunForTopic(t.ChannelID, t.ID) != nil {
+			continue
+		}
+		if queued := e.store.CountQueuedInboxByTopic(t.ChannelID); queued[t.ID] > 0 {
 			continue
 		}
 		if deleted, dErr := e.store.DeleteEmptyTopic(t.ID); dErr == nil && deleted {
@@ -266,17 +302,18 @@ func (e *Engine) runTier1IdleArchive(
 	boardHints []string,
 	report *TopicLifecycleReport,
 ) {
-	nowISO := nowUTC.Format(time.RFC3339)
-	idleCutoffISO := nowUTC.Add(-time.Duration(*tcfg.AutoArchiveMinutes) * time.Minute).Format(time.RFC3339)
+	nowISO := formatTimerUTC(nowUTC)
+	idleCutoffISO := formatTimerUTC(nowUTC.Add(-time.Duration(*tcfg.AutoArchiveMinutes) * time.Minute))
 	cands, err := e.store.FindAutoArchiveCandidates(nowISO, idleCutoffISO, 10)
 	if err != nil || len(cands) == 0 {
 		return
 	}
+	agentStates, statesLoaded := e.loadAgentStatesIfNeeded(cands)
 	for _, t := range cands {
 		if ctx.Err() != nil {
 			return
 		}
-		if t.DeferredUntil != "" && t.DeferredUntil > nowISO {
+		if isTopicDeferredAt(t, nowUTC) {
 			continue
 		}
 		if t.NeedsUser {
@@ -291,13 +328,7 @@ func (e *Engine) runTier1IdleArchive(
 			}
 			continue
 		}
-		if e.isTopicBlockedForArchive(t) {
-			continue
-		}
-		if t.ChannelID == "briefing" && !t.NeedsUser {
-			e.closeTopicOnAutoPass(ctx, t, TopicStatusDone, nowISO)
-			report.Archived++
-			report.ArchivedSlugs = append(report.ArchivedSlugs, t.Slug)
+		if e.hasCommonLifecycleBlocker(t, nowUTC, agentStates, statesLoaded) {
 			continue
 		}
 		if !canDecide {
@@ -323,28 +354,23 @@ func (e *Engine) runTier1StaleNeedsUserDecay(
 	if !canDecide {
 		return
 	}
-	nowISO := nowUTC.Format(time.RFC3339)
-	staleCutoffISO := nowUTC.Add(-staleNeedsUserDecayHours * time.Hour).Format(time.RFC3339)
+	nowISO := formatTimerUTC(nowUTC)
+	staleCutoffISO := formatTimerUTC(nowUTC.Add(-staleNeedsUserDecayHours * time.Hour))
 	cands, err := e.store.FindStaleNeedsUserTopics(nowISO, staleCutoffISO, 8)
 	if err != nil || len(cands) == 0 {
 		return
 	}
+	agentStates, statesLoaded := e.loadAgentStatesIfNeeded(cands)
 	minProb := max(tcfg.AutoArchiveProb, 0.72)
 	for _, t := range cands {
 		if ctx.Err() != nil {
 			return
 		}
-		if e.ActiveRunForTopic(t.ChannelID, t.ID) != nil || e.topicHasActiveWatch(t) {
-			continue
-		}
-		if queued := e.store.CountQueuedInboxByTopic(t.ChannelID); queued[t.ID] > 0 {
-			continue
-		}
-		if timers := e.store.ActiveTimersByTopic(t.ChannelID); timers[t.ID] > 0 {
+		if e.hasCommonLifecycleBlocker(t, nowUTC, agentStates, statesLoaded) {
 			continue
 		}
 		if e.hasConversationBinding(t.ID) {
-			if ts, ok := parseMessageTime(t.UpdatedAt); ok && nowUTC.Sub(ts) < 12*time.Hour {
+			if ts, ok := parseMessageTime(t.UpdatedAt); ok && nowUTC.Sub(ts.UTC()) < 12*time.Hour {
 				continue
 			}
 		}
@@ -455,24 +481,32 @@ func (e *Engine) shouldRunBoardHygiene(nowUTC time.Time, manual bool, eligibleCo
 	return true
 }
 
-func (e *Engine) eligibleHygieneTopics() []Topic {
+func (e *Engine) eligibleHygieneTopics(tcfg TopicsConfig, nowUTC time.Time, manual bool) []Topic {
 	open, err := e.store.ListOngoingTopicsAllChannels(30)
 	if err != nil || len(open) == 0 {
 		return nil
 	}
+	agentStates, statesLoaded := e.loadAgentStatesIfNeeded(open)
+	minIdleMins := DefaultTopicAutoArchiveMinutes
+	if tcfg.AutoArchiveMinutes != nil && *tcfg.AutoArchiveMinutes > 0 {
+		minIdleMins = *tcfg.AutoArchiveMinutes
+	}
+	minIdle := time.Duration(minIdleMins) * time.Minute
+
 	out := make([]Topic, 0, len(open))
 	for _, t := range open {
-		if t.Pinned || e.ActiveRunForTopic(t.ChannelID, t.ID) != nil || e.topicHasActiveWatch(t) {
+		if t.Pinned || e.hasCommonLifecycleBlocker(t, nowUTC, agentStates, statesLoaded) {
 			continue
 		}
-		if pending := e.store.PendingApprovalsByTopic(t.ChannelID); pending[t.ID] > 0 {
-			continue
-		}
-		if timers := e.store.ActiveTimersByTopic(t.ChannelID); timers[t.ID] > 0 {
-			continue
-		}
-		if queued := e.store.CountQueuedInboxByTopic(t.ChannelID); queued[t.ID] > 0 {
-			continue
+		if !manual {
+			// Periodic background hygiene must never preemptively close needs_user or recently active topics.
+			if t.NeedsUser {
+				continue
+			}
+			ts, ok := parseMessageTime(t.UpdatedAt)
+			if !ok || nowUTC.Sub(ts.UTC()) < minIdle {
+				continue
+			}
 		}
 		out = append(out, t)
 	}
@@ -483,7 +517,8 @@ func (e *Engine) runTier2BoardHygiene(ctx context.Context, cfg Config, nowUTC ti
 	if !canRunBackgroundLLM(cfg) {
 		return
 	}
-	eligible := e.eligibleHygieneTopics()
+	tcfg := normalizeTopicsConfig(cfg.Topics)
+	eligible := e.eligibleHygieneTopics(tcfg, nowUTC, manual)
 	if !e.shouldRunBoardHygiene(nowUTC, manual, len(eligible)) {
 		return
 	}
@@ -562,7 +597,7 @@ func (e *Engine) runTier2BoardHygiene(ctx context.Context, cfg Config, nowUTC ti
 		}
 	}
 
-	nowISO := nowUTC.Format(time.RFC3339)
+	nowISO := formatTimerUTC(nowUTC)
 	for _, a := range plan.Archives {
 		tid := strings.TrimSpace(a.TopicID)
 		top, ok := candByID[tid]

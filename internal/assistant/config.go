@@ -57,7 +57,7 @@ const (
 	MinCodeApprovalTimeoutSec     = 15
 	MaxCodeApprovalTimeoutSec     = 600
 
-	DefaultTopicAutoArchiveMinutes = 30
+	DefaultTopicAutoArchiveMinutes = 60
 	DefaultTopicAutoArchiveProb    = 0.60
 	DefaultTopicSmartContinueProb  = 0.55
 

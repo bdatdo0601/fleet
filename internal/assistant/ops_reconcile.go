@@ -13,11 +13,6 @@ import (
 
 const opsReconcileInterval = 5 * time.Minute
 
-func isOpsChannel(channelID string) bool {
-	clean := normalizeChannelIDValue(channelID)
-	return clean != "" && clean != "general" && clean != "events" && clean != "briefing"
-}
-
 type opsAgentSnapshot struct {
 	SessionID string `json:"session_id"`
 	Device    string `json:"device"`
@@ -532,34 +527,14 @@ func (e *Engine) lookupOpsAgentStates() (map[string]string, bool) {
 
 func (e *Engine) resolveAgentTopicRefs(top Topic) (refs []string, isWaitingOps bool) {
 	bindings, _ := e.store.ListTopicBindings(top.ID)
-	hasConversation := false
-	hasNonAgent := false
 	for _, b := range bindings {
-		switch b.Provider {
-		case "agent":
-			if ref := strings.TrimSpace(cmp.Or(b.Subject, b.ChannelID)); ref != "" {
-				refs = appendUniqueString(refs, ref)
-			}
-			if b.ChannelType == "waiting" {
-				isWaitingOps = true
-			}
-		case "github", "infra":
-			hasNonAgent = true
-		default:
-			if b.ChannelID != "" {
-				hasConversation = true
-			} else {
-				hasNonAgent = true
-			}
+		if b.Provider != "agent" {
+			continue
 		}
-	}
-	if len(refs) == 0 && !hasConversation && !hasNonAgent && isOpsChannel(top.ChannelID) {
-		for _, ref := range top.ActiveSessions {
-			if clean := strings.TrimSpace(ref); clean != "" {
-				refs = appendUniqueString(refs, clean)
-			}
+		if ref := strings.TrimSpace(cmp.Or(b.Subject, b.ChannelID)); ref != "" {
+			refs = appendUniqueString(refs, ref)
 		}
-		if len(refs) > 0 {
+		if b.ChannelType == "waiting" {
 			isWaitingOps = true
 		}
 	}
@@ -598,15 +573,25 @@ func (e *Engine) reconcileOpenOpsTopics(ctx context.Context, topics []Topic) []T
 			continue
 		}
 		stillWaiting := false
+		stillWorking := false
 		for _, ref := range refs {
 			st := agentStates[strings.ToLower(ref)]
 			if st == "waiting_permission" || st == "waiting_question" {
 				stillWaiting = true
 				break
 			}
+			if st == "working" {
+				stillWorking = true
+			}
 		}
 		if stillWaiting {
 			kept = append(kept, top)
+			continue
+		}
+		if stillWorking {
+			if !e.resolveOpsTopic(ctx, top, false, "Auto-cleared attention: watched agent session resumed working.") {
+				kept = append(kept, top)
+			}
 			continue
 		}
 		if !e.resolveOpsTopic(ctx, top, true, "Auto-resolved: watched agent session is no longer waiting.") {

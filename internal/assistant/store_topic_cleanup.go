@@ -162,6 +162,8 @@ func (s *Store) FindEmptyOrphanTopics(olderThanISO string, limit int) ([]Topic, 
 		   AND NOT EXISTS (SELECT 1 FROM assistant_approvals a WHERE a.topic_id = t.id AND a.status = 'pending')
 		   AND NOT EXISTS (SELECT 1 FROM assistant_timers tm WHERE tm.topic_id = t.id AND tm.enabled = 1)
 		   AND NOT EXISTS (SELECT 1 FROM assistant_topic_bindings b WHERE b.topic_id = t.id)
+		   AND NOT EXISTS (SELECT 1 FROM assistant_inbox q WHERE q.topic_id = t.id AND q.status IN ('queued', 'running'))
+		   AND NOT EXISTS (SELECT 1 FROM assistant_session_owners so WHERE so.owner_kind = 'topic' AND so.owner_id = t.id)
 		 ORDER BY t.created_at ASC
 		 LIMIT ?`,
 		normalizeUTCISO(olderThanISO), limit,
@@ -204,11 +206,12 @@ func (s *Store) FindStaleNeedsUserTopics(nowISO, idleCutoffISO string, limit int
 		   AND t.pinned = 0
 		   AND t.needs_user = 1
 		   AND t.updated_at <= ?
+		   AND (t.deferred_until = '' OR t.deferred_until <= ?)
 		   AND (t.next_archive_check_at = '' OR t.next_archive_check_at <= ?)
-		 AND NOT EXISTS (SELECT 1 FROM assistant_approvals a WHERE a.topic_id = t.id AND a.status = 'pending')
+		   AND NOT EXISTS (SELECT 1 FROM assistant_approvals a WHERE a.topic_id = t.id AND a.status = 'pending')
 		 ORDER BY t.updated_at ASC
 		 LIMIT ?`,
-		normalizeUTCISO(idleCutoffISO), normalizeUTCISO(nowISO), limit,
+		normalizeUTCISO(idleCutoffISO), normalizeUTCISO(nowISO), normalizeUTCISO(nowISO), limit,
 	)
 	if err != nil {
 		return nil, err
