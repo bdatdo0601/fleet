@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"syscall"
+	"time"
 )
 
 func (c *mcpClientConn) isStarted() bool {
@@ -69,12 +70,20 @@ func (c *mcpClientConn) ensureStarted(ctx context.Context, opReader OPReaderFunc
 	return c.ensureStartedLocked(ctx, opReader)
 }
 
+const mcpHandshakeTimeout = 30 * time.Second
+
 func (c *mcpClientConn) ensureStartedLocked(ctx context.Context, opReader OPReaderFunc) error {
 	if c.started {
 		return nil
 	}
 	if opReader == nil {
 		opReader = defaultOPReader
+	}
+	hsCtx := ctx
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > mcpHandshakeTimeout {
+		var cancel context.CancelFunc
+		hsCtx, cancel = context.WithTimeout(ctx, mcpHandshakeTimeout)
+		defer cancel()
 	}
 	if c.cfg.Transport == "http" {
 		if strings.TrimSpace(c.cfg.URL) == "" {
@@ -84,7 +93,7 @@ func (c *mcpClientConn) ensureStartedLocked(ctx context.Context, opReader OPRead
 			c.httpClient = newSafeMCPHTTPClient(c.cfg.URL)
 		}
 		c.started = true
-		if err := c.handshakeLocked(ctx, opReader); err != nil {
+		if err := c.handshakeLocked(hsCtx, opReader); err != nil {
 			c.started = false
 			c.setSessionID("")
 			c.protocolVersion = ""
@@ -92,10 +101,10 @@ func (c *mcpClientConn) ensureStartedLocked(ctx context.Context, opReader OPRead
 		}
 		return nil
 	}
-	if err := c.startStdioLocked(ctx, opReader); err != nil {
+	if err := c.startStdioLocked(hsCtx, opReader); err != nil {
 		return err
 	}
-	if err := c.handshakeLocked(ctx, opReader); err != nil {
+	if err := c.handshakeLocked(hsCtx, opReader); err != nil {
 		c.resetStdioLocked()
 		return err
 	}

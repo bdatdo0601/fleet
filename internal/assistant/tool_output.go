@@ -251,7 +251,7 @@ func (e *Engine) stageMCPBinaryContent(channelID, topicID, toolName, kind, uri, 
 			if mkErr := os.MkdirAll(filepath.Dir(absDst), 0o755); mkErr == nil {
 				if wErr := os.WriteFile(absDst, data, 0o644); wErr == nil {
 					_ = e.store.UpsertSandboxFileMeta(ch, cleanRel, topicID, "mcp", "", cmp.Or(strings.TrimSpace(uri), strings.TrimSpace(toolName)))
-					return fmt.Sprintf("[MCP %s staged at /work/%s (%s, %s)]", kind, cleanRel, formatByteSize(int64(len(data))), effMIME)
+					return fmt.Sprintf("[MCP %s staged at /work/%s (cwd-relative: %s, %s, %s)]", kind, cleanRel, cleanRel, formatByteSize(int64(len(data))), effMIME)
 				}
 			}
 		}
@@ -302,7 +302,8 @@ func (e *Engine) formatToolResultForLLMWithMedia(channelID, topicID, toolName, r
 	}
 	sandboxHint := ""
 	if stagedPath != "" {
-		sandboxHint = fmt.Sprintf(" (also staged at %s in sandbox)", stagedPath)
+		relPath := strings.TrimPrefix(stagedPath, "/work/")
+		sandboxHint = fmt.Sprintf(" (also staged at %s in sandbox; use relative path %q in code_exec)", stagedPath, relPath)
 	}
 	footer := fmt.Sprintf(
 		"\n\n... [truncated: showing %d of %d bytes; full output saved as output_id=%q — call `tool_output_read` with output_id=%q and offset=%d to read more%s]",

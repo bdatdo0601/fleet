@@ -1009,10 +1009,10 @@ func TestCodeBridgeClearsApprovedReplayForInnerTools(t *testing.T) {
 	defer cancel()
 
 	// Inner vault_write to Projects/Protected.md must pause for its own approval and time out rather than inheriting ApprovedReplay.
-	_, bErr := bridge.invokeTool(ctx, "vault_write", map[string]any{
+	_, bErr := bridge.invokeToolWithPositional(ctx, "vault_write", map[string]any{
 		"path":    "Projects/Protected.md",
 		"content": "escalated",
-	})
+	}, nil)
 	if bErr == nil {
 		t.Fatal("expected inner vault_write to require approval instead of inheriting ApprovedReplay")
 	}

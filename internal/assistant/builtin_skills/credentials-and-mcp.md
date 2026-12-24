@@ -17,7 +17,7 @@ Before configuring a new integration, check the 4-question domain test:
 
 ## 2. Zero-Exposure 1Password (`creds.*`)
 - Use `onepassword_list_items`, `onepassword_get_item_meta`, `credential_list_aliases`, `http_request_with_credential`, and `onepassword_store_item` without ever requesting or displaying plaintext secrets.
-- Fetch authenticated binary attachments or API exports directly into sandbox `/work/in/` using `http_request_with_credential` with `oauth_server` or `alias` and `save_to_sandbox="in/<filename>"` (and `decode_json_base64_field` when the API wraps binary payloads in base64 JSON).
+- Fetch authenticated binary attachments or API exports directly into sandbox `in/` using `http_request_with_credential` with `oauth_server` or `alias` and `save_to_sandbox="in/<filename>"` (and `decode_json_base64_field` when the API wraps binary payloads in base64 JSON).
 
 ## 3. Managing External & On-Demand MCPs (`mcp_admin.*`)
 - Use `mcp_list`, `mcp_activate`, `mcp_restart`, `mcp_configure`, `mcp_oauth_connect`, `mcp_test`, and `mcp_remove`.

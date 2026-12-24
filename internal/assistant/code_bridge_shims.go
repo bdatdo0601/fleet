@@ -1,8 +1,10 @@
 package assistant
 
 const pythonCodeShimSource = `import ast
+import asyncio
 import concurrent.futures
 import datetime
+import inspect
 import json
 import math
 import os
@@ -10,6 +12,7 @@ import pathlib
 import re
 import sys
 import traceback
+import types
 import urllib.error
 import urllib.request
 
@@ -69,14 +72,15 @@ class _ToolCallable:
 
     def __call__(self, *args, **kwargs):
         call_args = dict(kwargs)
+        payload = {"tool": self._tool_name, "args": call_args}
         if args:
             if len(args) == 1 and isinstance(args[0], dict):
                 merged = dict(args[0])
                 merged.update(call_args)
-                call_args = merged
+                payload["args"] = merged
             else:
-                raise TypeError(f"{self._tool_name} expects keyword arguments or a single dict")
-        return _bridge_post("/v1/call", {"tool": self._tool_name, "args": call_args})
+                payload["positional_args"] = list(args)
+        return _bridge_post("/v1/call", payload)
 
 
 class _NamespaceProxy:
@@ -96,36 +100,81 @@ class _MCPNamespaceProxy:
         return _NamespaceProxy(f"mcp.{server}")
 
 
+_NS_NAMES = {
+    "fleet",
+    "vault",
+    "host",
+    "sandbox",
+    "skill",
+    "custom",
+    "custom_admin",
+    "action_admin",
+    "config",
+    "mcp_admin",
+    "creds",
+    "timer",
+    "ui",
+    "util",
+}
+
+
 class _ToolsAPI:
     def call(self, tool_name, args=None, **kwargs):
         payload = dict(args) if isinstance(args, dict) else {}
         payload.update(kwargs)
         return _bridge_post("/v1/call", {"tool": tool_name, "args": payload})
 
-    def search(self, query="", namespace="", limit=15):
-        return _bridge_post("/v1/search", {"query": query, "namespace": namespace, "lang": "python", "limit": limit})
+    def search(self, query="", namespace="", limit=15, include_interfaces=False):
+        return _bridge_post("/v1/search", {
+            "query": query,
+            "namespace": namespace,
+            "lang": "python",
+            "limit": limit,
+            "include_interfaces": bool(include_interfaces),
+        })
 
-    def info(self, *names):
+    def list(self, namespace="", limit=40):
+        return self.search(query="", namespace=namespace, limit=limit)
+
+    def namespaces(self):
+        resp = self.search(query="", limit=1)
+        if isinstance(resp, dict):
+            return resp.get("namespaces") or {}
+        return {}
+
+    def list_namespaces(self):
+        return self.namespaces()
+
+    def info(self, *names, **kwargs):
         flat = []
-        for item in names:
+        raw_names = names
+        if not raw_names and "names" in kwargs:
+            raw_names = (kwargs["names"],)
+        for item in raw_names:
             if isinstance(item, (list, tuple)):
                 flat.extend(str(x) for x in item)
             else:
                 flat.append(str(item))
         return _bridge_post("/v1/info", {"names": flat, "lang": "python"})
 
-    def parallel(self, *calls):
+    def parallel(self, *calls, max_concurrency=None):
         if len(calls) == 1 and isinstance(calls[0], (list, tuple)) and not (
-            len(calls[0]) == 2 and isinstance(calls[0][0], str)
+            len(calls[0]) == 2
+            and isinstance(calls[0][0], str)
+            and (isinstance(calls[0][1], dict) or callable(calls[0][1]))
         ):
             calls = calls[0]
         if not calls:
             return []
         max_workers = min(12, len(calls))
+        if isinstance(max_concurrency, int) and max_concurrency > 0:
+            max_workers = min(max_workers, max_concurrency)
 
         def _run_one(item):
             if callable(item):
                 return item()
+            if isinstance(item, (list, tuple)) and len(item) == 2 and callable(item[1]):
+                return item[1]()
             if isinstance(item, (list, tuple)) and len(item) >= 1:
                 tname = item[0]
                 targs = item[1] if len(item) > 1 and isinstance(item[1], dict) else {}
@@ -141,6 +190,14 @@ class _ToolsAPI:
     def __getattr__(self, name):
         if name.startswith("_"):
             raise AttributeError(name)
+        if name == "mcp":
+            return mcp
+        if name in _NS_NAMES:
+            return _NamespaceProxy(name)
+        if name in ("tools_search", "search"):
+            return self.search
+        if name in ("tools_info", "info"):
+            return self.info
         return _ToolCallable(name)
 
 
@@ -183,7 +240,141 @@ ui = _NamespaceProxy("ui")
 util = _NamespaceProxy("util")
 
 
+class _ShimModule(types.ModuleType):
+    def __init__(self, mod_name, target):
+        super().__init__(mod_name)
+        self._fleet_target = target
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._fleet_target, name)
+
+
+def _install_shim_modules():
+    targets = {
+        "tools": tools,
+        "session": session,
+        "fleet": fleet,
+        "vault": vault,
+        "host": host,
+        "sandbox": sandbox,
+        "skill": skill,
+        "custom": custom,
+        "custom_admin": custom_admin,
+        "action_admin": action_admin,
+        "config": config,
+        "mcp_admin": mcp_admin,
+        "mcp": mcp,
+        "creds": creds,
+        "timer": timer,
+        "ui": ui,
+        "util": util,
+    }
+    for mod_name, target in targets.items():
+        if mod_name not in sys.modules:
+            mod = _ShimModule(mod_name, target)
+            if mod_name == "tools":
+                for attr in ("call", "search", "list", "namespaces", "list_namespaces", "info", "parallel", "tools_search", "tools_info"):
+                    setattr(mod, attr, getattr(target, attr))
+            sys.modules[mod_name] = mod
+
+
+async def _fleet_await(val):
+    if inspect.isawaitable(val):
+        return await val
+    return val
+
+
+class _AwaitUnwrapper(ast.NodeTransformer):
+    def visit_Await(self, node):
+        self.generic_visit(node)
+        return ast.Await(
+            value=ast.Call(
+                func=ast.Name(id="_fleet_await", ctx=ast.Load()),
+                args=[node.value],
+                keywords=[],
+            )
+        )
+
+
+def _collect_top_assigned(stmts):
+    names = []
+    seen = set()
+
+    def _add(name):
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+
+    def _walk_target(target):
+        if isinstance(target, ast.Name):
+            _add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                _walk_target(elt)
+
+    def _walk_stmts(body):
+        for st in body:
+            if isinstance(st, ast.Assign):
+                for tgt in st.targets:
+                    _walk_target(tgt)
+            elif isinstance(st, (ast.AugAssign, ast.AnnAssign)):
+                _walk_target(st.target)
+            elif isinstance(st, (ast.For, ast.AsyncFor)):
+                _walk_target(st.target)
+                _walk_stmts(st.body)
+                _walk_stmts(st.orelse)
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                for item in st.items:
+                    if item.optional_vars is not None:
+                        _walk_target(item.optional_vars)
+                _walk_stmts(st.body)
+            elif isinstance(st, ast.If):
+                _walk_stmts(st.body)
+                _walk_stmts(st.orelse)
+            elif isinstance(st, ast.Try):
+                _walk_stmts(st.body)
+                for h in st.handlers:
+                    if h.name:
+                        _add(h.name)
+                    _walk_stmts(h.body)
+                _walk_stmts(st.orelse)
+                _walk_stmts(st.finalbody)
+            elif isinstance(st, ast.While):
+                _walk_stmts(st.body)
+                _walk_stmts(st.orelse)
+            elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                _add(st.name)
+            elif isinstance(st, (ast.Import, ast.ImportFrom)):
+                for al in st.names:
+                    _add(al.asname or al.name.split(".")[0])
+
+    _walk_stmts(stmts)
+    return names
+
+
+def _exec_top_level_await(src, ns):
+    indented = "\n".join("    " + ln if ln.strip() else "" for ln in src.splitlines())
+    wrapped = "async def __fleet_async_main():\n" + (indented or "    pass")
+    tree = ast.parse(wrapped, filename="<code_exec>", mode="exec")
+    fn_def = tree.body[0]
+    fn_def = _AwaitUnwrapper().visit(fn_def)
+    assigned = _collect_top_assigned(fn_def.body)
+    if assigned:
+        fn_def.body.insert(0, ast.Global(names=assigned))
+    if len(fn_def.body) > 0 and isinstance(fn_def.body[-1], ast.Expr):
+        fn_def.body[-1] = ast.Return(value=fn_def.body[-1].value)
+    tree.body[0] = fn_def
+    ast.fix_missing_locations(tree)
+    ns["_fleet_await"] = _fleet_await
+    exec(compile(tree, "<code_exec>", "exec"), ns)
+    result_val = asyncio.run(ns["__fleet_async_main"]())
+    return result_val is not None, result_val
+
+
 def _main():
+    _install_shim_modules()
     user_path = os.environ["FLEET_USER_SCRIPT_PATH"]
     res_path = os.environ["FLEET_CODE_RESULT_PATH"]
     if ct_dir := os.environ.get("FLEET_CUSTOM_TOOL_DIR"):
@@ -204,6 +395,8 @@ def _main():
     ns = {
         "__name__": "__main__",
         "tools": tools,
+        "tools_search": tools.search,
+        "tools_info": tools.info,
         "session": session,
         "ToolError": ToolError,
         "ARGS": args_val,
@@ -230,17 +423,30 @@ def _main():
         "pathlib": pathlib,
     }
 
-    tree = ast.parse(src, filename="<code_exec>", mode="exec")
     has_result = False
     result_val = None
-    if tree.body and isinstance(tree.body[-1], ast.Expr):
-        last_expr = ast.Expression(tree.body.pop().value)
-        if tree.body:
-            exec(compile(tree, "<code_exec>", "exec"), ns)
-        result_val = eval(compile(last_expr, "<code_exec>", "eval"), ns)
-        has_result = result_val is not None
+    compiled_body = None
+    compiled_last = None
+    try:
+        tree = ast.parse(src, filename="<code_exec>", mode="exec")
+        if tree.body and isinstance(tree.body[-1], ast.Expr):
+            last_expr = ast.Expression(tree.body.pop().value)
+            if tree.body:
+                compiled_body = compile(tree, "<code_exec>", "exec")
+            compiled_last = compile(last_expr, "<code_exec>", "eval")
+        else:
+            compiled_body = compile(tree, "<code_exec>", "exec")
+    except SyntaxError as syn_err:
+        if "await" in str(syn_err):
+            has_result, result_val = _exec_top_level_await(src, ns)
+        else:
+            raise
     else:
-        exec(compile(tree, "<code_exec>", "exec"), ns)
+        if compiled_body is not None:
+            exec(compiled_body, ns)
+        if compiled_last is not None:
+            result_val = eval(compiled_last, ns)
+            has_result = result_val is not None
     if not has_result and "RESULT" in ns:
         result_val = ns["RESULT"]
         has_result = result_val is not None
@@ -301,6 +507,13 @@ async function bridgePost(path: string, payload: Record<string, unknown>): Promi
   return data.result;
 }
 
+function callToolPayload(tool: string, args: unknown = {}): Record<string, unknown> {
+  if (args !== undefined && args !== null && (typeof args !== "object" || Array.isArray(args))) {
+    return { tool, args: {}, positional_args: [args] };
+  }
+  return { tool, args: (args as Record<string, unknown>) || {} };
+}
+
 function makeNamespace(prefix: string): any {
   return new Proxy(
     {},
@@ -309,8 +522,8 @@ function makeNamespace(prefix: string): any {
         if (typeof prop !== "string" || prop.startsWith("_")) {
           return undefined;
         }
-        return (args: Record<string, unknown> = {}) =>
-          bridgePost("/v1/call", { tool: prefix + "." + prop, args: args || {} });
+        return (args: unknown = {}) =>
+          bridgePost("/v1/call", callToolPayload(prefix + "." + prop, args));
       },
     },
   );
@@ -328,18 +541,46 @@ export const mcp: any = new Proxy(
   },
 );
 
+const NS_NAMES = new Set([
+  "fleet", "vault", "host", "sandbox", "skill", "custom",
+  "custom_admin", "action_admin", "config", "mcp_admin",
+  "creds", "timer", "ui", "util",
+]);
+
 const toolsTarget = {
   call(tool: string, args: Record<string, unknown> = {}) {
     return bridgePost("/v1/call", { tool, args: args || {} });
   },
-  search(query = "", namespace = "", limit = 15) {
-    return bridgePost("/v1/search", { query, namespace, lang: "ts", limit });
+  search(query: string | Record<string, unknown> = "", namespace = "", limit = 15, includeInterfaces = false) {
+    if (query && typeof query === "object") {
+      const q = query as Record<string, unknown>;
+      return bridgePost("/v1/search", {
+        query: typeof q.query === "string" ? q.query : "",
+        namespace: typeof q.namespace === "string" ? q.namespace : "",
+        lang: "ts",
+        limit: typeof q.limit === "number" ? q.limit : 15,
+        include_interfaces: Boolean(q.include_interfaces),
+      });
+    }
+    return bridgePost("/v1/search", { query, namespace, lang: "ts", limit, include_interfaces: includeInterfaces });
   },
-  info(...names: (string | string[])[]) {
+  list(opts: { namespace?: string; limit?: number } = {}) {
+    return toolsTarget.search("", opts?.namespace || "", opts?.limit ?? 40);
+  },
+  async namespaces() {
+    const resp = await toolsTarget.search("", "", 1);
+    return resp && typeof resp === "object" ? (resp.namespaces || {}) : {};
+  },
+  list_namespaces() {
+    return toolsTarget.namespaces();
+  },
+  info(...names: (string | string[] | { names?: string[] })[]) {
     const flat: string[] = [];
     for (const item of names) {
       if (Array.isArray(item)) {
         for (const v of item) flat.push(String(v));
+      } else if (item && typeof item === "object" && Array.isArray(item.names)) {
+        for (const v of item.names) flat.push(String(v));
       } else {
         flat.push(String(item));
       }
@@ -347,6 +588,9 @@ const toolsTarget = {
     return bridgePost("/v1/info", { names: flat, lang: "ts" });
   },
 };
+
+export const tools_search = toolsTarget.search;
+export const tools_info = toolsTarget.info;
 
 export const tools: any = new Proxy(toolsTarget, {
   get(target, prop, receiver) {
@@ -356,8 +600,20 @@ export const tools: any = new Proxy(toolsTarget, {
     if (typeof prop !== "string" || prop.startsWith("_")) {
       return undefined;
     }
-    return (args: Record<string, unknown> = {}) =>
-      bridgePost("/v1/call", { tool: prop, args: args || {} });
+    if (prop === "mcp") {
+      return mcp;
+    }
+    if (NS_NAMES.has(prop)) {
+      return makeNamespace(prop);
+    }
+    if (prop === "tools_search") {
+      return toolsTarget.search;
+    }
+    if (prop === "tools_info") {
+      return toolsTarget.info;
+    }
+    return (args: unknown = {}) =>
+      bridgePost("/v1/call", callToolPayload(prop, args));
   },
 });
 
