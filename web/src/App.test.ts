@@ -254,7 +254,10 @@ describe('App shell routing and admin console integration', () => {
     }
 
     expect(expandBtn.getAttribute('aria-expanded')).toBe('false');
+    const reloadButton = screen.getByRole('button', { name: 'Hard reload' });
+    expect(reloadButton.title).toBe('Hard reload');
     await fireEvent.click(expandBtn);
+    expect(reloadButton.textContent).toContain('Hard reload');
     expect(expandBtn.getAttribute('aria-expanded')).toBe('true');
     expect(localStorage.getItem('fleet_nav_expanded')).toBe('1');
 
@@ -280,6 +283,9 @@ describe('App shell routing and admin console integration', () => {
     await fireEvent.click(mobileMenuBtns[0]);
     const drawerBackdrop = document.querySelector('#nav-drawer-backdrop');
     expect(drawerBackdrop?.getAttribute('aria-hidden')).toBe('false');
+    const drawer = screen.getByRole('dialog', { name: 'Fleet Menu' });
+    const drawerReload = within(drawer).getByRole('button', { name: 'Hard reload' });
+    expect(drawerReload.title).toBe('Hard reload');
 
     await fireEvent.keyDown(document, { key: 'Escape' });
     await waitFor(() => {
@@ -294,6 +300,7 @@ describe('App shell routing and admin console integration', () => {
     });
 
     expect(document.querySelector('#side-nav')).toBe(sideNav);
+    expect(screen.getByRole('button', { name: 'Hard reload' })).toBe(reloadButton);
     const chatLink = within(mainNav).getByRole('link', { name: /Chat/i });
     expect(chatLink.getAttribute('aria-current')).toBe('page');
     expect(overviewLink.getAttribute('aria-current')).toBeNull();
