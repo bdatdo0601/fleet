@@ -84,6 +84,17 @@ func ensureV3SupportColumns(db *sql.DB) error {
 			return fmt.Errorf("add memory_revisions.pinned: %w", err)
 		}
 	}
+	if hasTier, err := sqliteColumnExists(db, "memory_revisions", "tier"); err != nil {
+		return err
+	} else if hasTier {
+		// Preserve v2 human+always pin semantics on historical revisions before dropping tier.
+		if _, err := db.Exec(`UPDATE memory_revisions SET pinned = 1 WHERE pinned = 0 AND source = 'human' AND tier = 'always'`); err != nil {
+			return fmt.Errorf("backfill memory_revisions.pinned: %w", err)
+		}
+		if _, err := db.Exec(`ALTER TABLE memory_revisions DROP COLUMN tier`); err != nil {
+			return fmt.Errorf("drop memory_revisions.tier: %w", err)
+		}
+	}
 	if hasObsID, err := sqliteColumnExists(db, "memory_evidence", "observation_id"); err != nil {
 		return err
 	} else if !hasObsID {

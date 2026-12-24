@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1004,6 +1005,66 @@ func TestAssistantDepsMemorySearchScopeAll(t *testing.T) {
 	items, ok := res.([]memory.Item)
 	if !ok || len(items) == 0 || items[0].Key != "spawn-merge-proactively" {
 		t.Fatalf("expected spawn-merge-proactively hit for scope=all, got %#v", res)
+	}
+}
+
+func TestAssistantDepsMemorySetEndToEndOnMigratedDB(t *testing.T) {
+	f, tmp, _ := newTestFleet(t)
+	_ = f.Memory.Close()
+
+	dbPath := filepath.Join(tmp, "migrated-memory.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rawDB.Exec(`
+		CREATE TABLE memories (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			scope TEXT NOT NULL, key TEXT NOT NULL, kind TEXT NOT NULL, tier TEXT NOT NULL,
+			status TEXT NOT NULL, summary TEXT NOT NULL, body TEXT NOT NULL, content_hash TEXT NOT NULL DEFAULT '',
+			source TEXT NOT NULL DEFAULT 'fleet', locked INTEGER NOT NULL DEFAULT 0,
+			device TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '',
+			origin_path TEXT NOT NULL DEFAULT '', superseded_by TEXT NOT NULL DEFAULT '',
+			revision INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+			source_mtime TEXT NOT NULL DEFAULT '', embedding BLOB, embedding_model TEXT NOT NULL DEFAULT '',
+			UNIQUE(scope, key)
+		);
+		CREATE TABLE memory_revisions (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			memory_id INTEGER NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, revision INTEGER NOT NULL,
+			kind TEXT NOT NULL, tier TEXT NOT NULL, status TEXT NOT NULL, summary TEXT NOT NULL,
+			body TEXT NOT NULL, source TEXT NOT NULL, device TEXT NOT NULL, harness TEXT NOT NULL,
+			session_id TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL
+		);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	st, err := memory.Open(dbPath)
+	if err != nil {
+		t.Fatalf("memory.Open: %v", err)
+	}
+	f.Memory = st
+
+	deps := NewAssistantDeps(f)
+	savedAny, err := deps.MemorySet("assistant", "lighthouse-note", "project", "searchable", "Note summary", "Saved by lighthouse assistant.")
+	if err != nil {
+		t.Fatalf("deps.MemorySet failed: %v", err)
+	}
+	saved, ok := savedAny.(memory.UpsertResult)
+	if !ok || saved.Action != "created" || saved.Item.Key != "lighthouse-note" {
+		t.Fatalf("unexpected MemorySet result: %#v", savedAny)
+	}
+
+	gotAny, err := deps.MemoryGet("assistant", "lighthouse-note")
+	if err != nil {
+		t.Fatalf("deps.MemoryGet failed: %v", err)
+	}
+	got, ok := gotAny.(memory.ItemDetail)
+	if !ok || got.Item.Body != "Saved by lighthouse assistant." {
+		t.Fatalf("unexpected MemoryGet result: %#v", gotAny)
 	}
 }
 
