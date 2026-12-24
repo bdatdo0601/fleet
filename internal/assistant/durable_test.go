@@ -733,7 +733,7 @@ func TestDurableCodeModeBridgedCallCacheAndApprovalSurvival(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res1, bErr := b1.invokeTool(t.Context(), "vault_read", map[string]any{"path": "Inbox/bridge.md"})
+	res1, bErr := b1.invokeToolWithPositional(t.Context(), "vault_read", map[string]any{"path": "Inbox/bridge.md"}, nil)
 	b1.Close()
 	if bErr != nil {
 		t.Fatalf("unexpected bridge error: %+v", bErr)
@@ -750,7 +750,7 @@ func TestDurableCodeModeBridgedCallCacheAndApprovalSurvival(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res2, bErr2 := b2.invokeTool(t.Context(), "vault_read", map[string]any{"path": "Inbox/bridge.md"})
+	res2, bErr2 := b2.invokeToolWithPositional(t.Context(), "vault_read", map[string]any{"path": "Inbox/bridge.md"}, nil)
 	b2.Close()
 	if bErr2 != nil {
 		t.Fatalf("unexpected cached bridge error: %+v", bErr2)
@@ -774,7 +774,7 @@ func TestDurableCodeModeBridgedCallCacheAndApprovalSurvival(t *testing.T) {
 	}
 	doneInvoke := make(chan *codeBridgeErr, 1)
 	go func() {
-		_, invErr := b3.invokeTool(ctx, "vault_write", map[string]any{"path": "Projects/CodeOut.md", "content": "ok"})
+		_, invErr := b3.invokeToolWithPositional(ctx, "vault_write", map[string]any{"path": "Projects/CodeOut.md", "content": "ok"}, nil)
 		doneInvoke <- invErr
 	}()
 

@@ -168,7 +168,7 @@ func (e *Engine) buildPromptMessagesForTurn(ctx context.Context, ch Channel, tai
 		}
 	}
 	if cfg.Transcribe.Enabled {
-		sysStatic.WriteString("\n## Local Audio Transcription\n- Uploaded voice notes/audio files are transcribed locally on the lighthouse; use `transcribe_audio` to transcribe audio files in sandbox `/work` or mounted vaults.\n")
+		sysStatic.WriteString("\n## Local Audio Transcription\n- Uploaded voice notes/audio files are transcribed locally on the lighthouse; use `transcribe_audio` to transcribe audio files in the sandbox (`in/...`) or mounted vaults.\n")
 	}
 	if lhSection := buildLighthouseWorkerPromptSection(lh); lhSection != "" {
 		sysStatic.WriteString(lhSection)
@@ -399,7 +399,7 @@ func formatAttachedFilesHint(widgets []WidgetPayload) string {
 	if len(parts) == 0 {
 		return ""
 	}
-	return "[Attached files staged in sandbox /work/in/: " + strings.Join(parts, ", ") + "]"
+	return "[Attached files staged in sandbox /work/in/: " + strings.Join(parts, ", ") + " — use relative path in/<filename> inside code_exec]"
 }
 
 func (e *Engine) buildVaultsPromptSection() string {
@@ -462,7 +462,7 @@ func buildToolRoutingPromptSectionForTurn(cfg Config, lh LighthouseWorkerStatus,
 	}
 	b.WriteString("- **Remote Mac coding (`laptop`, `office`, etc.):** Check `fleet_providers`, `fleet_list_agents`, and `fleet_list_paths` first; ask before substituting a mismatched device name.\n")
 	if cfg.Sandbox.Enabled {
-		b.WriteString("- **User-Space Sandbox (`sandbox_*` / `code_exec`):** `/work` (online chat, offline events), `host_request_path_access` (ACLs), and `render_widget`/`render_a2ui` for UI.\n")
+		b.WriteString("- **User-Space Sandbox (`sandbox_*` / `code_exec`):** cwd `.` (`in/...`, `out/...` — not `/work`; online chat, offline events), `host_request_path_access` (ACLs), and `render_widget`/`render_a2ui` for UI.\n")
 	}
 	return b.String()
 }

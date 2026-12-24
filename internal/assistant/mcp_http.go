@@ -76,6 +76,8 @@ func safeMCPCheckRedirect(initialHost, initialScheme string) func(*http.Request,
 	}
 }
 
+const defaultMCPHTTPCallTimeout = 10 * time.Minute
+
 func newSafeMCPHTTPClient(srvURL string) *http.Client {
 	parsed, _ := url.Parse(strings.TrimSpace(srvURL))
 	var allowedLoopbackPort, initialHost, initialScheme string
@@ -91,11 +93,16 @@ func newSafeMCPHTTPClient(srvURL string) *http.Client {
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		tr = base.Clone()
 		tr.DialContext = dialFn
+		tr.TLSHandshakeTimeout = 10 * time.Second
 	} else {
-		tr = &http.Transport{DialContext: dialFn}
+		tr = &http.Transport{
+			DialContext:         dialFn,
+			TLSHandshakeTimeout: 10 * time.Second,
+		}
 	}
+	// Rely on per-request context deadlines instead of a fixed 30s http.Client.Timeout so
+	// long-running MCP tools (e.g. fleet-desktop desktop_run_task) are not aborted prematurely.
 	return &http.Client{
-		Timeout:       30 * time.Second,
 		Transport:     tr,
 		CheckRedirect: safeMCPCheckRedirect(initialHost, initialScheme),
 	}
@@ -216,6 +223,11 @@ func (c *mcpClientConn) httpPostLocked(ctx context.Context, opReader OPReaderFun
 }
 
 func (c *mcpClientConn) httpPost(ctx context.Context, opReader OPReaderFunc, httpCli *http.Client, protoVer string, stateless bool, payload any, wantID int64, extraHeaders map[string]string) (json.RawMessage, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultMCPHTTPCallTimeout)
+		defer cancel()
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err

@@ -109,12 +109,52 @@ func (e *Engine) buildCodeCatalogForTurn(ctx context.Context, channelID, topicID
 	return entries
 }
 
+var flatNamespacePrefixes = []string{
+	"mcp_admin", "custom_admin", "action_admin", "fleet", "vault",
+	"host", "sandbox", "skill", "config", "creds", "timer", "ui", "util",
+}
+
+func resolvePrefixedCatalogEntry(entries []codeCatalogEntry, low string) (codeCatalogEntry, bool) {
+	ns, method, hasDot := strings.Cut(low, ".")
+	if !hasDot || ns == "" || method == "" {
+		return codeCatalogEntry{}, false
+	}
+	for _, ent := range entries {
+		if strings.EqualFold(ent.Namespace, ns) && strings.EqualFold(ent.Name, method) {
+			return ent, true
+		}
+	}
+	if ns == "fleet" && strings.HasPrefix(method, "topic_") {
+		for _, ent := range entries {
+			if ent.Namespace == "util" && strings.EqualFold(ent.Method, method) {
+				return ent, true
+			}
+		}
+	}
+	return codeCatalogEntry{}, false
+}
+
+func resolveFlatAliasCatalogEntry(entries []codeCatalogEntry, low string) (codeCatalogEntry, bool) {
+	for _, nsPrefix := range flatNamespacePrefixes {
+		rest, ok := strings.CutPrefix(low, nsPrefix+"_")
+		if !ok || rest == "" {
+			continue
+		}
+		dotted := nsPrefix + "." + rest
+		for _, ent := range entries {
+			if strings.EqualFold(ent.CallPath, dotted) || (strings.EqualFold(ent.Namespace, nsPrefix) && strings.EqualFold(ent.Name, rest)) {
+				return ent, true
+			}
+		}
+	}
+	return codeCatalogEntry{}, false
+}
+
 func resolveCatalogEntry(entries []codeCatalogEntry, ref string) (codeCatalogEntry, bool) {
-	clean := strings.TrimSpace(ref)
+	clean := strings.TrimPrefix(strings.TrimSpace(ref), "tools.")
 	if clean == "" {
 		return codeCatalogEntry{}, false
 	}
-	clean = strings.TrimPrefix(clean, "tools.")
 	for _, ent := range entries {
 		if ent.Name == clean || ent.CallPath == clean {
 			return ent, true
@@ -126,7 +166,63 @@ func resolveCatalogEntry(entries []codeCatalogEntry, ref string) (codeCatalogEnt
 			return ent, true
 		}
 	}
-	return codeCatalogEntry{}, false
+	if ent, ok := resolvePrefixedCatalogEntry(entries, low); ok {
+		return ent, true
+	}
+	return resolveFlatAliasCatalogEntry(entries, low)
+}
+
+var preferredPositionalParamOrder = []string{
+	"query",
+	"name",
+	"path",
+	"topic_id",
+	"agent_id",
+	"id",
+	"dir",
+	"output_id",
+}
+
+func resolvePositionalToolArgs(ent codeCatalogEntry, argsMap map[string]any, posArgs []any) error {
+	if len(posArgs) == 0 {
+		return nil
+	}
+	propNames := schemaPropNames(ent.Parameters)
+	if len(posArgs) > 1 {
+		return fmt.Errorf("%s expects keyword arguments (%s), got %d positional arguments", ent.CallPath, strings.Join(propNames, ", "), len(posArgs))
+	}
+	reqSet := schemaRequiredSet(ent.Parameters)
+	var missingReq []string
+	for k := range reqSet {
+		if _, exists := argsMap[k]; !exists {
+			missingReq = append(missingReq, k)
+		}
+	}
+	sort.Strings(missingReq)
+	if len(missingReq) == 1 {
+		argsMap[missingReq[0]] = posArgs[0]
+		return nil
+	}
+	if len(missingReq) == 0 {
+		if len(propNames) == 1 {
+			if _, exists := argsMap[propNames[0]]; !exists {
+				argsMap[propNames[0]] = posArgs[0]
+				return nil
+			}
+		}
+		for _, cand := range preferredPositionalParamOrder {
+			if slices.Contains(propNames, cand) {
+				if _, exists := argsMap[cand]; !exists {
+					argsMap[cand] = posArgs[0]
+					return nil
+				}
+			}
+		}
+	}
+	if len(propNames) == 0 {
+		return fmt.Errorf("%s takes no positional arguments", ent.CallPath)
+	}
+	return fmt.Errorf("%s expects keyword arguments (available: %s)", ent.CallPath, strings.Join(propNames, ", "))
 }
 
 func collectInactiveMCPHints(cfg Config, activeServers map[string]bool, skills []Skill, queryTokens []string) []inactiveMCPServerHint {

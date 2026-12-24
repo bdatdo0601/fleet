@@ -242,10 +242,56 @@ func (e *Engine) buildLocationOptInCardPayload(title string, data any) WidgetPay
 	}
 }
 
+func firstNonNilArg(args map[string]any, keys ...string) (any, bool) {
+	for _, k := range keys {
+		if v, ok := args[k]; ok && v != nil {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+var cardTopLevelPromoteTable = map[string]struct {
+	wrapKey string
+	keys    []string
+}{
+	"choices":   {wrapKey: "choices", keys: []string{"choices", "options", "items"}},
+	"agents":    {wrapKey: "agents", keys: []string{"agents", "items"}},
+	"agenda":    {wrapKey: "items", keys: []string{"items", "events", "agenda"}},
+	"markdown":  {keys: []string{"markdown", "text", "content", "body"}},
+	"key_value": {keys: []string{"items", "pairs"}},
+}
+
+func promoteTopLevelCardData(kind string, args map[string]any) any {
+	if data, ok := args["data"]; ok && data != nil {
+		return data
+	}
+	if spec, ok := cardTopLevelPromoteTable[kind]; ok {
+		if v, found := firstNonNilArg(args, spec.keys...); found {
+			if spec.wrapKey != "" {
+				return map[string]any{spec.wrapKey: v}
+			}
+			return v
+		}
+		return nil
+	}
+	switch kind {
+	case "mcp_oauth":
+		if strArg(args, "server") != "" || strArg(args, "name") != "" {
+			return args
+		}
+	case "location_opt_in":
+		if strArg(args, "reason") != "" || strArg(args, "follow_up") != "" {
+			return args
+		}
+	}
+	return nil
+}
+
 func (e *Engine) buildRenderCardPayload(args map[string]any) (WidgetPayload, error) {
 	kind := strings.ToLower(cmp.Or(strArg(args, "kind"), "markdown"))
 	title := strArg(args, "title")
-	data := args["data"]
+	data := promoteTopLevelCardData(kind, args)
 	switch kind {
 	case "a2ui":
 		return wrapUIDSLResult(uidsl.BuildRenderA2UIPayload(args))

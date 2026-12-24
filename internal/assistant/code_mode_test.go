@@ -619,3 +619,234 @@ func TestCodeBridgeWaitForLiveApprovalAutoApprovePrecedence(t *testing.T) {
 		t.Fatal("expected host_write inside code_bridge not to auto-approve")
 	}
 }
+
+func TestCodeModeAgentToolCallingErgonomics(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available in PATH")
+	}
+	eng, _, _ := setupCodeModeTestEngine(t, true)
+	v, err := eng.vault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.WriteFile("Notes/trmnl.md", "# TRMNL\nE-ink plugin notes.\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.SaveSkill("big-boi-gsuite", "---\nname: big-boi-gsuite\ndescription: Gmail and Calendar\n---\nUse gsuite_get_message.\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	var mcpCalls atomic.Int32
+	srv := newMockHTTPMCPServer(t, "ping", `{"pong":true}`, &mcpCalls)
+	defer srv.Close()
+
+	cfg := eng.Config()
+	cfg.MCPServers = []MCPServerConfig{{
+		Name:      "ondemand-gsuite",
+		Transport: "http",
+		URL:       srv.URL,
+		Enabled:   true,
+		LoadMode:  MCPLoadModeOnDemand,
+	}}
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	var widgets []WidgetPayload
+	var steps []ToolStep
+	var stepsMu sync.Mutex
+	var toolsDirty atomic.Bool
+	tctx := &toolExecContext{
+		ChannelID:  "general",
+		Source:     "chat",
+		Model:      DefaultChatModel,
+		Round:      1,
+		Config:     eng.Config(),
+		BypassHITL: true,
+		Widgets:    &widgets,
+		Steps:      &steps,
+		StepsMu:    &stepsMu,
+		Published:  &publishedPathTracker{},
+		ToolsDirty: &toolsDirty,
+	}
+
+	script := `
+from tools import parallel
+import tools as T
+import fleet as F
+
+# 1. Bare tools_search, tools.tools_search, tools_info, tools.list, tools.namespaces
+s1 = tools_search(query="vault", limit=5)
+s2 = T.tools_search(query="topic", limit=5)
+i1 = tools_info("vault_search")
+l1 = tools.list(namespace="vault", limit=10)
+ns1 = tools.namespaces()
+ns2 = tools.list_namespaces()
+
+# 2. tools.<namespace>.<method> and redundant prefixes and flat aliases
+tl = tools.util.topic_list(limit=5)
+sk1 = skill.read("big-boi-gsuite")
+sk2 = skill.skill_read(name="big-boi-gsuite")
+vs = vault.search("TRMNL")
+mcps = tools.mcp_admin.list()
+mcps2 = tools.mcp_admin_list()
+
+# 3. Labelled tuple in tools.parallel
+par = parallel([
+    ("v", lambda: vault.search("TRMNL")),
+    ("s", lambda: skill.read("big-boi-gsuite")),
+])
+
+# 4. Auto-activate dormant on_demand MCP server on direct mcp.<server>.<tool> call
+ping_res = tools.mcp.ondemand_gsuite.ping()
+
+# 5. Helpful error + hint on missing MCP tool on active gsuite-like server
+missing_err = ""
+try:
+    mcp.ondemand_gsuite.gsuite_get_attachment(id="123")
+except ToolError as exc:
+    missing_err = str(exc)
+
+# 6. Top-level render_card choices promotion
+card = tools.ui.render_card(
+    kind="choices",
+    title="Next step",
+    choices=[{"label": "Book Mon", "prompt": "Book Monday 10:30 AM"}],
+)
+
+{
+    "s1_ok": len(s1.get("tools", [])) > 0,
+    "s2_ok": len(s2.get("tools", [])) > 0,
+    "i1_ok": len(i1.get("interfaces", [])) == 1,
+    "l1_ok": len(l1.get("tools", [])) > 0,
+    "ns_ok": ns1.get("vault", 0) > 0 and ns1 == ns2,
+    "tl_ok": isinstance(tl, dict),
+    "sk_ok": "gsuite_get_message" in sk1.get("content", "") and sk1.get("name") == sk2.get("name"),
+    "vs_ok": len(vs) > 0 if isinstance(vs, list) else bool(vs),
+    "mcps_ok": "servers" in mcps and "servers" in mcps2,
+    "par_len": len(par),
+    "ping_ok": ping_res.get("pong") is True,
+    "missing_hint": "Available: mcp.ondemand_gsuite.ping" in missing_err and "http_request_with_credential" in missing_err,
+    "card_ok": card.get("attached") is True and card.get("kind") == "choices",
+    "fleet_ok": hasattr(F, "memory_search"),
+}
+`
+	argsJSON, _ := json.Marshal(map[string]any{"code": script, "lang": "python"})
+	rawOut, err := eng.executeTool(t.Context(), ToolCall{
+		ID:       "cm-erg-1",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "code_exec", Arguments: string(argsJSON)},
+	}, tctx)
+	if err != nil {
+		t.Fatalf("ergonomics python code_exec failed: %v", err)
+	}
+	var out struct {
+		ExitCode int            `json:"exit_code"`
+		Stderr   string         `json:"stderr"`
+		Result   map[string]any `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(rawOut), &out); err != nil {
+		t.Fatalf("decode ergonomics output: %v (%s)", err, rawOut)
+	}
+	if out.ExitCode != 0 {
+		t.Fatalf("expected exit_code 0, got %d stderr=%s", out.ExitCode, out.Stderr)
+	}
+	for k, want := range map[string]any{
+		"s1_ok":        true,
+		"s2_ok":        true,
+		"i1_ok":        true,
+		"l1_ok":        true,
+		"ns_ok":        true,
+		"tl_ok":        true,
+		"sk_ok":        true,
+		"vs_ok":        true,
+		"mcps_ok":      true,
+		"par_len":      float64(2),
+		"ping_ok":      true,
+		"missing_hint": true,
+		"card_ok":      true,
+		"fleet_ok":     true,
+	} {
+		if out.Result[k] != want {
+			t.Fatalf("unexpected ergonomics result[%q]=%#v (want %#v); full=%+v", k, out.Result[k], want, out.Result)
+		}
+	}
+
+	// Verify top-level await in Python falls back cleanly without SyntaxError.
+	awaitScript := `
+import asyncio
+r = await tools.parallel([
+    lambda: mcp.ondemand_gsuite.ping(),
+    lambda: skill.read("big-boi-gsuite"),
+])
+await asyncio.sleep(0)
+RESULT = {"ping": r[0].get("pong"), "skill": r[1].get("name")}
+`
+	awaitArgs, _ := json.Marshal(map[string]any{"code": awaitScript, "lang": "python"})
+	awaitRaw, err := eng.executeTool(t.Context(), ToolCall{
+		ID:       "cm-erg-await",
+		Type:     "function",
+		Function: ToolCallFunction{Name: "code_exec", Arguments: string(awaitArgs)},
+	}, tctx)
+	if err != nil {
+		t.Fatalf("top-level await code_exec failed: %v", err)
+	}
+	var awaitOut struct {
+		ExitCode int            `json:"exit_code"`
+		Stderr   string         `json:"stderr"`
+		Result   map[string]any `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(awaitRaw), &awaitOut); err != nil {
+		t.Fatalf("decode await output: %v (%s)", err, awaitRaw)
+	}
+	if awaitOut.ExitCode != 0 || awaitOut.Result["ping"] != true || awaitOut.Result["skill"] != "big-boi-gsuite" {
+		t.Fatalf("expected top-level await fallback to succeed, got exit=%d stderr=%s result=%+v", awaitOut.ExitCode, awaitOut.Stderr, awaitOut.Result)
+	}
+
+	// Verify bun TypeScript shims when bun is available.
+	if _, bErr := exec.LookPath("bun"); bErr == nil {
+		tsScript := `
+const [srch, inf, sk, ns] = await Promise.all([
+  tools_search({ query: "vault", limit: 3 }),
+  tools_info("vault_search"),
+  skill.read("big-boi-gsuite"),
+  tools.namespaces(),
+]);
+return {
+  srch_ok: Array.isArray(srch?.tools) && srch.tools.length > 0,
+  inf_ok: Array.isArray(inf?.interfaces) && inf.interfaces.length === 1,
+  sk_ok: sk?.name === "big-boi-gsuite",
+  ns_ok: (ns?.vault || 0) > 0,
+};
+`
+		tsArgs, _ := json.Marshal(map[string]any{"code": tsScript, "lang": "ts"})
+		tsRaw, err := eng.executeTool(t.Context(), ToolCall{
+			ID:       "cm-erg-ts",
+			Type:     "function",
+			Function: ToolCallFunction{Name: "code_exec", Arguments: string(tsArgs)},
+		}, tctx)
+		if err != nil {
+			t.Fatalf("ts code_exec failed: %v", err)
+		}
+		var tsOut struct {
+			ExitCode int            `json:"exit_code"`
+			Stderr   string         `json:"stderr"`
+			Result   map[string]any `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(tsRaw), &tsOut); err != nil {
+			t.Fatalf("decode ts output: %v (%s)", err, tsRaw)
+		}
+		if tsOut.ExitCode != 0 || tsOut.Result["srch_ok"] != true || tsOut.Result["inf_ok"] != true || tsOut.Result["sk_ok"] != true || tsOut.Result["ns_ok"] != true {
+			t.Fatalf("unexpected ts ergonomics result: exit=%d stderr=%s result=%+v", tsOut.ExitCode, tsOut.Stderr, tsOut.Result)
+		}
+	}
+}
+
+func TestSafeMCPHTTPClientNo30sCap(t *testing.T) {
+	t.Parallel()
+	cli := newSafeMCPHTTPClient("http://127.0.0.1:18440/mcp")
+	if cli.Timeout != 0 {
+		t.Fatalf("expected newSafeMCPHTTPClient to rely on request ctx instead of fixed Client.Timeout, got %v", cli.Timeout)
+	}
+}

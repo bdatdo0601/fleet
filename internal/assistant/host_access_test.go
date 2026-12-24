@@ -355,7 +355,7 @@ func TestBackgroundTurnsExcludeAndRejectHostTools(t *testing.T) {
 		// code_bridge must also reject host.* / host_* in background turns.
 		bridge := &codeToolBridge{eng: eng, tctx: tctxBG}
 		for _, ref := range []string{"host.read_file", "host_read_file"} {
-			if _, bErr := bridge.resolveBridgeToolName(t.Context(), ref); bErr == nil || !strings.Contains(bErr.message, "host tools are not available in background turns") {
+			if _, _, bErr := bridge.resolveBridgeToolEntry(t.Context(), ref); bErr == nil || !strings.Contains(bErr.message, "host tools are not available in background turns") {
 				t.Fatalf("expected bridge rejection for %s in %q, got %+v", ref, bgSrc, bErr)
 			}
 		}

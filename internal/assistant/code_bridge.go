@@ -315,7 +315,19 @@ func (b *codeToolBridge) handleCall(w http.ResponseWriter, r *http.Request) {
 	if argsMap == nil {
 		argsMap = map[string]any{}
 	}
-	val, bErr := b.invokeTool(r.Context(), toolRef, argsMap)
+	var posArgs []any
+	if rawPos, ok := req["positional_args"].([]any); ok {
+		posArgs = rawPos
+	}
+	if val, handled, hErr := b.tryHandleBridgeMetaCall(r.Context(), toolRef, argsMap, posArgs); handled {
+		if hErr != nil {
+			writeBridgeError(w, http.StatusBadRequest, "tool_error", hErr.Error(), "", "")
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": val})
+		return
+	}
+	val, bErr := b.invokeToolWithPositional(r.Context(), toolRef, argsMap, posArgs)
 	if bErr != nil {
 		writeBridgeError(w, cmp.Or(bErr.status, http.StatusBadRequest), bErr.code, bErr.message, bErr.approvalID, bErr.note)
 		return
@@ -323,40 +335,149 @@ func (b *codeToolBridge) handleCall(w http.ResponseWriter, r *http.Request) {
 	writeBridgeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": val})
 }
 
-func (b *codeToolBridge) resolveBridgeToolName(ctx context.Context, toolRef string) (string, *codeBridgeErr) {
+func (b *codeToolBridge) tryHandleBridgeMetaCall(ctx context.Context, toolRef string, argsMap map[string]any, posArgs []any) (any, bool, error) {
+	clean := strings.TrimPrefix(strings.TrimSpace(toolRef), "tools.")
+	clean = strings.TrimPrefix(clean, "util.")
+	switch clean {
+	case "tools_search":
+		if len(posArgs) == 1 && strArg(argsMap, "query") == "" {
+			if q, ok := posArgs[0].(string); ok {
+				argsMap["query"] = q
+			}
+		}
+		res, err := b.eng.execToolsSearch(ctx, argsMap, b.tctx)
+		return res, true, err
+	case "tools_info":
+		if len(posArgs) > 0 && argsMap["names"] == nil && strArg(argsMap, "name") == "" {
+			argsMap["names"] = posArgs
+		}
+		res, err := b.eng.execToolsInfo(ctx, argsMap, b.tctx)
+		return res, true, err
+	default:
+		return nil, false, nil
+	}
+}
+
+func parseMCPToolRefParts(clean string) (serverIdent, toolIdent string, ok bool) {
+	if rest, cutOK := strings.CutPrefix(clean, "mcp."); cutOK {
+		srv, tool, hasTool := strings.Cut(rest, ".")
+		if hasTool && srv != "" && tool != "" {
+			return srv, tool, true
+		}
+	}
+	if rest, cutOK := strings.CutPrefix(clean, "mcp__"); cutOK {
+		srv, tool, hasTool := strings.Cut(rest, "__")
+		if hasTool && srv != "" && tool != "" {
+			return srv, tool, true
+		}
+	}
+	return "", "", false
+}
+
+func (b *codeToolBridge) resolveBridgeToolEntry(ctx context.Context, toolRef string) (string, *codeCatalogEntry, *codeBridgeErr) {
 	clean := strings.TrimPrefix(strings.TrimSpace(toolRef), "tools.")
 	if isExcludedFromCodeCatalog(clean) {
-		return "", &codeBridgeErr{status: http.StatusBadRequest, code: "forbidden_tool", message: fmt.Sprintf("tool %q cannot be called recursively from inside code_exec", clean)}
+		return "", nil, &codeBridgeErr{status: http.StatusBadRequest, code: "forbidden_tool", message: fmt.Sprintf("tool %q cannot be called recursively from inside code_exec", clean)}
 	}
 	if isDirectOnlyCodeTool(clean) {
-		return "", &codeBridgeErr{status: http.StatusBadRequest, code: "direct_only_tool", message: fmt.Sprintf("tool %q stops or rebuilds the sandbox container and must be called directly outside code_exec", clean)}
+		return "", nil, &codeBridgeErr{status: http.StatusBadRequest, code: "direct_only_tool", message: fmt.Sprintf("tool %q stops or rebuilds the sandbox container and must be called directly outside code_exec", clean)}
 	}
 	disableHost := toolCtxDisablesHostTools(b.tctx)
 	if disableHost && (strings.HasPrefix(clean, "host_") || strings.HasPrefix(clean, "host.")) {
-		return "", &codeBridgeErr{status: http.StatusForbidden, code: "forbidden_tool", message: "host tools are not available in background turns"}
+		return "", nil, &codeBridgeErr{status: http.StatusForbidden, code: "forbidden_tool", message: "host tools are not available in background turns"}
 	}
 	catalog := b.eng.buildCodeCatalogForTurn(ctx, b.tctx.ChannelID, b.tctx.TopicID, b.tctx.SandboxMode, disableHost)
 	if ent, ok := resolveCatalogEntry(catalog, clean); ok {
 		if ent.DirectOnly {
-			return "", &codeBridgeErr{status: http.StatusBadRequest, code: "direct_only_tool", message: fmt.Sprintf("tool %q must be called directly outside code_exec", ent.Name)}
+			return "", nil, &codeBridgeErr{status: http.StatusBadRequest, code: "direct_only_tool", message: fmt.Sprintf("tool %q must be called directly outside code_exec", ent.Name)}
 		}
-		return ent.Name, nil
+		return ent.Name, &ent, nil
+	}
+	if srvIdent, toolIdent, isMCP := parseMCPToolRefParts(clean); isMCP {
+		if resolvedName, ent, bErr := b.resolveOrAutoActivateMCPTool(ctx, clean, srvIdent, toolIdent, disableHost); bErr != nil || resolvedName != "" {
+			return resolvedName, ent, bErr
+		}
 	}
 	if after, ok := strings.CutPrefix(clean, "sandbox."); ok {
 		candidate := "sandbox_" + after
 		if isExcludedFromCodeCatalog(candidate) || isDirectOnlyCodeTool(candidate) {
-			return "", &codeBridgeErr{status: http.StatusBadRequest, code: "direct_only_tool", message: fmt.Sprintf("tool %q cannot be called inside code_exec", candidate)}
+			return "", nil, &codeBridgeErr{status: http.StatusBadRequest, code: "direct_only_tool", message: fmt.Sprintf("tool %q cannot be called inside code_exec", candidate)}
 		}
 	}
-	return clean, nil
+	return clean, nil, nil
 }
 
-func (b *codeToolBridge) invokeTool(reqCtx context.Context, toolRef string, argsMap map[string]any) (any, *codeBridgeErr) {
+func (b *codeToolBridge) resolveOrAutoActivateMCPTool(ctx context.Context, clean, srvIdent, toolIdent string, disableHost bool) (string, *codeCatalogEntry, *codeBridgeErr) {
+	var matchedSrv *MCPServerConfig
+	for _, raw := range b.eng.EffectiveMCPServers() {
+		srv := NormalizeMCPServerConfig(raw)
+		if srv.Name == "" || !srv.Enabled {
+			continue
+		}
+		if strings.EqualFold(sanitizeCodeIdent(srv.Name), srvIdent) || strings.EqualFold(srv.Name, srvIdent) {
+			cp := srv
+			matchedSrv = &cp
+			break
+		}
+	}
+	if matchedSrv == nil {
+		return "", nil, nil
+	}
+	activeSet := b.eng.activeMCPServerSet(b.tctx.ChannelID, b.tctx.TopicID)
+	if !activeSet[matchedSrv.Name] && NormalizeMCPLoadMode(matchedSrv.LoadMode) == MCPLoadModeOnDemand {
+		info := b.eng.activateAndLoadMCPServers(ctx, b.tctx, []string{matchedSrv.Name})
+		if len(info) > 0 && info[0].Status != "active" {
+			msg := cmp.Or(info[0].Error, info[0].NextStep, fmt.Sprintf("MCP server %q is not ready (status=%s)", matchedSrv.Name, info[0].Status))
+			return "", nil, &codeBridgeErr{status: http.StatusBadRequest, code: "mcp_not_active", message: msg}
+		}
+	}
+	catalog := b.eng.buildCodeCatalogForTurn(ctx, b.tctx.ChannelID, b.tctx.TopicID, b.tctx.SandboxMode, disableHost)
+	if ent, ok := resolveCatalogEntry(catalog, clean); ok {
+		return ent.Name, &ent, nil
+	}
+	targetNS := "mcp." + sanitizeCodeIdent(matchedSrv.Name)
+	var avail []string
+	for _, ent := range catalog {
+		if strings.EqualFold(ent.Namespace, targetNS) {
+			avail = append(avail, ent.CallPath)
+		}
+	}
+	if len(avail) == 0 {
+		return "", nil, nil
+	}
+	slices.Sort(avail)
+	shown := avail
+	suffix := ""
+	if len(shown) > 25 {
+		shown = shown[:25]
+		suffix = fmt.Sprintf(" (+%d more)", len(avail)-25)
+	}
+	hint := ""
+	lowTool := strings.ToLower(toolIdent)
+	if strings.Contains(lowTool, "attachment") && (strings.Contains(strings.ToLower(matchedSrv.Name), "gsuite") || strings.Contains(strings.ToLower(matchedSrv.Name), "gmail")) {
+		hint = ` Hint: Gmail attachments are fetched via gsuite_get_message or creds.http_request_with_credential (see skill.read(name="credentials-and-mcp")).`
+	}
+	return "", nil, &codeBridgeErr{
+		status:  http.StatusBadRequest,
+		code:    "unknown_mcp_tool",
+		message: fmt.Sprintf("unknown MCP tool %q on server %q. Available: %s%s.%s", clean, matchedSrv.Name, strings.Join(shown, ", "), suffix, hint),
+	}
+}
+
+func (b *codeToolBridge) invokeToolWithPositional(reqCtx context.Context, toolRef string, argsMap map[string]any, posArgs []any) (any, *codeBridgeErr) {
 	b.callWG.Add(1)
 	defer b.callWG.Done()
-	canonicalName, rErr := b.resolveBridgeToolName(reqCtx, toolRef)
+	canonicalName, ent, rErr := b.resolveBridgeToolEntry(reqCtx, toolRef)
 	if rErr != nil {
 		return nil, rErr
+	}
+	if len(posArgs) > 0 {
+		if ent == nil {
+			return nil, &codeBridgeErr{status: http.StatusBadRequest, code: "bad_args", message: fmt.Sprintf("%s expects keyword arguments or a single dict", toolRef)}
+		}
+		if pErr := resolvePositionalToolArgs(*ent, argsMap, posArgs); pErr != nil {
+			return nil, &codeBridgeErr{status: http.StatusBadRequest, code: "bad_args", message: pErr.Error()}
+		}
 	}
 	// Nested code_exec tool calls are tracked for observability but excluded from tool-call limits.
 	b.callCount.Add(1)
