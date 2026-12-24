@@ -380,12 +380,14 @@ func (c *codexAppServerClient) handleTurnAndDeltaNotification(method, threadID s
 		c.mu.Unlock()
 		c.applyProgressDelta(threadID, progressDelta{ResetTurn: true, ImmediatePush: true})
 	case "turn/completed":
-		c.finishThreadRequests(threadID)
-		c.mu.Lock()
-		delete(c.activeTurns, threadID)
-		delete(c.agentTextBuf, threadID)
-		c.mu.Unlock()
-		c.pushCapabilitiesSnapshot(threadID)
+		c.finishTurn(threadID)
+		turn, _ := params["turn"].(map[string]any)
+		status := mapArgString(turn, "status")
+		if status == "completed" {
+			c.pushCapabilitiesSnapshot(threadID)
+			return
+		}
+		c.pushCodexError(threadID, "turn", cmp.Or(status, "missing"), codexErrorReason(turn, params))
 	case "turn/plan/updated":
 		dl := progressDelta{
 			Phase:         mapArgString(params, "explanation"),
@@ -414,6 +416,52 @@ func (c *codexAppServerClient) handleTurnAndDeltaNotification(method, threadID s
 			}
 		}
 	}
+}
+
+func (c *codexAppServerClient) finishTurn(threadID string) {
+	c.finishThreadRequests(threadID)
+	c.mu.Lock()
+	delete(c.activeTurns, threadID)
+	delete(c.agentTextBuf, threadID)
+	c.mu.Unlock()
+}
+
+func codexErrorReason(fields ...map[string]any) string {
+	for _, obj := range fields {
+		nested, _ := obj["error"].(map[string]any)
+		if reason := cmp.Or(mapArgString(nested, "message", "reason", "additionalDetails"),
+			mapArgString(obj, "error", "reason", "message")); reason != "" {
+			return reason
+		}
+	}
+	return ""
+}
+
+func (c *codexAppServerClient) pushCodexError(threadID, source, status, reason string) {
+	d := c.daemon
+	if d == nil {
+		return
+	}
+	summary := fmt.Sprintf("Codex %s status: %s", source, status)
+	if reason != "" {
+		summary += ": " + reason
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ts := d.sessions[threadID]
+	if ts == nil {
+		return
+	}
+	now := time.Now()
+	pt := ts.ensureProgressLocked()
+	pt.applyDelta(progressDelta{LastError: summary}, now)
+	pt.markFlushed(now)
+	d.enqueueEventLocked(agents.NodeEventPush{
+		Session:   d.toSnapshot(ts),
+		EventKind: agents.EventToolError,
+		Summary:   agents.TruncateRunes(summary, 500),
+		Payload:   map[string]any{"source": source, "status": status, "message": reason},
+	})
 }
 
 func (c *codexAppServerClient) applyProgressDelta(threadID string, dl progressDelta) {

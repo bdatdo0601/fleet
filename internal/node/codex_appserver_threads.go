@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"slices"
@@ -129,7 +130,8 @@ func (c *codexAppServerClient) handleThreadStatusChanged(threadID string, params
 		return
 	}
 	statusObj, _ := params["status"].(map[string]any)
-	switch mapArgString(statusObj, "type") {
+	status := cmp.Or(mapArgString(statusObj, "type"), mapArgString(params, "status"))
+	switch status {
 	case "active":
 		c.mu.Lock()
 		ephemeral := c.ephemeralThreads[threadID]
@@ -166,6 +168,12 @@ func (c *codexAppServerClient) handleThreadStatusChanged(threadID string, params
 		c.mu.Unlock()
 		if wasLoaded {
 			c.pushCapabilitiesSnapshot(threadID)
+		}
+	default:
+		kind := strings.ToLower(status)
+		if kind == "failed" || strings.Contains(kind, "error") {
+			c.finishTurn(threadID)
+			c.pushCodexError(threadID, "thread", status, codexErrorReason(statusObj, params))
 		}
 	}
 }

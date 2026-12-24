@@ -83,7 +83,7 @@
     { value: 'anthropic/claude-sonnet-5.5', label: 'Claude Sonnet 5.5' },
     { value: 'google/gemini-4-neon', label: 'Gemini 4 Neon (Top Coding)' },
     { value: 'anthropic/claude-opus-5.5', label: 'Claude Opus 5.5 (Peak)' },
-    { value: 'openai/gpt-6.2-astra', label: 'GPT-6.2 Astra (Peak)' },
+    { value: 'openai/gpt-6.3-astra', label: 'GPT-6.3 Astra (Peak)' },
   ] as const;
 
   const ROUTING_MODE_LABELS = new Map([

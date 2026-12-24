@@ -589,8 +589,8 @@ func TestEngineStreamingRoutingApprovalsAndObservationalMemory(t *testing.T) {
 	seenModelsMu.Lock()
 	gotModels := append([]string(nil), seenModels...)
 	seenModelsMu.Unlock()
-	if len(gotModels) == 0 || gotModels[0] != "openai/gpt-6.2-astra" {
-		t.Fatalf("expected /astra override model openai/gpt-6.2-astra, got %v", gotModels)
+	if len(gotModels) == 0 || gotModels[0] != string(modelAstra) {
+		t.Fatalf("expected /astra override model %s, got %v", modelAstra, gotModels)
 	}
 	if !sawCacheControl.Load() {
 		t.Fatalf("expected cache_control breakpoint in system prompt")
@@ -2512,5 +2512,12 @@ func TestDeleteChannelAndDigestFallback(t *testing.T) {
 	}
 	if eng2.store.IsChannelDeleted("digest-custom") {
 		t.Fatalf("expected deleted tombstone cleared after UpsertChannel")
+	}
+}
+
+func TestDefaultAstraAlias(t *testing.T) {
+	t.Parallel()
+	if got := DefaultAliases()["astra"]; got != "openai/gpt-6.3-astra" {
+		t.Fatalf("unexpected astra alias %q", got)
 	}
 }
