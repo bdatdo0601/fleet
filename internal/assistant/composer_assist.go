@@ -136,6 +136,11 @@ type composerAssistContext struct {
 	TopicUnresolved  bool
 	Ongoing          []Topic
 	Candidates       []Topic
+	TopicByID        map[string]Topic
+	FocusedTopic     *Topic
+	ReplyToMessage   *Message
+	TopicMessages    []Message
+	ChannelMessages  []Message
 	BriefingItems    []BriefingItem
 	WritableChannels []Channel
 	Fleet            composerFleetSnapshot
@@ -207,15 +212,24 @@ func (e *Engine) gatherComposerAssistContext(ctx context.Context, cfg Config, ch
 	allTopics, _ := e.store.ListTopics(ch.ID, ch.ContextEpoch, true)
 	ongoing, _ := e.store.ListTopics(ch.ID, ch.ContextEpoch, false)
 	slugAliases := e.store.ListTopicAliases(ch.ID, ch.ContextEpoch)
+	topicByID := make(map[string]Topic, len(allTopics))
+	for _, t := range allTopics {
+		if t.ID != "" {
+			topicByID[t.ID] = t
+		}
+	}
 	parsed := parseTopicInputWithAliases(trimmed, allTopics, slugAliases, cfg.Models.Aliases)
 	_, _, cleanText := parseTurnDirectives(trimmed, cfg.Models.Aliases)
 
+	replyMsg := e.loadSameChannelReplyMessage(ch.ID, req.ReplyToID)
 	topicUnresolved := strings.TrimSpace(req.FocusedTopicID) == "" && parsed.TargetTopic == nil && !parsed.ForceNew
-	if topicUnresolved && req.ReplyToID > 0 {
-		if parent, err := e.store.GetMessageByID(req.ReplyToID); err == nil && parent != nil && parent.TopicID != "" {
-			topicUnresolved = false
-		}
+	if topicUnresolved && replyMsg != nil && replyMsg.TopicID != "" {
+		topicUnresolved = false
 	}
+
+	scopeTopicID := resolveScopeTopicID(req.FocusedTopicID, replyMsg, parsed)
+	focusedTopicPtr := e.resolveActionTopicPtr(ch.ID, scopeTopicID, topicByID)
+	topicMsgs, channelMsgs := e.loadVisibleActionContextMessages(ch.ID, scopeTopicID, replyMsg)
 
 	ongoingSorted := sortTopicsByUpdatedDesc(ongoing)
 	candidates := ongoingSorted
@@ -243,6 +257,11 @@ func (e *Engine) gatherComposerAssistContext(ctx context.Context, cfg Config, ch
 		TopicUnresolved:  topicUnresolved,
 		Ongoing:          ongoingSorted,
 		Candidates:       candidates,
+		TopicByID:        topicByID,
+		FocusedTopic:     focusedTopicPtr,
+		ReplyToMessage:   replyMsg,
+		TopicMessages:    topicMsgs,
+		ChannelMessages:  channelMsgs,
 		BriefingItems:    briefingItems,
 		WritableChannels: writable,
 		Fleet:            e.collectComposerFleetSnapshot(),
@@ -315,7 +334,7 @@ func (e *Engine) buildComposerDecisionInputs(
 		}
 	}
 
-	enrichComposerState(state, req, actx)
+	enrichComposerState(state, req, actx, candSet)
 
 	if strings.TrimSpace(req.SelectedModel) == "" && strings.TrimSpace(actx.Channel.Model) == "" {
 		questions = append(questions, DecisionQuestion{
@@ -348,7 +367,44 @@ func (e *Engine) buildComposerDecisionInputs(
 	return state, questions, candSet, briefingMap, metaMap
 }
 
-func enrichComposerState(state map[string]any, req ComposerAssistRequest, actx composerAssistContext) {
+func attachComposerMessageContext(state map[string]any, actx composerAssistContext, skipTopicIDs map[string]bool) {
+	if actx.FocusedTopic != nil {
+		state["focused_topic"] = map[string]string{
+			"id":    actx.FocusedTopic.ID,
+			"slug":  actx.FocusedTopic.Slug,
+			"title": actx.FocusedTopic.Title,
+		}
+	}
+	if topicRows := buildComposerAssistRecentMessages(
+		actx.TopicMessages, maxComposerAssistTopicMessages, maxComposerAssistMessageChars, maxComposerAssistTotalChars, false, actx.TopicByID, nil,
+	); len(topicRows) > 0 {
+		state["active_topic_messages"] = topicRows
+	}
+	if chanRows := buildComposerAssistRecentMessages(
+		actx.ChannelMessages, maxComposerAssistChannelMessages, maxComposerAssistMessageChars, maxComposerAssistTotalChars, true, actx.TopicByID, skipTopicIDs,
+	); len(chanRows) > 0 {
+		state["recent_channel_messages"] = chanRows
+	}
+	if actx.ReplyToMessage != nil {
+		if body := truncatePreservingUntrustedFence(formatActionMessageBody(*actx.ReplyToMessage), maxComposerAssistMessageChars); body != "" {
+			state["replied_to_message"] = map[string]string{
+				"role":    cmp.Or(strings.TrimSpace(actx.ReplyToMessage.Role), "assistant"),
+				"source":  strings.TrimSpace(actx.ReplyToMessage.Source),
+				"content": body,
+			}
+		}
+	}
+}
+
+func enrichComposerState(state map[string]any, req ComposerAssistRequest, actx composerAssistContext, candSet map[string]Topic) {
+	var skipChannelTopics map[string]bool
+	if len(candSet) > 0 {
+		skipChannelTopics = make(map[string]bool, len(candSet))
+		for id := range candSet {
+			skipChannelTopics[id] = true
+		}
+	}
+	attachComposerMessageContext(state, actx, skipChannelTopics)
 	state["pending_file_count"] = req.PendingFileCount
 	if len(req.PendingFileNames) > 0 {
 		state["pending_file_names"] = req.PendingFileNames

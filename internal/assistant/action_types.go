@@ -232,7 +232,7 @@ func builtinSessionAndReminderActions() []ComposerAction {
 				"required": []string{"prompt"},
 			},
 			ExtractFields: map[string]any{
-				"prompt": map[string]any{"type": "text", "instructions": "Exact task prompt without spawn command filler"},
+				"prompt": map[string]any{"type": "text", "instructions": "Exact task prompt without spawn command filler; incorporate concrete details from active topic or recent chat context when referenced"},
 				"name":   map[string]any{"type": "text", "instructions": "Optional short kebab-case session name"},
 			},
 			TargetKind:      ActionTargetBuiltin,
@@ -284,7 +284,7 @@ func builtinSessionAndReminderActions() []ComposerAction {
 				"required": []string{"title"},
 			},
 			ExtractFields: map[string]any{
-				"title":   map[string]any{"type": "text", "instructions": "What the user wants to be reminded about without 'remind me to' filler"},
+				"title":   map[string]any{"type": "text", "instructions": "What the user wants to be reminded about without 'remind me to' filler; resolve abbreviated references from active topic or recent chat context"},
 				"fire_at": map[string]any{"type": "datetime", "instructions": "Explicit date/time for the reminder, null if no time is specified"},
 				"delay":   map[string]any{"type": "duration", "instructions": "Relative delay such as 30 minutes or 2 hours, null if not specified"},
 			},

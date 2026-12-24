@@ -96,12 +96,20 @@ func (e *Engine) ExecuteComposerFastPath(ctx context.Context, req ComposerFastPa
 func (e *Engine) buildFastPathSpawnPrefill(
 	ctx context.Context,
 	cfg Config,
+	ch Channel,
 	fleet composerFleetSnapshot,
 	req ComposerFastPathRequest,
 	content string,
 ) (spawnArgExtraction, *ComposerSpawnPrefill) {
 	args := extractSpawnArgsDeterministic(content, fleet)
-	if fastArgs, ok := e.extractSpawnArgsWithFastModel(ctx, cfg, content, fleet); ok {
+	reqCtx := "Request: " + content
+	if e != nil && e.store != nil {
+		actx := e.buildActionExtractContext(cfg, ch, strings.TrimSpace(req.TopicID), 0, content, "")
+		if len(actx.TopicMessages) > 0 || len(actx.ChannelMessages) > 0 || actx.LinkedBriefing != nil {
+			reqCtx = buildActionExtractionState(actx)
+		}
+	}
+	if fastArgs, ok := e.extractSpawnArgsWithFastModelContext(ctx, cfg, reqCtx, fleet); ok {
 		args.Device = cmp.Or(args.Device, fastArgs.Device)
 		args.Harness = cmp.Or(args.Harness, fastArgs.Harness)
 		args.RepoPath = cmp.Or(args.RepoPath, fastArgs.RepoPath)
@@ -179,7 +187,7 @@ func (e *Engine) executeSpawnFastPath(
 	}
 
 	fleet := e.collectComposerFleetSnapshot()
-	args, prefill := e.buildFastPathSpawnPrefill(ctx, cfg, fleet, req, content)
+	args, prefill := e.buildFastPathSpawnPrefill(ctx, cfg, ch, fleet, req, content)
 	return e.runSpawnWithPrefill(ctx, cfg, ch, req, fleet, prefill, args.Name, content, false)
 }
 
@@ -533,15 +541,6 @@ func extractSpawnArgsDeterministic(content string, fleet composerFleetSnapshot) 
 	stripped := spawnPrefixRE.ReplaceAllString(strings.TrimSpace(content), "")
 	out.Prompt = cmp.Or(strings.TrimSpace(stripped), content)
 	return out
-}
-
-func (e *Engine) extractSpawnArgsWithFastModel(
-	ctx context.Context,
-	cfg Config,
-	content string,
-	fleet composerFleetSnapshot,
-) (spawnArgExtraction, bool) {
-	return e.extractSpawnArgsWithFastModelContext(ctx, cfg, "Request: "+content, fleet)
 }
 
 func (e *Engine) extractSpawnArgsWithFastModelContext(

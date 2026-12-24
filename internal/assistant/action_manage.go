@@ -174,7 +174,7 @@ func (e *Engine) evalActionTestCase(ctx context.Context, cfg Config, ch Channel,
 		RetrievedTop: retrieved,
 	}
 	if retrieved {
-		e.evalActionStage1Decision(ctx, cfg, ch.ID, focused, utt, act.ID, assistCtx.CandidateActions, &res)
+		e.evalActionStage1Decision(ctx, cfg, ch.ID, focused, utt, act.ID, assistCtx, &res)
 	}
 	extCtx := e.buildActionExtractContext(cfg, ch, focused, replyToID, utt, "")
 	extArgs, missing, valErrs := e.extractActionInputs(ctx, cfg, act, extCtx, nil, false)
@@ -193,14 +193,14 @@ func (e *Engine) evalActionStage1Decision(
 	ctx context.Context,
 	cfg Config,
 	channelID, focused, utt, actionID string,
-	candidates []ComposerAction,
+	assistCtx composerAssistContext,
 	res *ActionTestCaseResult,
 ) {
 	if e.llm == nil || strings.TrimSpace(cfg.APIKey) == "" || strings.TrimSpace(cfg.Models.Decision) == "" {
 		return
 	}
 	fpCriteria := map[string]string{"none": "Normal assistant prompt or question requiring an LLM reply"}
-	for _, cand := range candidates {
+	for _, cand := range assistCtx.CandidateActions {
 		fpCriteria[cand.ID] = cmp.Or(cand.Trigger, cand.Label)
 	}
 	dCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{
@@ -209,7 +209,9 @@ func (e *Engine) evalActionStage1Decision(
 		Stream:    "composer.action_test",
 		ChannelID: channelID,
 	})
-	ans, dErr := e.llm.DecideState(dCtx, cfg, map[string]any{"input": utt, "focused_topic_id": focused}, []DecisionQuestion{{
+	state := map[string]any{"input": utt, "focused_topic_id": focused, "channel": channelID}
+	attachComposerMessageContext(state, assistCtx, nil)
+	ans, dErr := e.llm.DecideState(dCtx, cfg, state, []DecisionQuestion{{
 		ID:           "fast_path",
 		Type:         "choice",
 		Instructions: "Does the user message directly map to an immediate Fleet action rather than a normal assistant turn?",
