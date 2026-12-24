@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -440,28 +441,169 @@ func (e *Engine) applyWorkerFindingToBriefing(ctx context.Context, cfg Config, b
 	e.publishEvent(StreamEvent{Type: "briefing_updated", Data: map[string]any{"action": "worker_updated", "id": updated.ID, "item": updated}})
 }
 
-func (e *Engine) applyWorkerFindingToDigest(ctx context.Context, cfg Config, tCfg EventTriageConfig, did string, f triageEvidenceFindingItem, runID, nowISO string) {
-	pkt, err := e.store.GetDigestPacket(did)
-	if err != nil || pkt == nil {
+func (e *Engine) findLiveBriefingForDigestPacket(pkt DigestPacket) *BriefingItem {
+	if e == nil || e.store == nil {
+		return nil
+	}
+	if pkt.ID != "" {
+		if b, err := e.store.FindLiveBriefingByDigestID(pkt.ID); err == nil && b != nil {
+			return b
+		}
+	}
+	if pkt.BriefingID != "" {
+		if b := e.getLiveBriefingByID(pkt.BriefingID); b != nil {
+			return b
+		}
+	}
+	if pkt.TraceKey != "" || (pkt.Subject != "" && !sharedSubject(pkt.Subject)) {
+		if b, err := e.store.FindMatchingActiveBriefing(pkt.TraceKey, pkt.Category, pkt.Subject); err == nil && b != nil {
+			return b
+		}
+	}
+	if pkt.TraceKey != "" {
+		if b, _, err := e.store.FindLiveBriefingTrackByTraceKey(pkt.TraceKey); err == nil && b != nil {
+			return b
+		}
+	}
+	return nil
+}
+
+func mergeBriefingSuggestedActions(existing, added []BriefingSuggestedAction) []BriefingSuggestedAction {
+	if len(added) == 0 {
+		return existing
+	}
+	out := make([]BriefingSuggestedAction, 0, len(existing)+len(added))
+	seen := make(map[string]bool, len(existing)+len(added))
+	addOne := func(a BriefingSuggestedAction) {
+		key := cmp.Or(a.ActionID, a.ID, a.Label)
+		if key == "" || seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, a)
+	}
+	for _, a := range added {
+		addOne(a)
+	}
+	for _, a := range existing {
+		addOne(a)
+	}
+	if len(out) > 4 {
+		out = out[:4]
+	}
+	return out
+}
+
+func (e *Engine) applyWorkerDigestOnlyFinding(pkt *DigestPacket, existing *BriefingItem, f triageEvidenceFindingItem, nowISO string) {
+	if existing != nil && (pkt.TriageOutcome == TriageOutcomeSurfaced || e.store.IsDigestLinkedToBriefing(pkt.ID, existing.ID)) {
 		return
 	}
-	if f.RecommendedOutcome == "digest_only" {
-		_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeDigestOnly, "", "worker:bg", cmp.Or(f.Summary, f.Headline), nowISO)
-		_, _ = e.store.RecordEventDecision(EventDecision{
-			DigestID:  pkt.ID,
-			Stage:     DecisionStageTriage,
-			Outcome:   TriageOutcomeDigestOnly,
-			ActorType: ActorTypeSystem,
-			ActorID:   "bg_worker",
-			Reason:    cmp.Or(f.Summary, f.Headline, "kept in digest after enrichment"),
-			ChannelID: pkt.SuggestedChannel,
-			CreatedAt: nowISO,
-		})
-		e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "worker_digest_only", "digest_id": pkt.ID}})
+	_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeDigestOnly, "", "worker:bg", cmp.Or(f.Summary, f.Headline), nowISO)
+	_, _ = e.store.RecordEventDecision(EventDecision{
+		DigestID:  pkt.ID,
+		Stage:     DecisionStageTriage,
+		Outcome:   TriageOutcomeDigestOnly,
+		ActorType: ActorTypeSystem,
+		ActorID:   "bg_worker",
+		Reason:    cmp.Or(f.Summary, f.Headline, "kept in digest after enrichment"),
+		ChannelID: pkt.SuggestedChannel,
+		CreatedAt: nowISO,
+	})
+	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "worker_digest_only", "digest_id": pkt.ID}})
+}
+
+func (e *Engine) applyWorkerResolveFinding(pkt *DigestPacket, existing *BriefingItem, f triageEvidenceFindingItem, runID, nowISO string) {
+	if existing == nil || f.ResolvedEvidence == "" {
+		if existing == nil && pkt.TriageOutcome != TriageOutcomeSurfaced {
+			_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeDigestOnly, "", "worker:bg", cmp.Or(f.ResolvedEvidence, f.Summary, "no_active_briefing_to_resolve"), nowISO)
+			_, _ = e.store.RecordEventDecision(EventDecision{
+				DigestID:  pkt.ID,
+				Stage:     DecisionStageTriage,
+				Outcome:   TriageOutcomeDigestOnly,
+				ActorType: ActorTypeSystem,
+				ActorID:   "bg_worker",
+				Reason:    "no_active_briefing_to_resolve",
+				ChannelID: pkt.SuggestedChannel,
+				CreatedAt: nowISO,
+			})
+		}
 		return
 	}
+	resolved, rErr := e.store.ResolveBriefingItem(existing.ID, BriefingStateResolved, "worker:"+cmp.Or(runID, "bg"), f.ResolvedEvidence, pkt.ID)
+	if rErr != nil {
+		return
+	}
+	_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeResolvedBriefing, "", "worker:bg", f.ResolvedEvidence, nowISO)
+	_, _ = e.store.RecordEventDecision(EventDecision{
+		DigestID:   pkt.ID,
+		BriefingID: resolved.ID,
+		Stage:      DecisionStageTriage,
+		Outcome:    TriageOutcomeResolvedBriefing,
+		ActorType:  ActorTypeSystem,
+		ActorID:    "bg_worker",
+		Reason:     f.ResolvedEvidence,
+		ChannelID:  resolved.ChannelID,
+		Metadata:   map[string]any{"confidence": f.Confidence, "run_id": runID, "actions_taken": len(f.ActionsTaken)},
+		CreatedAt:  nowISO,
+	})
+	e.publishEvent(StreamEvent{Type: "briefing_updated", Data: map[string]any{"action": "resolved", "id": resolved.ID, "item": resolved}})
+}
+
+func (e *Engine) buildWorkerUpdatePatchForExisting(tCfg EventTriageConfig, pkt DigestPacket, existing BriefingItem, f triageEvidenceFindingItem) BriefingUpdatePatch {
+	urgency := cmp.Or(existing.Urgency, "fyi")
+	score := existing.PriorityScore
+	if f.RecommendedOutcome == "needs_input" || f.RecommendedOutcome == "escalate_topic" {
+		urgency = "action"
+		score = max(score, max(fallbackPriorityScoreForPacket(pkt, urgency), 78))
+	}
+	state := existing.State
+	if f.RecommendedOutcome == "needs_input" {
+		state = BriefingStateNeedsInput
+	}
+	trusted := existing.Trusted && pkt.Trusted
+	patch := BriefingUpdatePatch{
+		ChannelID:       cmp.Or(existing.ChannelID, pkt.SuggestedChannel, "general"),
+		Archetype:       pkt.Archetype,
+		CardKind:        cmp.Or(f.CardKind, pkt.CardKind),
+		AttentionKind:   NormalizeAttentionKind(f.AttentionKind),
+		WorkstreamKey:   cmp.Or(f.WorkstreamKey, pkt.WorkstreamKey),
+		WorkstreamLabel: cmp.Or(f.WorkstreamLabel, pkt.WorkstreamLabel),
+		GoalTitle:       pkt.GoalTitle,
+		DueAt:           pkt.DueAt,
+		RollingKey:      pkt.RollingKey,
+		Severity:        pkt.Severity,
+		Trusted:         &trusted,
+		UntrustedEvents: pkt.UntrustedEvents,
+		State:           state,
+		Urgency:         urgency,
+		PriorityScore:   score,
+		PriorityReason:  f.ResolvedEvidence,
+		Headline:        f.Headline,
+		Summary:         f.Summary,
+		Facts:           f.Facts,
+		OpenLoops:       f.OpenLoops,
+		CardBlocks:      SanitizeBriefingBlocks(f.CardBlocks),
+		ExternalLinks:   slices.Concat(pkt.ExternalLinks, f.ExternalLinks),
+		Bindings:        pkt.Bindings,
+		WorkerStatus:    WorkerStatusIdle,
+		ActionsTaken:    f.ActionsTaken,
+		ExpiresAt:       resolveBriefingTTLHours(tCfg, pkt.Category, urgency),
+	}
+	if state == BriefingStateNeedsInput && patch.AttentionKind == "" {
+		patch.AttentionKind = AttentionNeedsYou
+	}
+	if f.UIDSL != "" {
+		if surf, rev, sErr := CompileBriefingUISurface(f.UIDSL, cmp.Or(f.Headline, existing.Headline), cmp.Or(f.Summary, existing.Summary)); sErr == nil {
+			patch.UISurface = surf
+			patch.UISurfaceRev = rev
+		}
+	}
+	return patch
+}
+
+func (e *Engine) buildWorkerCreateBriefingItem(tCfg EventTriageConfig, pkt DigestPacket, f triageEvidenceFindingItem, nowISO string) BriefingItem {
 	urgency := "fyi"
-	score := fallbackPriorityScoreForPacket(*pkt, urgency)
+	score := fallbackPriorityScoreForPacket(pkt, urgency)
 	if f.RecommendedOutcome == "needs_input" || f.RecommendedOutcome == "escalate_topic" {
 		urgency = "action"
 		score = max(score, 78)
@@ -470,7 +612,7 @@ func (e *Engine) applyWorkerFindingToDigest(ctx context.Context, cfg Config, tCf
 	if f.RecommendedOutcome == "needs_input" {
 		state = BriefingStateNeedsInput
 	}
-	createdItem := BriefingItem{
+	item := BriefingItem{
 		ChannelID:       cmp.Or(pkt.SuggestedChannel, "general"),
 		TraceKey:        pkt.TraceKey,
 		Category:        pkt.Category,
@@ -494,7 +636,7 @@ func (e *Engine) applyWorkerFindingToDigest(ctx context.Context, cfg Config, tCf
 		Facts:           f.Facts,
 		OpenLoops:       f.OpenLoops,
 		CardBlocks:      SanitizeBriefingBlocks(f.CardBlocks),
-		ExternalLinks:   append(pkt.ExternalLinks, f.ExternalLinks...),
+		ExternalLinks:   slices.Concat(pkt.ExternalLinks, f.ExternalLinks),
 		Bindings:        pkt.Bindings,
 		UntrustedEvents: pkt.UntrustedEvents,
 		WorkerStatus:    WorkerStatusIdle,
@@ -504,34 +646,92 @@ func (e *Engine) applyWorkerFindingToDigest(ctx context.Context, cfg Config, tCf
 		UpdatedAt:       nowISO,
 	}
 	if f.UIDSL != "" {
-		if surf, rev, sErr := CompileBriefingUISurface(f.UIDSL, createdItem.Headline, createdItem.Summary); sErr == nil {
-			createdItem.UISurface = surf
-			createdItem.UISurfaceRev = rev
+		if surf, rev, sErr := CompileBriefingUISurface(f.UIDSL, item.Headline, item.Summary); sErr == nil {
+			item.UISurface = surf
+			item.UISurfaceRev = rev
 		}
 	}
-	created, cErr := e.store.CreateBriefingItem(createdItem, pkt.ID, BriefingDigestRoleCreated)
-	if cErr != nil {
+	return item
+}
+
+func (e *Engine) applyWorkerFindingToDigest(ctx context.Context, cfg Config, tCfg EventTriageConfig, did string, f triageEvidenceFindingItem, runID, nowISO string) {
+	e.briefingMutateMu.Lock()
+	pkt, err := e.store.GetDigestPacket(did)
+	if err != nil || pkt == nil {
+		e.briefingMutateMu.Unlock()
 		return
 	}
-	if suggested := e.resolveBriefingSuggestedActions(ctx, cfg, created, f.ProposedActions, ""); len(suggested) > 0 {
-		created, _ = e.store.UpdateBriefingFromTriage(created.ID, BriefingUpdatePatch{
-			SuggestedActions:        suggested,
-			ReplaceSuggestedActions: true,
-		}, "", "")
+	existing := e.findLiveBriefingForDigestPacket(*pkt)
+	switch f.RecommendedOutcome {
+	case "digest_only":
+		e.briefingMutateMu.Unlock()
+		e.applyWorkerDigestOnlyFinding(pkt, existing, f, nowISO)
+		return
+	case "resolve_briefing":
+		e.applyWorkerResolveFinding(pkt, existing, f, runID, nowISO)
+		e.briefingMutateMu.Unlock()
+		return
 	}
-	_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeSurfaced, "", "worker:bg", cmp.Or(f.Headline, "enriched and surfaced"), nowISO)
+
+	var (
+		saved   BriefingItem
+		outcome string
+		opErr   error
+	)
+	if existing != nil {
+		patch := e.buildWorkerUpdatePatchForExisting(tCfg, *pkt, *existing, f)
+		digestLinkID, digestLinkRole := "", ""
+		if !e.store.IsDigestLinkedToBriefing(pkt.ID, existing.ID) {
+			digestLinkID = pkt.ID
+			digestLinkRole = BriefingDigestRoleUpdated
+		}
+		saved, opErr = e.store.UpdateBriefingFromTriage(existing.ID, patch, digestLinkID, digestLinkRole)
+		outcome = TriageOutcomeUpdatedBriefing
+		if opErr == nil && pkt.TriageOutcome != TriageOutcomeSurfaced {
+			_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeUpdatedBriefing, "", "worker:bg", cmp.Or(f.Headline, "enriched and updated briefing"), nowISO)
+		}
+	} else {
+		createdItem := e.buildWorkerCreateBriefingItem(tCfg, *pkt, f, nowISO)
+		saved, opErr = e.store.CreateBriefingItem(createdItem, pkt.ID, BriefingDigestRoleCreated)
+		outcome = TriageOutcomeSurfaced
+		if opErr == nil {
+			_ = e.store.CommitDigestTriageOutcome(pkt.ID, TriageOutcomeSurfaced, "", "worker:bg", cmp.Or(f.Headline, "enriched and surfaced"), nowISO)
+		}
+	}
+	e.briefingMutateMu.Unlock()
+	if opErr != nil {
+		return
+	}
+
+	if len(f.ProposedActions) > 0 || len(saved.SuggestedActions) == 0 {
+		if suggested := e.resolveBriefingSuggestedActions(ctx, cfg, saved, f.ProposedActions, ""); len(suggested) > 0 {
+			merged := mergeBriefingSuggestedActions(saved.SuggestedActions, suggested)
+			if updated, uErr := e.store.UpdateBriefingFromTriage(saved.ID, BriefingUpdatePatch{
+				SuggestedActions:        merged,
+				ReplaceSuggestedActions: true,
+			}, "", ""); uErr == nil {
+				saved = updated
+			}
+		}
+	}
+	reason := cmp.Or(f.Headline, "surfaced after background enrichment")
+	actionName := "surfaced"
+	if outcome == TriageOutcomeUpdatedBriefing {
+		reason = cmp.Or(f.Headline, "updated existing briefing after background enrichment")
+		actionName = "worker_updated"
+	}
 	_, _ = e.store.RecordEventDecision(EventDecision{
 		DigestID:   pkt.ID,
-		BriefingID: created.ID,
+		BriefingID: saved.ID,
 		Stage:      DecisionStageTriage,
-		Outcome:    TriageOutcomeSurfaced,
+		Outcome:    outcome,
 		ActorType:  ActorTypeSystem,
 		ActorID:    "bg_worker",
-		Reason:     cmp.Or(f.Headline, "surfaced after background enrichment"),
-		ChannelID:  created.ChannelID,
+		Reason:     reason,
+		ChannelID:  saved.ChannelID,
 		Metadata:   map[string]any{"confidence": f.Confidence, "run_id": runID, "actions_taken": len(f.ActionsTaken)},
 		CreatedAt:  nowISO,
 	})
-	e.publishEvent(StreamEvent{Type: "briefing_updated", Data: map[string]any{"action": "surfaced", "id": created.ID, "item": created}})
-	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "enriched", "digest_id": pkt.ID, "briefing_id": created.ID}})
+	e.publishEvent(StreamEvent{Type: "briefing_updated", Data: map[string]any{"action": actionName, "id": saved.ID, "item": saved}})
+	e.publishEvent(StreamEvent{Type: "digest_updated", Data: map[string]any{"action": "enriched", "digest_id": pkt.ID, "briefing_id": saved.ID}})
 }

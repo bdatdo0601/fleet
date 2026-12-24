@@ -275,12 +275,7 @@ func (e *Engine) findBriefingTargetForCard(card resolvedTriageCard) *BriefingIte
 	if card.ActiveBrief != nil && isLiveBriefingState(card.ActiveBrief.State) {
 		return card.ActiveBrief
 	}
-	if card.Packet.TraceKey != "" || (card.Packet.Subject != "" && !sharedSubject(card.Packet.Subject)) {
-		if b, err := e.store.FindMatchingActiveBriefing(card.Packet.TraceKey, card.Packet.Category, card.Packet.Subject); err == nil && b != nil {
-			return b
-		}
-	}
-	return nil
+	return e.findLiveBriefingForDigestPacket(card.Packet)
 }
 
 func resolveBriefingTTLHours(tCfg EventTriageConfig, category, urgency string) string {
@@ -533,6 +528,7 @@ func (e *Engine) executeBriefingMutationCard(
 	st *TriageStatus,
 ) {
 	pkt := card.Packet
+	e.briefingMutateMu.Lock()
 	target := e.resolveMutationTargetWithGuardrails(card, tCfg)
 	dec := card.Decision
 	sanitizePreparedCardFields(&dec)
@@ -540,6 +536,7 @@ func (e *Engine) executeBriefingMutationCard(
 	applyAgentBriefingOverrides(pkt, &prep.targetState, &prep.urgency)
 
 	savedBrief, outcome, err := e.persistBriefingMutation(ctx, tCfg, target, pkt, dec, prep, chID, nowISO)
+	e.briefingMutateMu.Unlock()
 	if err != nil {
 		return
 	}
@@ -781,6 +778,7 @@ func (e *Engine) executeEscalateTopicCard(
 		e.routerMu.Unlock()
 	}
 
+	e.briefingMutateMu.Lock()
 	target := e.findBriefingTargetForCard(*card)
 	if target == nil && pkt.TraceKey != "" && e.store != nil {
 		if closed, err := e.store.FindRecentClosedBriefing(pkt.TraceKey, 14, e.nowUTC()); err == nil && closed != nil && closed.State == BriefingStateAcknowledged {
@@ -790,6 +788,7 @@ func (e *Engine) executeEscalateTopicCard(
 		}
 	}
 	brief := e.upsertEscalationBriefing(target, ch, top, pkt, dec, nowISO)
+	e.briefingMutateMu.Unlock()
 	if brief.ID != "" {
 		_ = e.store.LinkBriefingTopic(brief.ID, top.ID)
 		role := BriefingDigestRoleCreated
