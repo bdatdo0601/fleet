@@ -2,10 +2,12 @@ package assistant
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -347,5 +349,155 @@ func TestAppendCollapsedDigestSummaryIncludesItemsAndEscalatedCount(t *testing.T
 	}
 	if len(msg.Widgets) != 1 || msg.Widgets[0].Kind != "digest_summary_items" {
 		t.Fatalf("expected digest_summary_items widget, got %+v", msg.Widgets)
+	}
+}
+
+func TestWorkerSurfacingIdempotentPerDigestAndTraceKey(t *testing.T) {
+	t.Parallel()
+	eng := openInboxTestEngine(t, &fakeDeps{})
+	now := time.Now().UTC()
+	traceKey := "email:dat.b.do@gmail.com:1a2a804702d2140c"
+
+	dg, _, err := eng.store.AppendEventToDigestPacket(AppendDigestEventInput{
+		TraceKey:         traceKey,
+		Category:         "mail",
+		Subject:          "USPS Informed Delivery Daily Digest",
+		SuggestedChannel: "general",
+		Title:            "USPS Informed Delivery",
+		Summary:          "7 mailpieces arriving today",
+		Severity:         "info",
+		Trusted:          false,
+		SettleTier:       SettleTierConfig{ID: "fast", MaxEventsPerPacket: 10},
+		RawEvent: DigestRawEvent{
+			RawEventID: 96772,
+			EventType:  "email.received",
+			Source:     "gmail",
+			Title:      "USPS Informed Delivery",
+			Trusted:    false,
+			CreatedAt:  formatTimerUTC(now),
+		},
+		Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.store.MarkDigestsEnriching([]string{dg.ID}, "run-060c146797d7", "Inspect email"); err != nil {
+		t.Fatal(err)
+	}
+
+	const nFindings = 7
+	tctx := &toolExecContext{ChannelID: "general", RunID: "run-060c146797d7"}
+	for i := 1; i <= nFindings; i++ {
+		res, callErr := eng.execReportTriageEvidence(t.Context(), map[string]any{
+			"findings": []map[string]any{{
+				"digest_id":           dg.ID,
+				"headline":            fmt.Sprintf("USPS mailpiece %d arriving today", i),
+				"summary":             fmt.Sprintf("Mailpiece %d summary", i),
+				"facts":               []string{fmt.Sprintf("Mailpiece %d scanned", i)},
+				"recommended_outcome": "create_briefing",
+			}},
+		}, tctx)
+		if callErr != nil {
+			t.Fatalf("execReportTriageEvidence #%d failed: %v", i, callErr)
+		}
+		if m, _ := res.(map[string]any); m["ok"] != true {
+			t.Fatalf("expected ok=true on finding #%d, got %+v", i, res)
+		}
+	}
+
+	live, err := eng.store.ListLiveBriefingItems("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(live) != 1 {
+		t.Fatalf("expected exactly 1 live briefing for %s after %d surfaced findings, got %d: %+v", traceKey, nFindings, len(live), live)
+	}
+	br := live[0]
+	if br.TraceKey != traceKey {
+		t.Fatalf("expected briefing trace_key=%q, got %q", traceKey, br.TraceKey)
+	}
+	if br.DigestCount != 1 {
+		t.Fatalf("expected digest_count=1 for single digest, got %d", br.DigestCount)
+	}
+	if len(br.Facts) != nFindings {
+		t.Fatalf("expected %d accumulated facts on reused briefing, got %d: %+v", nFindings, len(br.Facts), br.Facts)
+	}
+
+	decisions, err := eng.store.ListEventDecisionsByDigest(dg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var surfacedCnt, updatedCnt int
+	for _, d := range decisions {
+		if d.BriefingID != br.ID {
+			t.Fatalf("expected all decisions to reference %s, got %+v", br.ID, d)
+		}
+		switch d.Outcome {
+		case TriageOutcomeSurfaced:
+			surfacedCnt++
+		case TriageOutcomeUpdatedBriefing:
+			updatedCnt++
+		}
+	}
+	if surfacedCnt != 1 || updatedCnt != nFindings-1 {
+		t.Fatalf("expected 1 surfaced and %d updated_briefing decisions, got surfaced=%d updated=%d", nFindings-1, surfacedCnt, updatedCnt)
+	}
+
+	dgAfter, err := eng.store.GetDigestPacket(dg.ID)
+	if err != nil || dgAfter == nil {
+		t.Fatalf("GetDigestPacket failed: %v", err)
+	}
+	if dgAfter.PacketState != PacketStateTriaged || dgAfter.TriageOutcome != TriageOutcomeSurfaced || dgAfter.BriefingID != br.ID {
+		t.Fatalf("expected triaged surfaced digest linked to %s, got %+v", br.ID, dgAfter)
+	}
+
+	// Second digest with the same trace_key (including concurrent worker calls) reuses the same active briefing.
+	dg2, _, err := eng.store.AppendEventToDigestPacket(AppendDigestEventInput{
+		TraceKey:         traceKey,
+		Category:         "mail",
+		Subject:          "USPS Informed Delivery Daily Digest",
+		SuggestedChannel: "general",
+		Title:            "USPS Informed Delivery follow-up",
+		Summary:          "Package out for delivery",
+		Severity:         "info",
+		Trusted:          false,
+		SettleTier:       SettleTierConfig{ID: "fast", MaxEventsPerPacket: 10},
+		RawEvent: DigestRawEvent{
+			RawEventID: 96773,
+			EventType:  "email.received",
+			Source:     "gmail",
+			Title:      "USPS Informed Delivery follow-up",
+			Trusted:    false,
+			CreatedAt:  formatTimerUTC(now.Add(time.Minute)),
+		},
+		Now: now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			eng.applyWorkerFindingToStage3(t.Context(), triageEvidenceFindingItem{
+				DigestID:           dg2.ID,
+				Headline:           "USPS package out for delivery",
+				Facts:              []string{fmt.Sprintf("Concurrent update %d", idx)},
+				RecommendedOutcome: "create_briefing",
+			}, "run-concurrent")
+		}(i)
+	}
+	wg.Wait()
+
+	liveAfter, err := eng.store.ListLiveBriefingItems("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(liveAfter) != 1 || liveAfter[0].ID != br.ID {
+		t.Fatalf("expected still 1 live briefing %s after concurrent trace_key updates, got %+v", br.ID, liveAfter)
+	}
+	if liveAfter[0].DigestCount != 2 {
+		t.Fatalf("expected digest_count=2 after second digest linked, got %d", liveAfter[0].DigestCount)
 	}
 }
