@@ -317,6 +317,48 @@ func buildFastPathDeviceNudge(prob float64, actx composerAssistContext, ans map[
 	}, true
 }
 
+func onlineDevicesForRepoPath(fleet composerFleetSnapshot, repoPath string) []string {
+	cleanPath := strings.TrimSpace(repoPath)
+	if cleanPath == "" {
+		return nil
+	}
+	onlineSet := make(map[string]bool, len(fleet.OnlineDevices))
+	for _, d := range fleet.OnlineDevices {
+		onlineSet[strings.ToLower(strings.TrimSpace(d))] = true
+	}
+	var matched []string
+	for _, r := range fleet.Repos {
+		if strings.TrimSpace(r.Device) == "" || !strings.EqualFold(strings.TrimSpace(r.Path), cleanPath) {
+			continue
+		}
+		if len(onlineSet) > 0 && !onlineSet[strings.ToLower(strings.TrimSpace(r.Device))] {
+			continue
+		}
+		if fleet.LighthouseDevice != "" && strings.EqualFold(r.Device, fleet.LighthouseDevice) {
+			continue
+		}
+		if !containsFold(matched, r.Device) {
+			matched = append(matched, r.Device)
+		}
+	}
+	return matched
+}
+
+func reconcileSpawnDeviceWithRepo(device, repoPath string, fleet composerFleetSnapshot, ans map[string]DecisionAnswer) string {
+	repoDevs := onlineDevicesForRepoPath(fleet, repoPath)
+	if len(repoDevs) != 1 {
+		return device
+	}
+	tdProb := 0.0
+	if td, ok := ans["target_device"]; ok && td.Value != "" {
+		tdProb = td.Prob(td.Value)
+	}
+	if device == "" || (!strings.EqualFold(device, repoDevs[0]) && tdProb < 0.85) {
+		return repoDevs[0]
+	}
+	return device
+}
+
 func interpretSpawnFastPath(prob float64, actx composerAssistContext, ans map[string]DecisionAnswer) (*ComposerFastPathHint, []ComposerNudge) {
 	device := resolveFastPathSpawnDevice(actx, ans)
 
@@ -329,6 +371,7 @@ func interpretSpawnFastPath(prob float64, actx composerAssistContext, ans map[st
 	if tr, ok := ans["target_repo"]; ok && tr.Value != "" && tr.Value != "none" && tr.Prob(tr.Value) >= 0.65 {
 		repoPath = tr.Value
 	}
+	device = reconcileSpawnDeviceWithRepo(device, repoPath, actx.Fleet, ans)
 
 	isLH := actx.Fleet.LighthouseDevice != "" && strings.EqualFold(device, actx.Fleet.LighthouseDevice)
 	label := "Spawn " + harness
@@ -680,12 +723,25 @@ func decodeLivePeerInfos(raw any) []composerPeerInfo {
 	return out
 }
 
+func isTemporaryWorktreePath(rawPath string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(rawPath), "\\", "/"))
+	if norm == "" {
+		return false
+	}
+	return strings.HasPrefix(norm, "/tmp/") ||
+		strings.HasPrefix(norm, "/private/tmp/") ||
+		strings.Contains(norm, "/.claude/worktrees/") ||
+		strings.Contains(norm, "/.gemini/antigravity/worktrees/") ||
+		strings.Contains(norm, "/worktrees/")
+}
+
 func decodeTrackedRepos(raw any) []composerRepoInfo {
 	b, err := json.Marshal(raw)
 	if err != nil {
 		return nil
 	}
 	type rawPath struct {
+		Device    string `json:"device"`
 		Repo      string `json:"repo"`
 		Path      string `json:"path"`
 		TildePath string `json:"tilde_path"`
@@ -704,22 +760,33 @@ func decodeTrackedRepos(raw any) []composerRepoInfo {
 	seen := make(map[string]bool)
 	for _, p := range list {
 		pathVal := cmp.Or(strings.TrimSpace(p.TildePath), strings.TrimSpace(p.Path))
-		if pathVal == "" || seen[pathVal] {
+		if pathVal == "" || isTemporaryWorktreePath(pathVal) || isTemporaryWorktreePath(p.Path) {
 			continue
 		}
-		seen[pathVal] = true
+		dev := strings.TrimSpace(p.Device)
+		dedupeKey := strings.ToLower(dev) + "|" + pathVal
+		if seen[dedupeKey] {
+			continue
+		}
+		seen[dedupeKey] = true
 		repoName := strings.TrimSpace(p.Repo)
 		if repoName == "" {
 			parts := strings.Split(strings.TrimRight(pathVal, "/"), "/")
 			repoName = parts[len(parts)-1]
 		}
-		out = append(out, composerRepoInfo{Repo: repoName, Path: pathVal})
-		if len(out) >= 10 {
+		out = append(out, composerRepoInfo{Device: dev, Repo: repoName, Path: pathVal})
+		if len(out) >= 12 {
 			break
 		}
 	}
 	slices.SortFunc(out, func(a, b composerRepoInfo) int {
-		return cmp.Compare(a.Repo, b.Repo)
+		if c := cmp.Compare(a.Repo, b.Repo); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Device, b.Device); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Path, b.Path)
 	})
 	return out
 }

@@ -402,7 +402,7 @@ func (e *Engine) extractReminderWithFastModel(ctx context.Context, cfg Config, a
 	if e == nil || e.llm == nil || strings.TrimSpace(cfg.APIKey) == "" || strings.TrimSpace(cfg.Models.Fast) == "" {
 		return
 	}
-	fCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	fCtx, cancel := context.WithTimeout(ctx, fastActionExtractTimeout)
 	defer cancel()
 	fCtx = telemetry.WithInferenceMeta(fCtx, telemetry.InferenceMeta{Lane: "foreground", Module: "composer", Stream: "composer.action_extract"})
 	sys := "Extract reminder arguments as compact JSON: {\"title\":\"\",\"fire_at\":\"\",\"delay_seconds\":0}. " +
@@ -645,7 +645,7 @@ func (e *Engine) extractGenericWithFastModel(ctx context.Context, cfg Config, ac
 		return
 	}
 	schemaBytes, _ := json.Marshal(act.InputSchema)
-	fCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+	fCtx, cancel := context.WithTimeout(ctx, fastActionExtractTimeout)
 	defer cancel()
 	fCtx = telemetry.WithInferenceMeta(fCtx, telemetry.InferenceMeta{Lane: "foreground", Module: "composer", Stream: "composer.action_extract"})
 	fieldBytes, _ := json.Marshal(act.ExtractFields)
