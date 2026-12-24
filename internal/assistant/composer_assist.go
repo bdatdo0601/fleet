@@ -117,8 +117,9 @@ type composerPeerInfo struct {
 }
 
 type composerRepoInfo struct {
-	Repo string
-	Path string
+	Device string
+	Repo   string
+	Path   string
 }
 
 type composerFleetSnapshot struct {
@@ -285,7 +286,7 @@ func (e *Engine) collectComposerFleetSnapshot() composerFleetSnapshot {
 	if rawAgents, err := e.deps.ListAgents("", "", "", "", false); err == nil && rawAgents != nil {
 		snap.Peers = decodeLivePeerInfos(rawAgents)
 	}
-	if rawPaths, err := e.deps.ListPaths("", "", 12); err == nil && rawPaths != nil {
+	if rawPaths, err := e.deps.ListPaths("", "", 32); err == nil && rawPaths != nil {
 		snap.Repos = decodeTrackedRepos(rawPaths)
 	}
 	return snap
@@ -447,7 +448,11 @@ func enrichComposerState(state map[string]any, req ComposerAssistRequest, actx c
 	if len(actx.Fleet.Repos) > 0 {
 		repoRows := make([]map[string]string, 0, len(actx.Fleet.Repos))
 		for _, r := range actx.Fleet.Repos {
-			repoRows = append(repoRows, map[string]string{"repo": r.Repo, "path": r.Path})
+			row := map[string]string{"repo": r.Repo, "path": r.Path}
+			if r.Device != "" {
+				row["device"] = r.Device
+			}
+			repoRows = append(repoRows, row)
 		}
 		state["tracked_repos"] = repoRows
 	}
@@ -602,7 +607,11 @@ func buildComposerSlotQuestions(actx composerAssistContext) []DecisionQuestion {
 	if len(actx.Fleet.Repos) > 0 {
 		crit := map[string]string{"none": "No tracked repo matched"}
 		for _, r := range actx.Fleet.Repos {
-			crit[r.Path] = fmt.Sprintf("Repo %s (%s)", cmp.Or(r.Repo, r.Path), r.Path)
+			if r.Device != "" {
+				crit[r.Path] = fmt.Sprintf("Repo %s on %s (%s)", cmp.Or(r.Repo, r.Path), r.Device, r.Path)
+			} else {
+				crit[r.Path] = fmt.Sprintf("Repo %s (%s)", cmp.Or(r.Repo, r.Path), r.Path)
+			}
 		}
 		qs = append(qs, DecisionQuestion{
 			ID:           "target_repo",

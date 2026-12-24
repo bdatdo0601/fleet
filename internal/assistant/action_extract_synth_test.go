@@ -75,6 +75,9 @@ func TestSanitizeSpawnPromptDeterministic(t *testing.T) {
 		{"start a claude coding session on office in ~/workspace/fleet: run make check", "run make check"},
 		{"spawn a session to write a script that spawns worker sessions", "write a script that spawns worker sessions"},
 		{"create a migration script for postgres", "create a migration script for postgres"},
+		{"yeah spawn a coding agent for option 3", "option 3"},
+		{"ok spawn a claude session for fixing tests", "fixing tests"},
+		{"Spawn a fleet session to investigate fleet codebase. How do we recover?", "investigate fleet codebase. How do we recover?"},
 		{"spawn a session", ""},
 		{"spawn codex on laptop", ""},
 	}
@@ -384,4 +387,188 @@ func TestFollowUpAndGenericActionModeComplementaryExtraction(t *testing.T) {
 	if fastCalls.Load() < 2 {
 		t.Fatalf("expected Fast LLM called for synthesize + Clairic-null complement, got %d", fastCalls.Load())
 	}
+}
+
+func TestTrackedReposFiltersWorktreesAndMatchesDevice(t *testing.T) {
+	t.Parallel()
+
+	raw := map[string]any{
+		"paths": []map[string]any{
+			{"device": "laptop", "repo": "fleet", "path": "/private/tmp/fleet-sidebar-636"},
+			{"device": "laptop", "repo": "fleet", "path": "/Users/dat/.claude/worktrees/agent-1"},
+			{"device": "laptop", "repo": "fleet", "path": "/Users/dat/.gemini/antigravity/worktrees/fleet/foo"},
+			{"device": "laptop", "repo": "fleet", "path": "/Users/dat/workspace/fleet", "tilde_path": "~/workspace/fleet"},
+			{"device": "laptop", "repo": "big-boi", "path": "/Users/dat/workspace/big-boi", "tilde_path": "~/workspace/big-boi"},
+			{"device": "mbpppf2", "repo": "fleet", "path": "/Users/dat/alt/fleet", "tilde_path": "~/alt/fleet"},
+		},
+	}
+	repos := decodeTrackedRepos(raw)
+	for _, r := range repos {
+		if isTemporaryWorktreePath(r.Path) {
+			t.Fatalf("did not expect temporary worktree path %q in decoded repos: %+v", r.Path, repos)
+		}
+	}
+	if len(repos) != 3 {
+		t.Fatalf("expected 3 canonical repos after filtering worktrees, got %+v", repos)
+	}
+
+	fleet := composerFleetSnapshot{
+		KnownDevices:  []string{"laptop", "mbpppf2"},
+		OnlineDevices: []string{"laptop", "mbpppf2"},
+		Repos:         repos,
+	}
+	det := extractSpawnArgsDeterministic("spawn codex on mbpppf2 for fleet to run tests", fleet)
+	if det.Device != "mbpppf2" || det.RepoPath != "~/alt/fleet" {
+		t.Fatalf("expected device-matched repo ~/alt/fleet on mbpppf2, got %+v", det)
+	}
+
+	// Stage 1 Jev fast-path aligns ambiguous target_device (<0.85) with the unique device hosting target_repo.
+	actx := composerAssistContext{Fleet: fleet}
+	ans := map[string]DecisionAnswer{
+		"fast_path":     {Value: "spawn_session", Confidence: 0.92},
+		"target_device": {Value: "mbpppf2", Confidence: 0.70},
+		"target_repo":   {Value: "~/workspace/big-boi", Confidence: 0.90},
+	}
+	hint, _ := interpretSpawnFastPath(0.92, actx, ans)
+	if hint == nil || hint.Device != "laptop" || hint.RepoPath != "~/workspace/big-boi" {
+		t.Fatalf("expected spawn hint aligned to laptop for ~/workspace/big-boi, got %+v", hint)
+	}
+}
+
+func TestSpawnSessionAvoidsTopicSlugNameAndReconcilesRepoDevice(t *testing.T) {
+	t.Parallel()
+
+	var fastName atomic.Value
+	fastName.Store("")
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/alpha/extractions":
+			// Simulate Clairic copying the focused topic slug and failing to strip spawn wrapper.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"answers": map[string]any{
+					"prompt": map[string]any{"value": "Spawn a fleet session to investigate fleet codebase. How do we recover?", "p_null": 0.02},
+					"name":   map[string]any{"value": "go-fleet-sleep-wake", "p_null": 0.03},
+				},
+			})
+		case "/api/v1/chat/completions":
+			nameVal, _ := fastName.Load().(string)
+			payload := map[string]any{
+				"device":    "laptop",
+				"harness":   "claude",
+				"repo_path": "~/workspace/big-boi",
+				"name":      nameVal,
+				"prompt":    "Investigate fleet recovery paths and document recovery gaps",
+			}
+			rawJSON, _ := json.Marshal(payload)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": string(rawJSON),
+					},
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer llmSrv.Close()
+
+	deps := &synthTestDeps{}
+	eng := openActionTestEngine(t, deps)
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.APIKey = "sk-test"
+	cfg.BaseURL = llmSrv.URL + "/api/v1"
+	cfg.Models.Extraction = DefaultExtractionModel
+	cfg.Models.Fast = DefaultFastModel
+	if _, err := eng.UpdateConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := t.Context()
+	ch, _ := eng.store.GetChannel("general")
+	top, err := eng.store.CreateTopic(Topic{ChannelID: "general", ContextEpoch: ch.ContextEpoch, Title: "Go Fleet Sleep/Wake Handoffs", Slug: "go-fleet-sleep-wake"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = eng.store.AppendMessage(Message{
+		ChannelID: "general", ContextEpoch: ch.ContextEpoch, TopicID: top.ID,
+		Role: "user", Content: "Investigate sleep/wake handoffs in your Go fleet mesh",
+	})
+
+	// Patch tracked repos via a wrapper FleetDeps that includes laptop/office devices + big-boi on laptop only.
+	repoDeps := &repoDeviceTestDeps{synthTestDeps: deps}
+	eng.deps = repoDeps
+
+	// 1. Clairic's copied focused topic slug "go-fleet-sleep-wake" is not reused as session name.
+	res, err := eng.ExecuteComposerAction(ctx, ActionExecuteRequest{
+		ActionID:       "spawn_session",
+		Channel:        "general",
+		FocusedTopicID: top.ID,
+		Content:        "Spawn a fleet session to investigate fleet codebase. How do we recover?",
+	})
+	if err != nil || !res.Handled {
+		t.Fatalf("expected executed spawn_session, got %+v (err=%v)", res, err)
+	}
+	deps.mu.Lock()
+	got1 := deps.spawned[len(deps.spawned)-1]
+	deps.mu.Unlock()
+	if got1.Name == "go-fleet-sleep-wake" {
+		t.Fatalf("expected session name not to copy focused topic slug verbatim, got %q", got1.Name)
+	}
+	if got1.Prompt != "Investigate fleet recovery paths and document recovery gaps" {
+		t.Fatalf("unexpected spawn prompt: %q", got1.Prompt)
+	}
+
+	// 2. When Stage 1 Jev guessed device="office" without user specifying a device or repo, Fast resolving ~/workspace/big-boi (only on laptop) reconciles device="laptop".
+	resReconcile, err := eng.ExecuteComposerAction(ctx, ActionExecuteRequest{
+		ActionID:       "spawn_session",
+		Channel:        "general",
+		FocusedTopicID: top.ID,
+		Content:        "yeah spawn a coding agent for option 3",
+		Args:           map[string]any{"device": "office"},
+	})
+	if err != nil || !resReconcile.Handled {
+		t.Fatalf("expected executed spawn_session with reconciled device, got %+v (err=%v)", resReconcile, err)
+	}
+	deps.mu.Lock()
+	gotReconcile := deps.spawned[len(deps.spawned)-1]
+	deps.mu.Unlock()
+	if gotReconcile.Device != "laptop" || gotReconcile.RepoPath != "~/workspace/big-boi" {
+		t.Fatalf("expected device reconciled to laptop for ~/workspace/big-boi, got %+v", gotReconcile)
+	}
+
+	// 3. When Fast returns a task-specific name, it is used directly.
+	fastName.Store("fleet-recovery")
+	if _, err := eng.ExecuteComposerAction(ctx, ActionExecuteRequest{
+		ActionID:       "spawn_session",
+		Channel:        "general",
+		FocusedTopicID: top.ID,
+		Content:        "Spawn a fleet session to investigate fleet codebase. How do we recover?",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deps.mu.Lock()
+	got2 := deps.spawned[len(deps.spawned)-1]
+	deps.mu.Unlock()
+	if got2.Name != "fleet-recovery" {
+		t.Fatalf("expected Fast task-specific name 'fleet-recovery', got %q", got2.Name)
+	}
+}
+
+type repoDeviceTestDeps struct {
+	*synthTestDeps
+}
+
+func (d *repoDeviceTestDeps) ListPaths(_, _ string, _ int) (any, error) {
+	return map[string]any{
+		"paths": []map[string]any{
+			{"device": "laptop", "repo": "big-boi", "path": "/Users/dat/workspace/big-boi", "tilde_path": "~/workspace/big-boi"},
+			{"device": "laptop", "repo": "fleet", "path": "/Users/dat/workspace/fleet", "tilde_path": "~/workspace/fleet"},
+			{"device": "office", "repo": "fleet", "path": "/Users/dat/workspace/fleet", "tilde_path": "~/workspace/fleet"},
+		},
+	}, nil
 }

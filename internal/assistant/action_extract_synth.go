@@ -15,21 +15,24 @@ import (
 )
 
 const (
-	extractModeExtract    = "extract"
-	extractModeSynthesize = "synthesize"
-	extractModeRewrite    = "rewrite"
-	extractModeHybrid     = "hybrid"
+	extractModeExtract       = "extract"
+	extractModeSynthesize    = "synthesize"
+	extractModeRewrite       = "rewrite"
+	extractModeHybrid        = "hybrid"
+	fastActionExtractTimeout = 4 * time.Second
 )
 
 var (
 	spawnLeadExplicitVerbRE = regexp.MustCompile(
-		`(?i)^(?:(?:can|could|would)\s+you\s+(?:please\s+)?|(?:please\s+)?(?:i\s+(?:want|need)\s+to\s+|let'?s\s+|go\s+ahead\s+and\s+)?|please\s+)?` +
+		`(?i)^(?:(?:yeah|yes|ok|okay|sure|alright|hey|now|actually)[,\s]+)?` +
+			`(?:(?:can|could|would)\s+you\s+(?:please\s+)?|(?:please\s+)?(?:i\s+(?:want|need)\s+to\s+|let'?s\s+|go\s+ahead\s+and\s+)?|please\s+)?` +
 			`(?:spawn|spin\s+up)\s+` +
 			`(?:(?:a|an|the)\s+)?` +
 			`(?:(?:(?:new|fleet|coding|agent|claude|codex|agy|antigravity)\s+)*(?:session|worker|agent)\b|(?:(?:new|fleet)\s+)*(?:claude|codex|agy|antigravity)\b)?`,
 	)
 	spawnLeadTargetNounRE = regexp.MustCompile(
-		`(?i)^(?:(?:can|could|would)\s+you\s+(?:please\s+)?|(?:please\s+)?(?:i\s+(?:want|need)\s+to\s+|let'?s\s+|go\s+ahead\s+and\s+)?|please\s+)?` +
+		`(?i)^(?:(?:yeah|yes|ok|okay|sure|alright|hey|now|actually)[,\s]+)?` +
+			`(?:(?:can|could|would)\s+you\s+(?:please\s+)?|(?:please\s+)?(?:i\s+(?:want|need)\s+to\s+|let'?s\s+|go\s+ahead\s+and\s+)?|please\s+)?` +
 			`(?:start|launch|open|create|kick\s+off)\s+` +
 			`(?:(?:a|an|the)\s+)?` +
 			`(?:(?:(?:new|fleet|coding|agent|claude|codex|agy|antigravity)\s+)*(?:session|worker|agent)\b|(?:(?:new|fleet)\s+)*(?:claude|codex|agy|antigravity)\b)`,
@@ -37,7 +40,7 @@ var (
 	spawnHarnessModRE = regexp.MustCompile(`(?i)^(?:on|using|with|via)\s+(?:claude|codex|agy|antigravity)\b`)
 	spawnDeviceModRE  = regexp.MustCompile(`(?i)^(?:on|at)\s+([a-z0-9][a-z0-9._-]{1,40})\b`)
 	spawnRepoModRE    = regexp.MustCompile(`(?i)^(?:for|in|at|on)\s+(?:repo\s+)?(~/[^\s,;]+|/[^\s,;]+|[a-z0-9][a-z0-9._-]{1,60})\b`)
-	spawnConnectorRE  = regexp.MustCompile(`(?i)^(?:for\s+(?:me\s+)?to\b\s*|to\b\s*|[:,-]\s*)`)
+	spawnConnectorRE  = regexp.MustCompile(`(?i)^(?:for\s+(?:me\s+)?to\b\s*|for\b\s*|to\b\s*|[:,-]\s*)`)
 )
 
 func canUseFastModel(cfg Config) bool {
@@ -152,8 +155,15 @@ func (e *Engine) extractSpawnArgsComplementary(ctx context.Context, cfg Config, 
 			"repo_path": fastArgs.RepoPath,
 			"name":      fastArgs.Name,
 		})
+		if det.Device == "" && fastArgs.Device != "" {
+			if repoDevs := onlineDevicesForRepoPath(actx.Fleet, strArg(args, "repo_path")); len(repoDevs) == 1 &&
+				strings.EqualFold(fastArgs.Device, repoDevs[0]) &&
+				!strings.EqualFold(strArg(args, "device"), repoDevs[0]) {
+				args["device"] = repoDevs[0]
+			}
+		}
 	}
-	if isEmptyArgValue(args["name"]) && clairicName != "" {
+	if isEmptyArgValue(args["name"]) && clairicName != "" && !shouldSkipTopicSlugSessionName(actx, clairicName, fastOK) {
 		args["name"] = clairicName
 	}
 
@@ -172,11 +182,21 @@ func (e *Engine) extractSpawnArgsComplementary(ctx context.Context, cfg Config, 
 	}
 }
 
+func shouldSkipTopicSlugSessionName(actx actionExtractContext, candidate string, fastSucceeded bool) bool {
+	if actx.FocusedTopic == nil || strings.TrimSpace(actx.FocusedTopic.Slug) == "" {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(candidate), strings.TrimSpace(actx.FocusedTopic.Slug)) {
+		return false
+	}
+	return fastSucceeded && !strings.Contains(strings.ToLower(actx.CleanText), strings.ToLower(actx.FocusedTopic.Slug))
+}
+
 func (e *Engine) runClairicSpawnExtract(ctx context.Context, cfg Config, actx actionExtractContext) (prompt, name string) {
 	eCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{Lane: "foreground", Module: "composer", Stream: "composer.action_extract"})
 	extRes, err := e.llm.ExtractFields(eCtx, cfg, buildActionExtractionState(actx), map[string]ExtractionFieldSpec{
 		"prompt": {Type: "text", Instructions: "Exact task prompt without spawn command filler; incorporate concrete details from active topic or recent chat stream messages when referenced"},
-		"name":   {Type: "text", Instructions: "Optional short kebab-case session name"},
+		"name":   {Type: "text", Instructions: "Optional short kebab-case session name for the spawned task itself; never copy the focused topic slug verbatim unless the task continues that exact topic"},
 	})
 	if err != nil {
 		return "", ""
@@ -229,7 +249,7 @@ func (e *Engine) extractFollowUpMessageComplementary(ctx context.Context, cfg Co
 }
 
 func (e *Engine) synthesizeFollowUpWithFastModel(ctx context.Context, cfg Config, actx actionExtractContext, handle string) string {
-	fCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	fCtx, cancel := context.WithTimeout(ctx, fastActionExtractTimeout)
 	defer cancel()
 	fCtx = telemetry.WithInferenceMeta(fCtx, telemetry.InferenceMeta{
 		Lane:   "foreground",
@@ -412,7 +432,7 @@ func (e *Engine) runGenericFastModelExtract(ctx context.Context, cfg Config, act
 	}
 	schemaBytes, _ := json.Marshal(act.InputSchema)
 	fieldBytes, _ := json.Marshal(fieldInstr)
-	fCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+	fCtx, cancel := context.WithTimeout(ctx, fastActionExtractTimeout)
 	defer cancel()
 	fCtx = telemetry.WithInferenceMeta(fCtx, telemetry.InferenceMeta{Lane: "foreground", Module: "composer", Stream: "composer.action_extract"})
 	sys := "Convert the user's message and context into clean structured JSON arguments matching the provided JSON Schema and field instructions. " +

@@ -233,7 +233,7 @@ func builtinSessionAndReminderActions() []ComposerAction {
 			},
 			ExtractFields: map[string]any{
 				"prompt": map[string]any{"type": "text", "mode": "synthesize", "instructions": "Standalone task prompt with all spawn-session command wrappers and routing tokens stripped; resolve references from active topic or recent chat context"},
-				"name":   map[string]any{"type": "text", "instructions": "Optional short kebab-case session name"},
+				"name":   map[string]any{"type": "text", "instructions": "Optional short kebab-case session name for the spawned task itself; never copy the focused topic slug verbatim unless the task continues that exact topic"},
 			},
 			TargetKind:      ActionTargetBuiltin,
 			TargetRef:       "spawn_session",
