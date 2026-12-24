@@ -1,5 +1,6 @@
 <script lang="ts">
   import { appStore } from '../lib/stores/app.svelte';
+  import HardReloadButton from './HardReloadButton.svelte';
   import NavControls, {
     formatCallerText,
     formatThemeLabel,
@@ -83,6 +84,10 @@
 
   const FOOTER_BTN_BASE =
     'flex h-8 w-full items-center rounded-[8px] border-0 bg-transparent text-text-muted transition-[background-color,color] duration-150 hover:bg-surface-alt hover:text-text cursor-pointer';
+
+  const footerButtonClass = $derived(
+    `${FOOTER_BTN_BASE} ${expanded ? 'gap-2.5 px-2.5' : 'justify-center px-0'}`
+  );
 </script>
 
 <aside
@@ -164,10 +169,12 @@
       </button>
     {/if}
 
+    <HardReloadButton className={footerButtonClass} {expanded} />
+
     <button
       id="refresh-btn"
       type="button"
-      class={`${FOOTER_BTN_BASE} ${expanded ? 'gap-2.5 px-2.5' : 'justify-center px-0'}`}
+      class={footerButtonClass}
       aria-label="Refresh data"
       title="Refresh data"
       onclick={() => appStore.refresh()}
@@ -188,7 +195,7 @@
     <button
       id="theme-btn"
       type="button"
-      class={`${FOOTER_BTN_BASE} ${expanded ? 'gap-2.5 px-2.5' : 'justify-center px-0'}`}
+      class={footerButtonClass}
       title={themeLabel}
       aria-label={`${themeLabel}. Click to cycle theme.`}
       onclick={() => appStore.toggleTheme()}
@@ -203,7 +210,7 @@
       bind:this={toggleEl}
       id="controls-toggle"
       type="button"
-      class={`${FOOTER_BTN_BASE} ${expanded ? 'gap-2.5 px-2.5' : 'justify-center px-0'} ${appStore.controlsOpen ? 'bg-accent-soft text-accent-text' : ''}`}
+      class={`${footerButtonClass} ${appStore.controlsOpen ? 'bg-accent-soft text-accent-text' : ''}`}
       aria-expanded={appStore.controlsOpen ? 'true' : 'false'}
       aria-controls="nav-controls"
       aria-label="Session info and preferences"
@@ -230,7 +237,7 @@
     <button
       id="nav-expand-btn"
       type="button"
-      class={`${FOOTER_BTN_BASE} ${expanded ? 'gap-2.5 px-2.5' : 'justify-center px-0'}`}
+      class={footerButtonClass}
       aria-label={expanded ? 'Collapse sidebar' : 'Expand sidebar'}
       aria-expanded={expanded ? 'true' : 'false'}
       title={expanded ? 'Collapse sidebar' : 'Expand sidebar'}
