@@ -232,6 +232,48 @@ func TestOpsReconcileOpenAgentTopicsOnDigestAndPeriodicSweep(t *testing.T) {
 	}
 }
 
+func TestOpsReconcileKeepsWorkingAgentAndNonWaitingOpsTopicOpen(t *testing.T) {
+	t.Parallel()
+	deps := &opsReconcileDeps{
+		fakeDeps: &fakeDeps{},
+		listAgentsFn: func(_, _, _, _ string, _ bool) (any, error) {
+			return []opsAgentSnapshot{
+				{SessionID: "laptop:agy:w1", Device: "laptop", Name: "working-agent", State: "working"},
+				{SessionID: "laptop:agy:i1", Device: "laptop", Name: "idle-agent", State: "idle"},
+			}, nil
+		},
+	}
+	eng := openInboxTestEngine(t, deps)
+	_, _ = eng.store.UpsertChannel("work", "#work", "Work", "")
+
+	// 1. Waiting-bound topic whose agent resumed working -> clears needs_user while staying ongoing.
+	waitingWorking, _ := eng.store.CreateTopic(Topic{
+		ChannelID: "work", ContextEpoch: 1,
+		Title: "Agent resumed working", Status: TopicStatusOngoing, NeedsUser: true,
+	})
+	eng.bindTopicOpsContexts(waitingWorking.ID, []TopicBinding{{
+		Provider: "agent", Account: "laptop", ChannelID: "laptop:agy:w1", ChannelType: "waiting", Subject: "laptop:agy:w1",
+	}})
+
+	// 2. Non-waiting ops-channel topic owning an idle session -> must remain ongoing and needs_user=true.
+	nonWaitingOps, _ := eng.store.CreateTopic(Topic{
+		ChannelID: "work", ContextEpoch: 1,
+		Title: "User ops thread with session", Status: TopicStatusOngoing, NeedsUser: true,
+		ActiveSessions: []string{"laptop:agy:i1"},
+	})
+
+	_ = eng.reconcileOpenOpsTopicsForLifecycle(t.Context(), time.Now().UTC(), true)
+
+	gotWorking, _ := eng.store.GetTopic(waitingWorking.ID)
+	if gotWorking.Status != TopicStatusOngoing || gotWorking.NeedsUser {
+		t.Fatalf("expected working waiting-bound topic to clear needs_user while staying ongoing, got %+v", gotWorking)
+	}
+	gotNonWaiting, _ := eng.store.GetTopic(nonWaitingOps.ID)
+	if gotNonWaiting.Status != TopicStatusOngoing || !gotNonWaiting.NeedsUser {
+		t.Fatalf("expected non-waiting ops topic kept ongoing and needs_user=true, got %+v", gotNonWaiting)
+	}
+}
+
 func TestInfraDeviceDisconnectReconnectResolvesBriefingAndRefreshesPrompt(t *testing.T) {
 	t.Parallel()
 	eng := openInboxTestEngine(t, &fakeDeps{})

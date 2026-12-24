@@ -71,6 +71,15 @@ func appendMessageExec(exec sqlExecer, m Message) (Message, error) {
 		return Message{}, err
 	}
 	m.ID = id
+	if cleanTopic := strings.TrimSpace(m.TopicID); cleanTopic != "" && (m.Role == "user" || m.Role == "assistant") && !isUntrustedSilentNoteSource(m.Source) && m.Source != "topic_merge" {
+		ts := normalizeUTCISO(m.CreatedAt)
+		_, _ = exec.Exec(
+			`UPDATE assistant_topics
+			 SET updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
+			 WHERE id = ? AND status = 'ongoing'`,
+			ts, ts, cleanTopic,
+		)
+	}
 	return m, nil
 }
 

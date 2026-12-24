@@ -440,6 +440,7 @@ func applyTopicPatchFields(cur *Topic, patch TopicPatch, now string) {
 	if patch.Pinned != nil {
 		cur.Pinned = *patch.Pinned
 	}
+	becameNeedsUser := patch.NeedsUser != nil && *patch.NeedsUser && !cur.NeedsUser && cur.Status == TopicStatusOngoing
 	if patch.NeedsUser != nil {
 		cur.NeedsUser = *patch.NeedsUser && cur.Status == TopicStatusOngoing
 		if *patch.NeedsUser {
@@ -453,7 +454,7 @@ func applyTopicPatchFields(cur *Topic, patch TopicPatch, now string) {
 		cur.DeferredUntil = ""
 	}
 	applyTopicMetaPatchFields(cur, patch)
-	if patch.Title != nil || patch.Slug != nil || patch.Status != nil || patch.Summary != nil || patch.Pinned != nil || patch.ClosedAt != nil {
+	if patch.Title != nil || patch.Slug != nil || patch.Status != nil || patch.Summary != nil || patch.Pinned != nil || patch.ClosedAt != nil || becameNeedsUser {
 		cur.UpdatedAt = now
 	}
 }
