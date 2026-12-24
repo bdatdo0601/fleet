@@ -22,20 +22,21 @@ var (
 )
 
 type actionExtractContext struct {
-	Channel        Channel
-	FocusedTopicID string
-	FocusedTopic   *Topic
-	ReplyToID      int64
-	ReplyToMessage *Message
-	CleanText      string
-	ParsedInput    parsedTopicInput
-	Ongoing        []Topic
-	TopicByID      map[string]Topic
-	RecentMessages []Message
-	LinkedBriefing *actionBriefingContext
-	Fleet          composerFleetSnapshot
-	Location       *time.Location
-	Now            time.Time
+	Channel         Channel
+	FocusedTopicID  string
+	FocusedTopic    *Topic
+	ReplyToID       int64
+	ReplyToMessage  *Message
+	CleanText       string
+	ParsedInput     parsedTopicInput
+	Ongoing         []Topic
+	TopicByID       map[string]Topic
+	TopicMessages   []Message
+	ChannelMessages []Message
+	LinkedBriefing  *actionBriefingContext
+	Fleet           composerFleetSnapshot
+	Location        *time.Location
+	Now             time.Time
 }
 
 func (e *Engine) buildActionExtractContext(cfg Config, ch Channel, focusedTopicID string, replyToID int64, content, timezone string) actionExtractContext {
@@ -58,27 +59,11 @@ func (e *Engine) buildActionExtractContext(cfg Config, ch Channel, focusedTopicI
 	focused := strings.TrimSpace(focusedTopicID)
 	replyMsg := e.loadSameChannelReplyMessage(ch.ID, replyToID)
 
-	scopeTopicID := focused
-	if scopeTopicID == "" && replyMsg != nil && strings.TrimSpace(replyMsg.TopicID) != "" {
-		scopeTopicID = strings.TrimSpace(replyMsg.TopicID)
-	}
-	if scopeTopicID == "" && parsed.TargetTopic != nil {
-		scopeTopicID = parsed.TargetTopic.ID
-	}
-	var focusedTopicPtr *Topic
-	if scopeTopicID != "" {
-		if t, ok := topicByID[scopeTopicID]; ok {
-			tCopy := t
-			focusedTopicPtr = &tCopy
-		} else if e != nil && e.store != nil {
-			if t, tErr := e.store.GetTopic(scopeTopicID); tErr == nil && t != nil && t.ChannelID == ch.ID {
-				focusedTopicPtr = t
-			}
-		}
-	}
+	scopeTopicID := resolveScopeTopicID(focused, replyMsg, parsed)
+	focusedTopicPtr := e.resolveActionTopicPtr(ch.ID, scopeTopicID, topicByID)
 
-	recentMsgs := e.loadVisibleActionMessages(ch.ID, scopeTopicID, replyMsg)
-	linkedBriefing := e.loadLinkedActionBriefing(scopeTopicID, recentMsgs, replyMsg)
+	topicMsgs, channelMsgs := e.loadVisibleActionContextMessages(ch.ID, scopeTopicID, replyMsg)
+	linkedBriefing := e.loadLinkedActionBriefing(scopeTopicID, topicMsgs, channelMsgs, replyMsg)
 
 	now := time.Now()
 	if e != nil && e.nowFn != nil {
@@ -86,20 +71,21 @@ func (e *Engine) buildActionExtractContext(cfg Config, ch Channel, focusedTopicI
 	}
 	loc := resolveActionTimezone(timezone, cfg.Events.Timezone)
 	return actionExtractContext{
-		Channel:        ch,
-		FocusedTopicID: focused,
-		FocusedTopic:   focusedTopicPtr,
-		ReplyToID:      replyToID,
-		ReplyToMessage: replyMsg,
-		CleanText:      cmp.Or(strings.TrimSpace(cleanText), strings.TrimSpace(content)),
-		ParsedInput:    parsed,
-		Ongoing:        sortTopicsByUpdatedDesc(ongoing),
-		TopicByID:      topicByID,
-		RecentMessages: recentMsgs,
-		LinkedBriefing: linkedBriefing,
-		Fleet:          e.collectComposerFleetSnapshot(),
-		Location:       loc,
-		Now:            now.In(loc),
+		Channel:         ch,
+		FocusedTopicID:  focused,
+		FocusedTopic:    focusedTopicPtr,
+		ReplyToID:       replyToID,
+		ReplyToMessage:  replyMsg,
+		CleanText:       cmp.Or(strings.TrimSpace(cleanText), strings.TrimSpace(content)),
+		ParsedInput:     parsed,
+		Ongoing:         sortTopicsByUpdatedDesc(ongoing),
+		TopicByID:       topicByID,
+		TopicMessages:   topicMsgs,
+		ChannelMessages: channelMsgs,
+		LinkedBriefing:  linkedBriefing,
+		Fleet:           e.collectComposerFleetSnapshot(),
+		Location:        loc,
+		Now:             now.In(loc),
 	}
 }
 
@@ -300,7 +286,7 @@ func (e *Engine) extractSpawnPromptWithClairic(ctx context.Context, cfg Config, 
 	}
 	eCtx := telemetry.WithInferenceMeta(ctx, telemetry.InferenceMeta{Lane: "foreground", Module: "composer", Stream: "composer.action_extract"})
 	extRes, err := e.llm.ExtractFields(eCtx, cfg, buildActionExtractionState(actx), map[string]ExtractionFieldSpec{
-		"prompt": {Type: "text", Instructions: "Exact task prompt without spawn command filler; incorporate concrete details from recent visible chat messages when referenced"},
+		"prompt": {Type: "text", Instructions: "Exact task prompt without spawn command filler; incorporate concrete details from active topic or recent chat stream messages when referenced"},
 		"name":   {Type: "text", Instructions: "Optional short kebab-case session name"},
 	})
 	if err != nil {
