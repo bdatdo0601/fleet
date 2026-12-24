@@ -406,36 +406,61 @@ type ConfigView struct {
 	UpdatedAt              string              `json:"updated_at,omitempty"`
 }
 
+// builtInModel names the models shipped with Fleet. Configured aliases can also use custom model IDs.
+type builtInModel string
+
+const (
+	modelAuto        builtInModel = "auto"
+	modelLocal       builtInModel = "local/default"
+	modelInklingMini builtInModel = "thinkingmachines/inkling-2-mini"
+	modelInkling     builtInModel = "thinkingmachines/inkling-2-small"
+	modelMuse        builtInModel = "meta/muse-spark-open"
+	modelLuna        builtInModel = "openai/gpt-6-luna"
+	modelDeepSeek    builtInModel = "deepseek/deepseek-v4.1-flash-1017"
+	modelTerra       builtInModel = "openai/gpt-6.1-terra"
+	modelSonnet      builtInModel = "anthropic/claude-sonnet-5.5"
+	modelOpus        builtInModel = "anthropic/claude-opus-5.5"
+	modelAstra       builtInModel = "openai/gpt-6.3-astra"
+	modelGemini      builtInModel = "google/gemini-4-hydrogen"
+	modelNeon        builtInModel = "google/gemini-4-neon"
+)
+
+var builtInAliases = map[string]builtInModel{
+	"auto":         modelAuto,
+	"local":        modelLocal,
+	"mini":         modelInklingMini,
+	"inkling-mini": modelInklingMini,
+	"nano":         DefaultFastModel,
+	"inkling":      modelInkling,
+	"ember":        DefaultObserverModel,
+	"muse":         modelMuse,
+	"luna":         modelLuna,
+	"deepseek":     modelDeepSeek,
+	"terra":        modelTerra,
+	"haiku":        DefaultChatModel,
+	"sonnet":       modelSonnet,
+	"sol":          DefaultFrontierModel,
+	"opus":         modelOpus,
+	"astra":        modelAstra,
+	"gemini":       modelGemini,
+	"neon":         modelNeon,
+}
+
 // DefaultAliases returns built-in model shortcuts selectable in chat or via /alias.
 func DefaultAliases() map[string]string {
-	return map[string]string{
-		"auto":         "auto",
-		"local":        "local/default",
-		"mini":         "thinkingmachines/inkling-2-mini",
-		"inkling-mini": "thinkingmachines/inkling-2-mini",
-		"nano":         DefaultFastModel,
-		"inkling":      "thinkingmachines/inkling-2-small",
-		"ember":        DefaultObserverModel,
-		"muse":         "meta/muse-spark-open",
-		"luna":         "openai/gpt-6-luna",
-		"deepseek":     "deepseek/deepseek-v4.1-flash-1017",
-		"terra":        "openai/gpt-6.1-terra",
-		"haiku":        DefaultChatModel,
-		"sonnet":       "anthropic/claude-sonnet-5.5",
-		"sol":          DefaultFrontierModel,
-		"opus":         "anthropic/claude-opus-5.5",
-		"astra":        "openai/gpt-6.2-astra",
-		"gemini":       "google/gemini-4-hydrogen",
-		"neon":         "google/gemini-4-neon",
+	aliases := make(map[string]string, len(builtInAliases))
+	for alias, model := range builtInAliases {
+		aliases[alias] = string(model)
 	}
+	return aliases
 }
 
 var legacyAliasUpgrades = map[string]string{
-	"openai/gpt-6-astra":          "openai/gpt-6.2-astra",
-	"anthropic/claude-sonnet-4.6": "anthropic/claude-sonnet-5.5",
-	"anthropic/claude-opus-4.5":   "anthropic/claude-opus-5.5",
+	"openai/gpt-6-astra":          string(modelAstra),
+	"anthropic/claude-sonnet-4.6": string(modelSonnet),
+	"anthropic/claude-opus-4.5":   string(modelOpus),
 	"anthropic/claude-haiku-4.5":  "anthropic/claude-haiku-5.5",
-	"deepseek/deepseek-chat":      "deepseek/deepseek-v4.1-flash-1017",
+	"deepseek/deepseek-chat":      string(modelDeepSeek),
 	"openai/gpt-5-nano":           DefaultFastModel,
 	"typesafe/jev-1.14":           DefaultDecisionModel,
 }
