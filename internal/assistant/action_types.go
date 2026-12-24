@@ -232,7 +232,7 @@ func builtinSessionAndReminderActions() []ComposerAction {
 				"required": []string{"prompt"},
 			},
 			ExtractFields: map[string]any{
-				"prompt": map[string]any{"type": "text", "instructions": "Exact task prompt without spawn command filler; incorporate concrete details from active topic or recent chat context when referenced"},
+				"prompt": map[string]any{"type": "text", "mode": "synthesize", "instructions": "Standalone task prompt with all spawn-session command wrappers and routing tokens stripped; resolve references from active topic or recent chat context"},
 				"name":   map[string]any{"type": "text", "instructions": "Optional short kebab-case session name"},
 			},
 			TargetKind:      ActionTargetBuiltin,
@@ -258,7 +258,7 @@ func builtinSessionAndReminderActions() []ComposerAction {
 				"required": []string{"peer_session_id", "message"},
 			},
 			ExtractFields: map[string]any{
-				"message": map[string]any{"type": "text", "instructions": "Instruction or follow-up text for the peer session"},
+				"message": map[string]any{"type": "text", "mode": "synthesize", "instructions": "Self-contained instruction or follow-up text for the peer session without routing command prefixes"},
 			},
 			TargetKind:      ActionTargetBuiltin,
 			TargetRef:       "follow_up_peer",
