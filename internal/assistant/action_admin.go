@@ -40,7 +40,7 @@ func actionAdminToolSpecs() []ToolSpec {
 				"examples":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Sample user utterances for FTS5/vector narrowing"},
 				"when":             map[string]any{"type": "object", "description": "Preconditions: {requires_focused_topic, requires_ongoing_topics, min_ongoing_topics, requires_active_run, requires_live_peers, requires_online_devices, channels}"},
 				"input_schema":     map[string]any{"type": "object", "description": "JSON Schema object for structured inputs"},
-				"extract_fields":   map[string]any{"type": "object", "description": "Optional Clairic extraction field specs keyed by input name"},
+				"extract_fields":   map[string]any{"type": "object", "description": "Optional extraction field specs keyed by input name ({type, instructions, mode?: extract|synthesize|rewrite|hybrid})"},
 				"ui_dsl":           strProp("Optional A2UI Express DSL form template shown when inputs are missing or the Form chip is clicked"),
 				"target_kind":      strProp("Execution target kind: mcp, custom_tool, builtin, or client"),
 				"target_ref":       strProp("Execution target reference (e.g. 'mcp.<server>.<tool>' or 'custom.<name>')"),
