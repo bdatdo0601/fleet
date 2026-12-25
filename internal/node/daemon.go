@@ -49,7 +49,6 @@ type HookEnvelope struct {
 	AgyCSRFToken         string            `json:"agy_csrf_token,omitempty"`
 	RexSession           string            `json:"rex_session,omitempty"`
 	RexBlock             string            `json:"rex_block,omitempty"`
-	TmuxPane             string            `json:"tmux_pane,omitempty"`
 	ToolError            string            `json:"tool_error,omitempty"`
 	LastAssistantMessage string            `json:"last_assistant_message,omitempty"`
 	FullyIdle            *bool             `json:"fully_idle,omitempty"`
@@ -131,10 +130,12 @@ type Daemon struct {
 	lastPersistedSeq uint64
 
 	// Ordered node->hub frame queue, guarded by mu (see outbox.go).
-	out     []agents.NodeFrame
-	outGen  uint64 // current connection generation; 0 while offline
-	outSeq  uint64
-	outWake chan struct{}
+	out                  []agents.NodeFrame
+	outGen               uint64 // current connection generation; 0 while offline
+	outSeq               uint64
+	connEpoch            uint64 // hub-assigned conn_epoch from welcome (Session v3 fencing)
+	outWake              chan struct{}
+	pendingCodexArchives map[string]bool
 
 	// Gateway state (skills, catalog, peer roster, unread peer inbox).
 	gatewayMu         sync.RWMutex
@@ -198,11 +199,12 @@ func New(opts Opts) (*Daemon, error) {
 		}
 	}
 	d := &Daemon{
-		opts:      opts,
-		device:    dev,
-		apiURL:    apiURL,
-		startedAt: time.Now().UTC(),
-		sessions:  map[string]*trackedSession{},
+		opts:                 opts,
+		device:               dev,
+		apiURL:               apiURL,
+		startedAt:            time.Now().UTC(),
+		sessions:             map[string]*trackedSession{},
+		pendingCodexArchives: map[string]bool{},
 		browser: NewBrowserManager(BrowserManagerOpts{
 			StateDir:   opts.StateDir,
 			HomeDir:    opts.HomeDir,
@@ -415,11 +417,11 @@ func (d *Daemon) runReconcileLoop(ctx context.Context) {
 	}
 }
 
-func (d *Daemon) probeProviders() []agents.ProviderProfile {
+func (d *Daemon) probeProviders(ctx context.Context) []agents.ProviderProfile {
 	if d.opts.ProbeProvidersFn != nil {
 		return d.opts.ProbeProvidersFn()
 	}
-	return ProbeLocalProviders()
+	return ProbeLocalProvidersCtx(ctx)
 }
 
 func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
@@ -466,18 +468,19 @@ func (d *Daemon) runWSConnection(ctx context.Context, wsURL string) error {
 	skillHash, catalogHash := d.currentHelloHashes()
 	_, policyErr := LoadNodePolicy("")
 	hello := agents.NodeHello{
+		ProtocolVersion:   agents.ProtocolVersionV3,
 		Device:            d.device,
 		Version:           version.Version,
 		NebulaVersion:     detectLocalNebulaVersion(ctx),
 		PolicyOK:          policyErr == nil,
 		Commit:            version.Commit,
 		DefaultBackend:    d.opts.DefaultBackend,
-		Providers:         d.probeProviders(),
+		Providers:         d.probeProviders(ctx),
 		Harnesses:         d.detectInstalledHarnesses(),
 		LocalTagFilter:    slices.Clone(d.opts.LocalTagFilter),
 		SkillManifestHash: skillHash,
 		CatalogHash:       catalogHash,
-		ProtocolCaps:      []string{"mcp_gateway", "live_skills", "peer_inbox"},
+		ProtocolCaps:      []string{"mcp_gateway", "live_skills", "peer_inbox", "session_v3", "conn_epoch"},
 	}
 	if err := writeFrame(conn, agents.NodeFrame{Type: "hello", Hello: &hello}); err != nil {
 		return err

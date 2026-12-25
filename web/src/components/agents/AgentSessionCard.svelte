@@ -71,6 +71,7 @@
   const showCallout = $derived(Boolean(isWait || (ag.live && ag.state === "waiting_process") || pendingText));
   const waitLabel = $derived(waitStr ? `${ag.state} (${waitStr})` : ag.state);
   const remoteApproveOK = $derived(isWait && canRemoteApproveAgent(ag));
+  const fallbackLinks = $derived((ag.fallback_links || []).filter((l) => Boolean(l.url && l.label)));
   const effectivePlatform = $derived(String(resolvedPlatform || detectClientPlatform()).trim().toLowerCase());
   const linkInfo = $derived(resolveSessionDeepLink(ag, deviceIPMap, { platform: effectivePlatform }));
   const hasDirectRexApp = $derived(Boolean(linkInfo.appUrl && (linkInfo.platform === "android" || linkInfo.platform === "ios" || linkInfo.platform === "macos")));
@@ -201,6 +202,20 @@
           Answer…
         </button>
       {/if}
+    </div>
+  {:else if isWait && fallbackLinks.length > 0}
+    <div class="flex flex-wrap items-center gap-1.5 max-md:[&_.btn]:min-h-[38px]">
+      {#each fallbackLinks as fl}
+        <a
+          href={fl.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          class="btn btn-sm btn-primary"
+          onclick={(ev) => ev.stopPropagation()}
+        >
+          {fl.label} ↗
+        </a>
+      {/each}
     </div>
   {/if}
 

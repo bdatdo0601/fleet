@@ -100,9 +100,8 @@ func printSpawnResult(cio *IO, jsonOut bool, res core.SpawnAgentResult, watch *a
 func cmdAgentsSpawn(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("agents spawn", flag.ContinueOnError)
 	harness := fs.String("harness", "", "provider/harness (claude|agy|codex)")
-	backendFlag := fs.String("backend", "auto", "execution backend (auto|app|rex|tmux)")
+	backendFlag := fs.String("backend", "auto", "execution backend (auto|app|rex)")
 	useRex := fs.Bool("rex", false, "shorthand for --backend rex")
-	useTmux := fs.Bool("tmux", false, "shorthand for --backend tmux")
 	name := fs.String("name", "", "friendly handle")
 	device := fs.String("device", "", "target online fleet device")
 	repoPath := fs.String("repo", "", "repository name or directory path")
@@ -127,14 +126,9 @@ func cmdAgentsSpawn(args []string, cio *IO) error {
 	if strings.TrimSpace(*harness) == "" {
 		return fmt.Errorf("--harness is required (claude, agy, codex)")
 	}
-	if *useRex && *useTmux {
-		return fmt.Errorf("--rex and --tmux cannot be combined")
-	}
 	backend := *backendFlag
 	if *useRex {
 		backend = agents.BackendRex
-	} else if *useTmux {
-		backend = agents.BackendTmux
 	}
 	pol, err := session.ParsePolicy(*policyFlag, session.PolicyAuto)
 	if err != nil {
@@ -171,7 +165,6 @@ func cmdAgentsSpawn(args []string, cio *IO) error {
 		Model:    *model,
 		RepoPath: *repoPath,
 		Prompt:   promptText,
-		UseTmux:  backend == agents.BackendTmux,
 	}, 30*time.Second, nil, &res)
 	if err != nil {
 		return writeCapabilityErrorJSONIfRequested(cio.Stdout, *jsonOut, err)

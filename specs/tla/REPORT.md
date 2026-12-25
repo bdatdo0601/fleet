@@ -47,6 +47,9 @@ Measured with Java TLC (`tla2tools.jar` v1.8.0 via `run-per-property.sh`):
 | EventPipeline_mutant_trust_leak | MonotonicTrustTaint | FAIL (expected) | 31 / 31 |
 | EventPipeline_mutant_unbounded_hold | EventuallyResolved | FAIL (expected) | 739 / 443 |
 | EventPipeline_mutant_no_dlq | NoHeadOfLinePoisonBlock | FAIL (expected) | 267 / 153 |
+| SessionV3_current | TypeOK, QuiescentConsistent, NoReopenAfterClose, NoLostPeerInbox | pass | 35,763 / 11,080 |
+| SessionV3_mutant_no_fence | QuiescentConsistent | FAIL (expected) | 401 / 248 |
+| SessionV3_mutant_no_inbox | NoLostPeerInbox | FAIL (expected) | 124 / 89 |
 
 The table summarizes `results/per-property.txt`, which also lists the individual properties that pass inside the failing configs. For a failing property, the state count is the count at the point TLC stopped.
 

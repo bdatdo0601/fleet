@@ -100,26 +100,15 @@ func (h *Hub) MarkSessionClosed(sessionID, reason string) error {
 	tr, trigs, err := h.closeRowLocked(row, cmp.Or(reason, "closed"), registry.NowISO())
 	if err == nil {
 		h.turnSubs.notify(sessionID)
-		if tr != nil {
-			h.broadcastTransitionLocked(*tr)
+		if tr != nil || len(trigs) > 0 {
+			h.enqueueDispatchLocked(dispatchItem{transition: tr, triggers: trigs})
 		}
 	}
-	onTr := h.onTransition
-	onWatch := h.onWatchTriggered
 	h.mu.Unlock()
-
-	if err != nil {
-		return err
+	if err == nil {
+		h.drainDispatcher()
 	}
-	if tr != nil && onTr != nil {
-		onTr(*tr)
-	}
-	if onWatch != nil {
-		for _, trig := range trigs {
-			onWatch(trig.Watch, trig.Event)
-		}
-	}
-	return nil
+	return err
 }
 
 // RenameSession sets a custom friendly handle on target session.
@@ -255,23 +244,15 @@ func (h *Hub) SweepStaleSessions(now time.Time) {
 			h.turnSubs.notify(r.sessionID)
 		}
 	}
-	onTr := h.onTransition
-	onWatch := h.onWatchTriggered
-	for _, tr := range transitions {
-		h.broadcastTransitionLocked(tr)
+	for i := range transitions {
+		tr := transitions[i]
+		h.enqueueDispatchLocked(dispatchItem{transition: &tr})
+	}
+	if len(allTriggers) > 0 {
+		h.enqueueDispatchLocked(dispatchItem{triggers: allTriggers})
 	}
 	h.mu.Unlock()
-
-	if onTr != nil {
-		for _, tr := range transitions {
-			onTr(tr)
-		}
-	}
-	if onWatch != nil {
-		for _, trig := range allTriggers {
-			onWatch(trig.Watch, trig.Event)
-		}
-	}
+	h.drainDispatcher()
 }
 
 // PeerSummaries returns a compact projection of all non-closed sessions for node hook awareness.

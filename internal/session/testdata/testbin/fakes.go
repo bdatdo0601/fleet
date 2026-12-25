@@ -58,11 +58,7 @@ func fileExists(p string) bool {
 func signalReadyAndWait(base, kind, name string) int {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGTERM)
-	if os.Getenv("FLEET_SESSION_TARGET") == "tmux" && os.Getenv("REX_SESSION") == "" {
-		_ = exec.Command("tmux", "wait-for", "-S", "ready-"+kind+"-"+name).Run()
-	} else if kind == "claude" || os.Getenv("FLEET_SESSION_TARGET") != "tmux" {
-		_ = os.WriteFile(filepath.Join(base, "rex-ready-"+kind+"-"+name), []byte(strconv.Itoa(os.Getpid())), 0o644)
-	}
+	_ = os.WriteFile(filepath.Join(base, "rex-ready-"+kind+"-"+name), []byte(strconv.Itoa(os.Getpid())), 0o644)
 	<-ch
 	return 0
 }

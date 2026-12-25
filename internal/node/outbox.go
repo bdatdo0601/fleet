@@ -61,6 +61,7 @@ func (d *Daemon) openOutboxWithSnapshot() (uint64, chan struct{}) {
 	defer d.mu.Unlock()
 	d.outSeq++
 	d.outGen = d.outSeq
+	d.connEpoch = 0
 	d.outWake = make(chan struct{}, 1)
 	d.out = []agents.NodeFrame{d.fullSnapshotFrameLocked()}
 	select {
@@ -70,10 +71,22 @@ func (d *Daemon) openOutboxWithSnapshot() (uint64, chan struct{}) {
 	return d.outGen, d.outWake
 }
 
+func (d *Daemon) setConnEpoch(epoch uint64) {
+	if epoch == 0 {
+		return
+	}
+	d.mu.Lock()
+	if d.outGen != 0 {
+		d.connEpoch = epoch
+	}
+	d.mu.Unlock()
+}
+
 func (d *Daemon) closeOutbox(gen uint64) {
 	d.mu.Lock()
 	if d.outGen == gen {
 		d.outGen = 0
+		d.connEpoch = 0
 		d.out = nil
 	}
 	d.mu.Unlock()
@@ -104,8 +117,12 @@ func (d *Daemon) drainOutbox(ctx context.Context, conn *ws.WSConn, gen uint64, w
 		}
 		batch := d.out
 		d.out = nil
+		epoch := d.connEpoch
 		d.mu.Unlock()
 		for _, frame := range batch {
+			if frame.ConnEpoch == 0 && epoch > 0 {
+				frame.ConnEpoch = epoch
+			}
 			if err := writeFrame(conn, frame); err != nil {
 				return err
 			}

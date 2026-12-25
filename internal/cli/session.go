@@ -16,22 +16,22 @@ func sessionUsageText() string {
 	return `usage: fleet session <setup|claude|agy|codex> [command] [options]
 
 Setup:
-  fleet session setup [--check] [--install] [--tmux-only] [--yes]
-  fleet session <claude|agy|codex> setup [--check] [--install] [--tmux-only] [--yes]
+  fleet session setup [--check] [--install] [--yes]
+  fleet session <claude|agy|codex> setup [--check] [--install] [--yes]
 
 Session commands (for <claude|agy|codex>, alias antigravity -> agy):
-  start [--rex|--tmux] [--worktree|--no-worktree] [--model MODEL] [--policy auto|bypass|safe] NAME DIRECTORY
-  start-attach [--rex|--tmux] [--worktree|--no-worktree] [--model MODEL] [--policy auto|bypass|safe] NAME DIRECTORY
-  start-task [--rex|--tmux] [--worktree|--no-worktree] [--model MODEL] [--policy safe|auto|bypass] NAME DIRECTORY   (reads multiline prompt from stdin)
-  resume [--rex|--tmux] [--model MODEL] [--policy auto|bypass|safe] NAME DIRECTORY SESSION_ID
+  start [--rex] [--worktree|--no-worktree] [--model MODEL] [--policy auto|bypass|safe] NAME DIRECTORY
+  start-attach [--rex] [--worktree|--no-worktree] [--model MODEL] [--policy auto|bypass|safe] NAME DIRECTORY
+  start-task [--rex] [--worktree|--no-worktree] [--model MODEL] [--policy safe|auto|bypass] NAME DIRECTORY   (reads multiline prompt from stdin)
+  resume [--rex] [--model MODEL] [--policy auto|bypass|safe] NAME DIRECTORY SESSION_ID
   attach NAME
   list
   kill NAME
   kill-all
   upgrade
 
-Defaults: agy submits to the Antigravity desktop app (use --rex, --tmux, or --worktree for CLI sessions);
-claude and codex default to Rex (with --tmux optional). --model applies to agy app sessions.
+Defaults: agy submits to the Antigravity desktop app (use --rex or --worktree for CLI sessions);
+claude and codex run in Rex. --model applies to agy app sessions.
 Set FLEET_SESSION_WORKTREE=1 to isolate CLI sessions started from a primary checkout into ~/worktrees/<repo>/<NAME>.
 `
 }
@@ -41,7 +41,6 @@ func runSessionSetup(harness string, args []string, cio *IO) error {
 	checkOnly := fs.Bool("check", false, "check prerequisites without installing")
 	install := fs.Bool("install", false, "install missing prerequisites without prompting")
 	yes := fs.Bool("yes", false, "accept confirmation prompts")
-	tmuxOnly := fs.Bool("tmux-only", false, "skip optional Rex checks")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -54,7 +53,6 @@ func runSessionSetup(harness string, args []string, cio *IO) error {
 		CheckOnly: *checkOnly,
 		Install:   *install,
 		Yes:       *yes,
-		TmuxOnly:  *tmuxOnly,
 		Stdin:     cio.Stdin,
 		Stdout:    cio.Stdout,
 		Stderr:    cio.Stderr,
@@ -63,7 +61,6 @@ func runSessionSetup(harness string, args []string, cio *IO) error {
 
 type parsedSessionArgs struct {
 	useRex     bool
-	useTmux    bool
 	worktree   bool
 	noWorktree bool
 	model      string
@@ -96,8 +93,6 @@ func parseSessionActionArgs(args []string) (parsedSessionArgs, error) {
 			return out, nil
 		case "--rex":
 			out.useRex = true
-		case "--tmux":
-			out.useTmux = true
 		case "--worktree":
 			out.worktree = true
 		case "--no-worktree":
@@ -124,9 +119,6 @@ func parseSessionActionArgs(args []string) (parsedSessionArgs, error) {
 				out.positional = append(out.positional, a)
 			}
 		}
-	}
-	if out.useRex && out.useTmux {
-		return out, fmt.Errorf("--rex and --tmux cannot be combined")
 	}
 	if out.worktree && out.noWorktree {
 		return out, fmt.Errorf("--worktree and --no-worktree cannot be combined")
@@ -167,7 +159,7 @@ func runSessionStartAction(harness, action string, pos []string, parsed parsedSe
 	switch action {
 	case "start", "start-attach":
 		if len(pos) != 2 {
-			return fmt.Errorf("usage: fleet session %s %s [--rex|--tmux] [--model MODEL] [--policy auto|bypass|safe] NAME DIRECTORY", harness, action)
+			return fmt.Errorf("usage: fleet session %s %s [--rex] [--model MODEL] [--policy auto|bypass|safe] NAME DIRECTORY", harness, action)
 		}
 		pol, pErr := session.ParsePolicy(parsed.policyRaw, session.PolicyAuto)
 		if pErr != nil {
@@ -178,7 +170,6 @@ func runSessionStartAction(harness, action string, pos []string, parsed parsedSe
 			Name:       pos[0],
 			Directory:  pos[1],
 			UseRex:     parsed.useRex,
-			UseTmux:    parsed.useTmux,
 			Worktree:   parsed.worktree,
 			NoWorktree: parsed.noWorktree,
 			Attach:     action == "start-attach",
@@ -190,7 +181,7 @@ func runSessionStartAction(harness, action string, pos []string, parsed parsedSe
 		return err
 	case "start-task":
 		if len(pos) != 2 {
-			return fmt.Errorf("usage: fleet session %s start-task [--rex|--tmux] [--worktree|--no-worktree] [--model MODEL] [--policy safe|auto|bypass] NAME DIRECTORY", harness)
+			return fmt.Errorf("usage: fleet session %s start-task [--rex] [--worktree|--no-worktree] [--model MODEL] [--policy safe|auto|bypass] NAME DIRECTORY", harness)
 		}
 		pol, pErr := session.ParsePolicy(parsed.policyRaw, session.PolicySafe)
 		if pErr != nil {
@@ -209,7 +200,6 @@ func runSessionStartAction(harness, action string, pos []string, parsed parsedSe
 			Name:       pos[0],
 			Directory:  pos[1],
 			UseRex:     parsed.useRex,
-			UseTmux:    parsed.useTmux,
 			Worktree:   parsed.worktree,
 			NoWorktree: parsed.noWorktree,
 			Model:      parsed.model,
@@ -221,7 +211,7 @@ func runSessionStartAction(harness, action string, pos []string, parsed parsedSe
 		return err
 	case "resume":
 		if len(pos) != 3 {
-			return fmt.Errorf("usage: fleet session %s resume [--rex|--tmux] [--model MODEL] [--policy auto|bypass|safe] NAME DIRECTORY SESSION_ID", harness)
+			return fmt.Errorf("usage: fleet session %s resume [--rex] [--model MODEL] [--policy auto|bypass|safe] NAME DIRECTORY SESSION_ID", harness)
 		}
 		pol, pErr := session.ParsePolicy(parsed.policyRaw, session.PolicyAuto)
 		if pErr != nil {
@@ -232,7 +222,6 @@ func runSessionStartAction(harness, action string, pos []string, parsed parsedSe
 			Name:      pos[0],
 			Directory: pos[1],
 			UseRex:    parsed.useRex,
-			UseTmux:   parsed.useTmux,
 			ResumeID:  pos[2],
 			Model:     parsed.model,
 			Policy:    pol,
@@ -340,8 +329,8 @@ func validateSessionActionFlags(action string, parsed parsedSessionArgs) error {
 		}
 		return nil
 	default:
-		if parsed.useRex || parsed.useTmux || parsed.model != "" {
-			return fmt.Errorf("--rex, --tmux, and --model are only valid with start, start-attach, start-task, or resume\n\n%s", sessionUsageText())
+		if parsed.useRex || parsed.model != "" {
+			return fmt.Errorf("--rex and --model are only valid with start, start-attach, start-task, or resume\n\n%s", sessionUsageText())
 		}
 		if parsed.worktree || parsed.noWorktree {
 			return fmt.Errorf("--worktree and --no-worktree are only valid with start, start-attach, or start-task\n\n%s", sessionUsageText())

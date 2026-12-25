@@ -36,8 +36,6 @@ func main() {
 		os.Exit(runFakeRex(args[1:]))
 	case "__fake-prov-brew":
 		os.Exit(runFakeProvBrew(args[1:]))
-	case "__fake-prov-tmux":
-		os.Exit(runFakeProvTmux(args[1:]))
 	case "__fake-prov-rex":
 		os.Exit(runFakeProvRex(args[1:]))
 	case "__fake-prov-self":

@@ -37,7 +37,6 @@ type trackedSession struct {
 	agyCSRFToken          string
 	rexSession            string
 	rexBlock              string
-	tmuxPane              string
 	remoteURL             string
 	gitRemoteURL          string
 	actionSeq             uint64
@@ -117,7 +116,7 @@ func (d *Daemon) toSnapshot(ts *trackedSession) agents.SessionSnapshot {
 		GitRemoteURL:   ts.gitRemoteURL,
 		RexSession:     ts.rexSession,
 		RexBlock:       ts.rexBlock,
-		TmuxPane:       ts.tmuxPane,
+		FallbackLinks:  d.buildFallbackLinks(ts),
 	}
 }
 
@@ -283,25 +282,11 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 	d.seedAgyAppSessions(ctx)
 
 	d.mu.Lock()
-	coalesced := false
-	for id, ts := range d.sessions {
-		if !strings.HasPrefix(id, "pid-") {
-			if d.coalescePIDPlaceholdersLocked(ts, nil, "") {
-				coalesced = true
-			}
-		}
-	}
-	var cSeq uint64
-	var cData []byte
-	if coalesced {
-		cSeq, cData = d.snapshotPersistLocked()
-	}
 	ids := make([]string, 0, len(d.sessions))
 	for id := range d.sessions {
 		ids = append(ids, id)
 	}
 	d.mu.Unlock()
-	d.writePersistedSessions(cSeq, cData)
 
 	for _, id := range ids {
 		d.reconcileOne(ctx, id)
@@ -380,7 +365,7 @@ func (d *Daemon) reconcileDeadPIDLiveness(ctx context.Context, rawID, harness, b
 		}
 	}
 	d.closeTrackedSession(rawID, "process_exited")
-	if harness == session.HarnessCodex && (backend == agents.BackendRex || backend == agents.BackendTmux) {
+	if harness == session.HarnessCodex && backend == agents.BackendRex {
 		d.archiveCodexThreadAsync(ctx, rawID)
 	}
 	return true

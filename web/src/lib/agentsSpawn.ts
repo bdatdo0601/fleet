@@ -69,11 +69,6 @@ export const SPAWN_BACKEND_OPTIONS = [
     modalLabel: 'Rex (interactive terminal / remote control)',
   },
   {
-    value: 'tmux',
-    compactLabel: 'tmux',
-    modalLabel: 'tmux (detached session)',
-  },
-  {
     value: 'app',
     compactLabel: 'Antigravity App',
     modalLabel: 'Antigravity App',

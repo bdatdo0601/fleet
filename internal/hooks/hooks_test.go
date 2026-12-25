@@ -259,7 +259,8 @@ func TestRunHookAntigravityFullyIdleAndSubagentLifecycle(t *testing.T) {
 		t.Fatalf("expected idle HookEnvelope, got %+v", env)
 	}
 
-	// 3. Claude SubagentStart & SubagentStop are forwarded (NOT suppressed despite agent_id).
+	// 3. Claude SubagentStart & SubagentStop are forwarded (NOT suppressed despite agent_id) when running in Rex.
+	t.Setenv("REX_SESSION", "rex-subagent-test")
 	for _, evName := range []string{"SubagentStart", "SubagentStop"} {
 		out.Reset()
 		payload := fmt.Sprintf(`{"hook_event_name":%q,"session_id":"cl-parent-1","agent_id":"ag-42","agent_type":"code-review","cwd":"/tmp"}`, evName)
@@ -301,6 +302,7 @@ func TestRunHookClaudeLastAssistantStopFailureAndIdlePrompt(t *testing.T) {
 	_ = os.Remove(sockPath)
 	t.Cleanup(func() { _ = os.Remove(sockPath) })
 	t.Setenv("FLEET_NODE_SOCK", sockPath)
+	t.Setenv("REX_SESSION", "rex-cl-stop-test")
 
 	gotCh := make(chan node.HookEnvelope, 8)
 	ln, err := net.Listen("unix", sockPath)
@@ -372,6 +374,7 @@ func TestRunHookAntigravityForwardsLSEnvOnlyForAntigravity(t *testing.T) {
 	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
 	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "localhost:54321")
 	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "agy-csrf-secret")
+	t.Setenv("REX_SESSION", "rex-agy-env-test")
 
 	gotCh := make(chan node.HookEnvelope, 4)
 	ln, err := net.Listen("unix", sockPath)
@@ -417,6 +420,7 @@ func TestRunHookRendersPeerRosterAndInbox(t *testing.T) {
 	t.Cleanup(func() { _ = os.Remove(sockPath) })
 	t.Setenv("FLEET_NODE_SOCK", sockPath)
 	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
+	t.Setenv("REX_SESSION", "rex-peer-inbox-test")
 
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
@@ -582,15 +586,15 @@ func TestRunHookCodexAppServerDaemonCorrelationAndUnmanagedPIDScrub(t *testing.T
 	go func() { _ = srv.Serve(ln) }()
 	defer func() { _ = srv.Close() }()
 
-	// 1. Unmanaged app-server thread (no binding in cwd) scrubs app-server-daemon PID to nil.
+	// 1. Unmanaged app-server thread (no binding in cwd) scrubs app-server-daemon PID to nil and reports app backend.
 	var unmanagedOut bytes.Buffer
 	rc, err := RunHook("codex", strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"unmanaged-1","cwd":"/tmp/unmanaged"}`), &unmanagedOut, "")
 	if err != nil || rc != 0 {
 		t.Fatalf("unmanaged codex RunHook failed: rc=%d err=%v", rc, err)
 	}
 	unmanagedEnv := recvHookEnvelope(t, gotCh)
-	if unmanagedEnv.PID != nil || unmanagedEnv.Backend != "standalone" {
-		t.Fatalf("expected unmanaged app-server hook to scrub PID and report standalone backend, got %+v", unmanagedEnv)
+	if unmanagedEnv.PID != nil || unmanagedEnv.Backend != agents.BackendApp {
+		t.Fatalf("expected unmanaged app-server hook to scrub PID and report app backend, got %+v", unmanagedEnv)
 	}
 
 	// 2. Managed binding in cwd resolves Name, RexSession, RexBlock, Backend, and TUI PID.
@@ -649,18 +653,18 @@ func TestDetectClaudeAppBackend(t *testing.T) {
 	t.Cleanup(func() { lookupClaudeProcInfoFn = origLookup })
 	lookupClaudeProcInfoFn = func(int) (int, string) { return 1, "/bin/zsh" }
 
-	if back, _, _, _ := detectHookBackend("claude"); back != agents.BackendStandalone {
-		t.Fatalf("expected standalone without app env/ancestry, got %q", back)
+	if back, _, _ := detectHookBackend("claude"); back != "" {
+		t.Fatalf("expected empty backend without rex or app env/ancestry, got %q", back)
 	}
 
 	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
-	if back, _, _, _ := detectHookBackend("claude"); back != agents.BackendApp {
+	if back, _, _ := detectHookBackend("claude"); back != agents.BackendApp {
 		t.Fatalf("expected BackendApp for CLAUDE_CODE_ENTRYPOINT=claude-desktop, got %q", back)
 	}
 	t.Setenv("CLAUDE_CODE_ENTRYPOINT", "")
 
 	t.Setenv("CLAUDE_CODE_REMOTE", "1")
-	if back, _, _, _ := detectHookBackend("claude"); back != agents.BackendApp {
+	if back, _, _ := detectHookBackend("claude"); back != agents.BackendApp {
 		t.Fatalf("expected BackendApp for CLAUDE_CODE_REMOTE=1, got %q", back)
 	}
 	t.Setenv("CLAUDE_CODE_REMOTE", "")
@@ -674,7 +678,7 @@ func TestDetectClaudeAppBackend(t *testing.T) {
 		}
 	}
 	t.Setenv("CLAUDE_PID", "200")
-	if back, _, _, _ := detectHookBackend("claude"); back != agents.BackendApp {
+	if back, _, _ := detectHookBackend("claude"); back != agents.BackendApp {
 		t.Fatalf("expected BackendApp for Claude.app ancestor, got %q", back)
 	}
 
@@ -684,7 +688,7 @@ func TestDetectClaudeAppBackend(t *testing.T) {
 		}
 		return 0, ""
 	}
-	if back, _, _, _ := detectHookBackend("claude"); back != agents.BackendApp {
+	if back, _, _ := detectHookBackend("claude"); back != agents.BackendApp {
 		t.Fatalf("expected BackendApp for claude remote-control ancestor, got %q", back)
 	}
 }

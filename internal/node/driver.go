@@ -18,10 +18,10 @@ type ProviderDriver interface {
 
 func (d *Daemon) initDrivers() {
 	d.codexAS = newCodexAppServerClient(d, d.opts.CodexAppServerSock)
-	d.drivers = map[string]ProviderDriver{
-		"codex":       &codexDriver{daemon: d},
-		"claude":      &claudeDriver{daemon: d},
-		"antigravity": &agyDriver{daemon: d},
+	regs := RegisteredHarnesses()
+	d.drivers = make(map[string]ProviderDriver, len(regs))
+	for _, reg := range regs {
+		d.drivers[reg.Spec().ID] = reg.NewDriver(d)
 	}
 }
 
@@ -31,6 +31,42 @@ func (d *Daemon) driverFor(harness string) ProviderDriver {
 		return drv
 	}
 	return unsupportedDriver{daemon: d, harness: cmp.Or(norm, harness)}
+}
+
+func (d *Daemon) respondPendingRexOnly(
+	ctx context.Context,
+	ts *trackedSession,
+	p agents.NodeRespondPendingParams,
+	provider, appReason, appAlt, missingRexReason string,
+) (agents.NodeRespondPendingResult, *agents.CapabilityError) {
+	if ts.backend != agents.BackendRex {
+		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
+			Code:                  agents.ErrCodeCapabilityUnsupported,
+			Provider:              provider,
+			Backend:               ts.backend,
+			Device:                d.device,
+			SessionID:             p.SessionID,
+			Capability:            "remote_approve",
+			SessionState:          ts.state,
+			Reason:                appReason,
+			SupportedAlternatives: []string{appAlt},
+			FallbackLinks:         d.buildFallbackLinks(ts),
+		}
+	}
+	tgt, ok := resolvePTYTarget(ts)
+	if !ok {
+		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
+			Code:          agents.ErrCodeCapabilityUnavailable,
+			Provider:      provider,
+			Backend:       ts.backend,
+			Device:        d.device,
+			SessionID:     p.SessionID,
+			Capability:    "remote_approve",
+			Reason:        missingRexReason,
+			FallbackLinks: d.buildFallbackLinks(ts),
+		}
+	}
+	return d.sendPTYDecision(ctx, ts, tgt, p)
 }
 
 func (d *Daemon) snapshotTrackedForAction(harness, backend, rawID string, pid *int) *trackedSession {

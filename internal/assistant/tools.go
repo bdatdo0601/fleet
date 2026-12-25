@@ -27,7 +27,6 @@ type SpawnAgentRequest struct {
 	Prompt       string `json:"prompt,omitempty"`
 	Model        string `json:"model,omitempty"`
 	Policy       string `json:"policy,omitempty"`
-	UseTmux      bool   `json:"use_tmux,omitempty"`
 	Role         string `json:"role,omitempty"`
 	RoleSnapshot string `json:"role_snapshot,omitempty"`
 }

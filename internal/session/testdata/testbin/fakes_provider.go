@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"slices"
-	"strings"
 )
 
 func runFakeProvBrew(args []string) int {
@@ -88,49 +87,6 @@ func printFilteredOutdated(wanted []string, formulae, casks []map[string]any) in
 	b, _ := json.Marshal(map[string]any{"formulae": outF, "casks": outC})
 	fmt.Println(string(b))
 	return 0
-}
-
-func runFakeProvTmux(args []string) int {
-	if len(args) < 1 {
-		return 2
-	}
-	var st struct {
-		Sessions []string `json:"sessions"`
-		Panes    map[string][]struct {
-			ID   string `json:"id"`
-			Dead bool   `json:"dead"`
-			PID  int    `json:"pid"`
-			Cmd  string `json:"cmd"`
-		} `json:"panes"`
-		Options map[string]map[string]string `json:"options"`
-	}
-	readJSONFile(args[0], &st)
-	cliArgs := args[1:]
-	if slices.Equal(cliArgs, []string{"list-sessions", "-F", "#{session_name}"}) {
-		for _, s := range st.Sessions {
-			fmt.Println(s)
-		}
-		return 0
-	}
-	if len(cliArgs) >= 4 && cliArgs[0] == "list-panes" && cliArgs[1] == "-s" {
-		target := strings.TrimPrefix(cliArgs[3], "=")
-		for _, p := range st.Panes[target] {
-			dead := "0"
-			if p.Dead {
-				dead = "1"
-			}
-			fmt.Printf("%s\t%s\t%d\t%s\n", p.ID, dead, p.PID, p.Cmd)
-		}
-		return 0
-	}
-	if len(cliArgs) >= 5 && cliArgs[0] == "show-options" && cliArgs[1] == "-pqv" && cliArgs[2] == "-t" {
-		if val := st.Options[cliArgs[3]][cliArgs[4]]; val != "" {
-			fmt.Println(val)
-			return 0
-		}
-		return 2
-	}
-	return 1
 }
 
 func runFakeProvRex(args []string) int {

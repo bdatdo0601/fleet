@@ -187,20 +187,29 @@ func (f *Fleet) deliverPeerWatch(w agents.Watch, ev agents.StateTransition) {
 	if err == nil && fu.Accepted {
 		return
 	}
-	if f.Broker == nil || strings.TrimSpace(w.WatcherDevice) == "" {
+	if strings.TrimSpace(w.WatcherDevice) == "" {
+		return
+	}
+	item := agents.PeerInboxItem{
+		ID:            fmt.Sprintf("watch-%s-%d", w.ID, time.Now().UTC().UnixNano()),
+		From:          ev.SessionID,
+		TargetSession: w.WatcherSession,
+		Kind:          "watch",
+		Title:         title,
+		Body:          body,
+		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+	}
+	if f.Agents != nil {
+		if persisted, pErr := f.Agents.EnqueuePeerInbox(w.WatcherDevice, item); pErr == nil {
+			item = persisted
+		}
+	}
+	if f.Broker == nil {
 		return
 	}
 	_ = f.Broker.SendFrame(w.WatcherDevice, agents.NodeFrame{
-		Type: "peer_inbox",
-		PeerInbox: &agents.PeerInboxItem{
-			ID:            fmt.Sprintf("watch-%s-%d", w.ID, time.Now().UTC().UnixNano()),
-			From:          ev.SessionID,
-			TargetSession: w.WatcherSession,
-			Kind:          "watch",
-			Title:         title,
-			Body:          body,
-			CreatedAt:     time.Now().UTC().Format(time.RFC3339),
-		},
+		Type:      "peer_inbox",
+		PeerInbox: &item,
 	})
 }
 

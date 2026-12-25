@@ -153,7 +153,7 @@ func discoverAgyHub() (agyHubInfo, error) {
 			return best, nil
 		}
 	}
-	return agyHubInfo{}, fmt.Errorf("antigravity app is not running (no active hub in %s); open Antigravity or pass --rex / --tmux", daemonDir)
+	return agyHubInfo{}, fmt.Errorf("antigravity app is not running (no active hub in %s); open Antigravity or pass --rex", daemonDir)
 }
 
 func canonicalPath(p string) string {

@@ -177,13 +177,13 @@ func ArchiveClaudeTranscript(sessionID, transcriptPath string) error {
 	return err
 }
 
-// ManagedClaudeSessionIDs snapshots live Rex/tmux Claude conversation UUIDs before kill/kill-all removes state files.
+// ManagedClaudeSessionIDs snapshots live Rex Claude conversation UUIDs before kill/kill-all removes state files.
 func ManagedClaudeSessionIDs(name string) []string {
 	return ManagedClaudeSessionIDsContext(context.Background(), name)
 }
 
-// ManagedClaudeSessionIDsContext snapshots live Rex/tmux Claude conversation UUIDs using ctx for tmux subprocess calls.
-func ManagedClaudeSessionIDsContext(ctx context.Context, name string) []string {
+// ManagedClaudeSessionIDsContext snapshots live Rex Claude conversation UUIDs.
+func ManagedClaudeSessionIDsContext(_ context.Context, name string) []string {
 	spec, err := GetSpec(HarnessClaude)
 	if err != nil {
 		return nil
@@ -203,11 +203,6 @@ func ManagedClaudeSessionIDsContext(ctx context.Context, name string) []string {
 			if st, ok := readTrackedStateFile(filepath.Join(rDir, name+".json")); ok {
 				addID(st.ID)
 			}
-			if tmuxPane := tmuxShowPaneOptionCtx(ctx, "="+spec.Prefix+name+":", spec.PaneOption); tmuxPane != "" {
-				if st, ok := parseTrackedState(tmuxPane); ok {
-					addID(st.ID)
-				}
-			}
 		}
 		return ids
 	}
@@ -217,20 +212,6 @@ func ManagedClaudeSessionIDsContext(ctx context.Context, name string) []string {
 				continue
 			}
 			if st, ok := readTrackedStateFile(filepath.Join(rDir, ent.Name())); ok {
-				addID(st.ID)
-			}
-		}
-	}
-	for _, sess := range tmuxListSessionsCtx(ctx) {
-		if !strings.HasPrefix(sess, spec.Prefix) {
-			continue
-		}
-		panes, pErr := tmuxListPanesCtx(ctx, "="+sess)
-		if pErr != nil {
-			continue
-		}
-		for _, p := range panes {
-			if st, ok := parseTrackedState(tmuxShowPaneOptionCtx(ctx, p.ID, spec.PaneOption)); ok {
 				addID(st.ID)
 			}
 		}

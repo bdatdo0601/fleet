@@ -32,7 +32,6 @@ type pluginSpawnActionPayload struct {
 	Model      string            `json:"model"`
 	RepoPath   string            `json:"repo_path"`
 	Prompt     string            `json:"prompt"`
-	UseTmux    bool              `json:"use_tmux"`
 	Meta       map[string]string `json:"meta"`
 }
 
@@ -78,7 +77,6 @@ func (f *Fleet) handlePluginSpawnAction(ctx context.Context, inst plugins.Instal
 		Model:      strings.TrimSpace(spec.Model),
 		RepoPath:   strings.TrimSpace(spec.RepoPath),
 		Prompt:     spec.Prompt,
-		UseTmux:    spec.UseTmux,
 		Meta:       spec.Meta,
 		Links:      normLinks,
 	}

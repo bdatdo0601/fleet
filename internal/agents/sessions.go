@@ -43,9 +43,9 @@ type sessionRow struct {
 	remoteURL         string
 	gitRemoteURL      string
 	externalLinksJSON string
+	fallbackLinksJSON string
 	rexSession        string
 	rexBlock          string
-	tmuxPane          string
 	startedAt         string
 	updatedAt         string
 }
@@ -53,7 +53,7 @@ type sessionRow struct {
 const sessionCols = "session_id, device, harness, backend, raw_id, full_raw_id, pid, cwd, repo, branch, " +
 	"state, stop_reason, close_reason, state_changed_at, pending_action_json, capabilities_json, " +
 	"title, name, custom_name, summary, git_status, git_diff_stat, transcript_path, live_progress_json, last_digest_json, " +
-	"turn_count, remote_url, git_remote_url, external_links_json, rex_session, rex_block, tmux_pane, started_at, updated_at"
+	"turn_count, remote_url, git_remote_url, external_links_json, fallback_links_json, rex_session, rex_block, started_at, updated_at"
 
 func scanSessionRow(scanner interface{ Scan(...any) error }) (*sessionRow, error) {
 	var r sessionRow
@@ -63,7 +63,7 @@ func scanSessionRow(scanner interface{ Scan(...any) error }) (*sessionRow, error
 		&r.stateChangedAt, &r.pendingActionJSON, &r.capabilitiesJSON,
 		&r.title, &r.name, &r.customName, &r.summary, &r.gitStatus, &r.gitDiffStat,
 		&r.transcriptPath, &r.liveProgressJSON, &r.lastDigestJSON, &r.turnCount,
-		&r.remoteURL, &r.gitRemoteURL, &r.externalLinksJSON, &r.rexSession, &r.rexBlock, &r.tmuxPane, &r.startedAt, &r.updatedAt,
+		&r.remoteURL, &r.gitRemoteURL, &r.externalLinksJSON, &r.fallbackLinksJSON, &r.rexSession, &r.rexBlock, &r.startedAt, &r.updatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -158,6 +158,45 @@ func parseDigest(raw string) *TurnDigest {
 	return &d
 }
 
+func marshalFallbackLinksJSON(links []FallbackLink) string {
+	if len(links) == 0 {
+		return "[]"
+	}
+	clean := make([]FallbackLink, 0, len(links))
+	seen := make(map[string]bool, len(links))
+	for _, l := range links {
+		u := sanitizeRemoteURL(l.URL)
+		if u == "" || seen[u] {
+			continue
+		}
+		seen[u] = true
+		clean = append(clean, FallbackLink{
+			Kind:  cmp.Or(strings.TrimSpace(l.Kind), "remote_ui"),
+			Label: TruncateRunes(cmp.Or(strings.TrimSpace(l.Label), "Open"), 64),
+			URL:   u,
+		})
+	}
+	if len(clean) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(clean)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func unmarshalFallbackLinksJSON(raw string) []FallbackLink {
+	if raw == "" || raw == "[]" {
+		return nil
+	}
+	var out []FallbackLink
+	if json.Unmarshal([]byte(raw), &out) != nil || len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func parseLiveProgress(raw string) *LiveProgress {
 	if raw == "" {
 		return nil
@@ -244,9 +283,9 @@ func rowToSessionForDevice(r *sessionRow, now time.Time, deviceOnline bool) Sess
 		RemoteURL:       r.remoteURL,
 		GitRemoteURL:    r.gitRemoteURL,
 		ExternalLinks:   events.MergeLinks(maxSessionExternalLinks, storedLinks, derivedLinks),
+		FallbackLinks:   unmarshalFallbackLinksJSON(r.fallbackLinksJSON),
 		RexSession:      r.rexSession,
 		RexBlock:        r.rexBlock,
-		TmuxPane:        r.tmuxPane,
 		StartedAt:       r.startedAt,
 		UpdatedAt:       r.updatedAt,
 	}

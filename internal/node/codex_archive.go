@@ -93,6 +93,88 @@ func postLocalNodeHook(sockPath string, env HookEnvelope) bool {
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
+func (d *Daemon) recordPendingCodexArchives(ids []string) {
+	if d == nil || len(ids) == 0 {
+		return
+	}
+	d.mu.Lock()
+	if d.pendingCodexArchives == nil {
+		d.pendingCodexArchives = map[string]bool{}
+	}
+	changed := false
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if session.ValidateUUID(id) == nil && !d.pendingCodexArchives[id] {
+			d.pendingCodexArchives[id] = true
+			changed = true
+		}
+	}
+	var seq uint64
+	var data []byte
+	if changed {
+		seq, data = d.snapshotPersistLocked()
+	}
+	d.mu.Unlock()
+	d.writePersistedSessions(seq, data)
+}
+
+func (d *Daemon) clearPendingCodexArchives(ids []string) {
+	if d == nil || len(ids) == 0 {
+		return
+	}
+	d.mu.Lock()
+	changed := false
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if d.pendingCodexArchives[id] {
+			delete(d.pendingCodexArchives, id)
+			changed = true
+		}
+	}
+	var seq uint64
+	var data []byte
+	if changed {
+		seq, data = d.snapshotPersistLocked()
+	}
+	d.mu.Unlock()
+	d.writePersistedSessions(seq, data)
+}
+
+func (d *Daemon) archiveCodexThreadsSync(ctx context.Context, ids []string) {
+	if d == nil || d.codexAS == nil || len(ids) == 0 {
+		return
+	}
+	valid := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if session.ValidateUUID(strings.TrimSpace(id)) == nil {
+			valid = append(valid, strings.TrimSpace(id))
+		}
+	}
+	if len(valid) == 0 {
+		return
+	}
+	d.recordPendingCodexArchives(valid)
+	succeeded := d.codexAS.archiveThreads(ctx, valid, d.opts.Stderr)
+	d.clearPendingCodexArchives(succeeded)
+}
+
+func (d *Daemon) replayPendingCodexArchives(ctx context.Context) {
+	if d == nil || d.codexAS == nil {
+		return
+	}
+	d.mu.Lock()
+	ids := make([]string, 0, len(d.pendingCodexArchives))
+	for id := range d.pendingCodexArchives {
+		ids = append(ids, id)
+	}
+	d.mu.Unlock()
+	if len(ids) == 0 {
+		return
+	}
+	succeeded := d.codexAS.archiveThreads(ctx, ids, d.opts.Stderr)
+	d.clearPendingCodexArchives(succeeded)
+}
+
 func (d *Daemon) archiveCodexThreadAsync(ctx context.Context, threadID string) {
 	if d == nil || session.ValidateUUID(threadID) != nil {
 		return
@@ -106,7 +188,11 @@ func (d *Daemon) archiveCodexThreadAsync(ctx context.Context, threadID string) {
 	if d.codexAS == nil {
 		return
 	}
-	go d.codexAS.archiveThreads(context.WithoutCancel(ctx), []string{threadID}, d.opts.Stderr)
+	d.recordPendingCodexArchives([]string{threadID})
+	go func() {
+		succeeded := d.codexAS.archiveThreads(context.WithoutCancel(ctx), []string{threadID}, d.opts.Stderr)
+		d.clearPendingCodexArchives(succeeded)
+	}()
 }
 
 func (d *Daemon) killArchivedTerminalAsync(harness, rawID string) {
@@ -122,12 +208,14 @@ func (d *Daemon) killArchivedTerminalAsync(harness, rawID string) {
 
 // Archive only known thread UUIDs. Never resume a thread or infer one from a directory.
 // A failed archive must not prevent terminal cleanup or closing other sessions.
-func (c *codexAppServerClient) archiveThreads(ctx context.Context, ids []string, stderr io.Writer) {
-	ids = slices.DeleteFunc(ids, func(id string) bool { return session.ValidateUUID(id) != nil })
+// Returns the subset of thread IDs confirmed archived (either via RPC or already on disk).
+func (c *codexAppServerClient) archiveThreads(ctx context.Context, ids []string, stderr io.Writer) []string {
+	ids = slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return session.ValidateUUID(id) != nil })
 	if len(ids) == 0 {
-		return
+		return nil
 	}
 	slices.Sort(ids)
+	ids = slices.Compact(ids)
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	c.mu.Lock()
@@ -140,22 +228,30 @@ func (c *codexAppServerClient) archiveThreads(ctx context.Context, ids []string,
 		conn, err := c.dialFn(ctx)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "fleet: cannot archive Codex threads: %v\n", err)
-			return
+			return nil
 		}
 		defer func() { _ = conn.Close() }()
 		client.conn = conn
 		go func() { _ = client.readLoop(ctx, conn); cancel() }()
 		if err := client.initialize(ctx); err != nil {
 			_, _ = fmt.Fprintf(stderr, "fleet: cannot initialize Codex archive connection: %v\n", err)
-			return
+			return nil
 		}
 		c = client
 	}
-	for _, id := range slices.Compact(ids) {
+	var succeeded []string
+	for _, id := range ids {
+		if session.CodexThreadArchivedOnDisk(id, "") {
+			succeeded = append(succeeded, id)
+			continue
+		}
 		if _, err := c.call(ctx, "thread/archive", map[string]string{"threadId": id}); err != nil {
 			_, _ = fmt.Fprintf(stderr, "fleet: cannot archive Codex thread %s: %v\n", id, err)
+			continue
 		}
+		succeeded = append(succeeded, id)
 	}
+	return succeeded
 }
 
 func (d *Daemon) closeCodexThreadWithReason(ctx context.Context, threadID, method string) {
@@ -175,7 +271,7 @@ func (d *Daemon) closeClaudeArchivedSession(ctx context.Context, rawID, reason s
 }
 
 // An ordinary thread/closed can mean the app server unloaded a running terminal.
-// Only an archive/delete authorizes closing its managed Rex or tmux session.
+// Only an archive/delete authorizes closing its managed Rex session.
 func (d *Daemon) closeAppArchivedSession(ctx context.Context, rawID, harness, reason string, archived bool) {
 	d.mu.Lock()
 	ts := d.sessions[rawID]
@@ -190,12 +286,12 @@ func (d *Daemon) closeAppArchivedSession(ctx context.Context, rawID, harness, re
 		d.mu.Unlock()
 		return
 	}
-	attached := ts.pid != nil || ts.rexSession != "" || ts.rexBlock != "" || ts.tmuxPane != ""
+	attached := ts.pid != nil || ts.rexSession != "" || ts.rexBlock != ""
 	if !archived && attached {
 		d.mu.Unlock()
 		return
 	}
-	managed := attached && (ts.backend == agents.BackendRex || ts.backend == agents.BackendTmux)
+	managed := attached && ts.backend == agents.BackendRex
 	ts.pendingAction = nil
 	seq, data := d.closeTrackedSessionLocked(ts, reason)
 	d.mu.Unlock()

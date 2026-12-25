@@ -253,6 +253,9 @@ func (c *codexAppServerClient) handshake(ctx context.Context) error {
 	for _, id := range toSubscribe {
 		go c.subscribeThread(ctx, id)
 	}
+	if c.daemon != nil {
+		go c.daemon.replayPendingCodexArchives(ctx)
+	}
 	return nil
 }
 

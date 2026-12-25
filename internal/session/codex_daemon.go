@@ -19,7 +19,7 @@ import (
 )
 
 // CodexManagedBinding records a Fleet-managed Codex TUI session so hooks emitted by
-// the shared `codex app-server` daemon correlate back to the owning Rex/tmux handle.
+// the shared `codex app-server` daemon correlate back to the owning Rex handle.
 type CodexManagedBinding struct {
 	Name       string  `json:"name"`
 	Backend    string  `json:"backend"`
@@ -28,7 +28,6 @@ type CodexManagedBinding struct {
 	StateFile  string  `json:"state_file,omitempty"`
 	RexSession string  `json:"rex_session,omitempty"`
 	RexBlock   string  `json:"rex_block,omitempty"`
-	TmuxPane   string  `json:"tmux_pane,omitempty"`
 	PID        int     `json:"pid"`
 	RawID      string  `json:"raw_id,omitempty"`
 	CreatedAt  float64 `json:"created_at"`
@@ -211,26 +210,6 @@ func registerCodexBinding(b CodexManagedBinding) error {
 	})
 }
 
-func registerTmuxCodexBinding(spec Spec, name, target, directory, resumeID string, pol Policy) {
-	if spec.Name != HarnessCodex || strings.TrimSpace(name) == "" {
-		return
-	}
-	paneID, _ := tmuxDisplay(target, "#{pane_id}")
-	panePID := 0
-	if panePIDStr, err := tmuxDisplay(target, "#{pane_pid}"); err == nil {
-		panePID, _ = strconv.Atoi(strings.TrimSpace(panePIDStr))
-	}
-	_ = registerCodexBinding(CodexManagedBinding{
-		Name:      name,
-		Backend:   "tmux",
-		Directory: directory,
-		Policy:    string(pol),
-		TmuxPane:  paneID,
-		PID:       panePID,
-		RawID:     resumeID,
-	})
-}
-
 func removeCodexBinding(name string) {
 	if strings.TrimSpace(name) == "" {
 		return
@@ -276,59 +255,31 @@ func LookupCodexBindingByName(name string) (CodexManagedBinding, bool) {
 	return out, ok
 }
 
-func syncCodexBindingStateCtx(ctx context.Context, b CodexManagedBinding, rawID, cwd, transcript string) {
-	if rawID == "" {
-		return
-	}
-	spec, err := GetSpec(HarnessCodex)
-	if err != nil {
+func syncCodexBindingStateCtx(_ context.Context, b CodexManagedBinding, rawID, cwd, transcript string) {
+	if rawID == "" || b.Backend != "rex" || b.StateFile == "" {
 		return
 	}
 	pol := cmp.Or(b.Policy, string(PolicyAuto))
 	dir := cmp.Or(cwd, b.Directory)
-	switch b.Backend {
-	case "rex":
-		if b.StateFile == "" {
-			return
-		}
-		existing, hasExisting := readTrackedStateFile(b.StateFile)
-		if hasExisting && existing.ID == rawID && (transcript == "" || existing.Transcript == transcript) && existing.PID == strconv.Itoa(b.PID) {
-			return
-		}
-		started := b.CreatedAt
-		if hasExisting && existing.Started > 0 {
-			started = existing.Started
-		}
-		if started == 0 {
-			started = float64(time.Now().UnixNano()) / 1e9
-		}
-		_ = writeTrackedStateFile(b.StateFile, trackedState{
-			ID:         rawID,
-			Directory:  dir,
-			Transcript: cmp.Or(transcript, existing.Transcript),
-			PID:        strconv.Itoa(b.PID),
-			Policy:     pol,
-			Started:    started,
-		})
-	case "tmux":
-		if b.TmuxPane == "" {
-			return
-		}
-		existing, hasExisting := parseTrackedState(tmuxShowPaneOptionCtx(ctx, b.TmuxPane, spec.PaneOption))
-		if hasExisting && existing.ID == rawID && (transcript == "" || existing.Transcript == transcript) && existing.PID == strconv.Itoa(b.PID) {
-			return
-		}
-		data, mErr := json.Marshal(trackedState{
-			ID:         rawID,
-			Directory:  dir,
-			Transcript: cmp.Or(transcript, existing.Transcript),
-			PID:        strconv.Itoa(b.PID),
-			Policy:     pol,
-		})
-		if mErr == nil {
-			_ = tmuxSetPaneOptionCtx(ctx, b.TmuxPane, spec.PaneOption, string(data))
-		}
+	existing, hasExisting := readTrackedStateFile(b.StateFile)
+	if hasExisting && existing.ID == rawID && (transcript == "" || existing.Transcript == transcript) && existing.PID == strconv.Itoa(b.PID) {
+		return
 	}
+	started := b.CreatedAt
+	if hasExisting && existing.Started > 0 {
+		started = existing.Started
+	}
+	if started == 0 {
+		started = float64(time.Now().UnixNano()) / 1e9
+	}
+	_ = writeTrackedStateFile(b.StateFile, trackedState{
+		ID:         rawID,
+		Directory:  dir,
+		Transcript: cmp.Or(transcript, existing.Transcript),
+		PID:        strconv.Itoa(b.PID),
+		Policy:     pol,
+		Started:    started,
+	})
 }
 
 func loadAliveCodexBindingsLocked() []CodexManagedBinding {

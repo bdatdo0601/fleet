@@ -29,6 +29,7 @@
   const caps = $derived(sessionCaps(ag));
   const isWait = $derived(ag.state === "waiting_permission" || ag.state === "waiting_question");
   const remoteApproveOK = $derived(isWait && canRemoteApproveAgent(ag));
+  const fallbackLinks = $derived((ag.fallback_links || []).filter((l) => Boolean(l.url && l.label)));
 
   const questionOptions = $derived(
     remoteApproveOK && ag.state === "waiting_question"
@@ -79,6 +80,24 @@
     </button>
   {/each}
 {:else if showFallbackBadge && isWait}
-  {@const uiHint = String(caps.remote_ui || "provider app").replace(/_/g, " ")}
-  <Badge text={`Approve in ${uiHint}`} variant="neutral" />
+  {#if fallbackLinks.length > 0}
+    {#each fallbackLinks as fl}
+      <a
+        href={fl.url}
+        target="_blank"
+        rel="noopener noreferrer"
+        class="btn btn-sm btn-primary"
+        onclick={(ev) => {
+          if (stopPropagation) {
+            ev.stopPropagation();
+          }
+        }}
+      >
+        {fl.label} ↗
+      </a>
+    {/each}
+  {:else}
+    {@const uiHint = String(caps.remote_ui || "provider app").replace(/_/g, " ")}
+    <Badge text={`Approve in ${uiHint}`} variant="neutral" />
+  {/if}
 {/if}

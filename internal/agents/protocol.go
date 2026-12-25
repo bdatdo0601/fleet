@@ -7,7 +7,22 @@ import (
 	"github.com/bdatdo0601/fleet/internal/telemetry"
 )
 
-// ACP v2-shaped normalized session event kinds projected from node collectors.
+// ProtocolVersionV3 is the Session v3 node WebSocket protocol version (conn_epoch fencing, durable peer_inbox, ACP v3).
+const ProtocolVersionV3 = 3
+
+// FallbackLink provides a one-click native escape hatch (Open in Rex, Open in Claude, Open in Antigravity).
+type FallbackLink struct {
+	Kind  string `json:"kind"` // rex | app | remote_ui
+	Label string `json:"label"`
+	URL   string `json:"url"`
+}
+
+// NodePeerInboxAck acknowledges peer_inbox items drained by a node hook.
+type NodePeerInboxAck struct {
+	IDs []string `json:"ids"`
+}
+
+// ACP v3 normalized session event kinds projected from node adapters.
 const (
 	EventStateUpdate    = "state_update"
 	EventTurnDigest     = "turn_digest"
@@ -199,6 +214,7 @@ type PeerInboxItem struct {
 type NodeWelcome struct {
 	Device            string             `json:"device"`
 	Profile           string             `json:"profile"`
+	ConnEpoch         uint64             `json:"conn_epoch,omitempty"`
 	EffectiveTags     []string           `json:"effective_tags,omitempty"`
 	SkillManifestHash string             `json:"skill_manifest_hash,omitempty"`
 	SkillsChanged     bool               `json:"skills_changed,omitempty"`
@@ -207,6 +223,7 @@ type NodeWelcome struct {
 	CatalogChanged    bool               `json:"catalog_changed,omitempty"`
 	Tools             []ToolCatalogEntry `json:"tools,omitempty"`
 	Peers             []PeerSummary      `json:"peers,omitempty"`
+	PeerInbox         []PeerInboxItem    `json:"peer_inbox,omitempty"`
 	SyncEpoch         uint64             `json:"sync_epoch,omitempty"`
 	ReleaseSeq        int64              `json:"release_seq,omitempty"`
 }
@@ -280,7 +297,8 @@ type AuthPresetCodeFrame struct {
 
 // NodeFrame is the multiplexed JSON envelope exchanged over `/v1/node/ws`.
 type NodeFrame struct {
-	Type             string                 `json:"type"` // hello | welcome | snapshot | heartbeat | event | rpc_req | rpc_resp | skills_delta | catalog_delta | peers_delta | peer_inbox | sync_nebula | rex_lease_open | rex_lease_close | cli_auth_preset | cli_auth_preset_result | cli_auth_preset_code | ping | pong
+	Type             string                 `json:"type"` // hello | welcome | snapshot | heartbeat | event | rpc_req | rpc_resp | skills_delta | catalog_delta | peers_delta | peer_inbox | peer_inbox_ack | sync_nebula | rex_lease_open | rex_lease_close | cli_auth_preset | cli_auth_preset_result | cli_auth_preset_code | ping | pong
+	ConnEpoch        uint64                 `json:"conn_epoch,omitempty"`
 	Hello            *NodeHello             `json:"hello,omitempty"`
 	Welcome          *NodeWelcome           `json:"welcome,omitempty"`
 	Snapshot         *NodeSnapshot          `json:"snapshot,omitempty"`
@@ -292,6 +310,7 @@ type NodeFrame struct {
 	CatalogDelta     *NodeCatalogDelta      `json:"catalog_delta,omitempty"`
 	PeersDelta       *NodePeersDelta        `json:"peers_delta,omitempty"`
 	PeerInbox        *PeerInboxItem         `json:"peer_inbox,omitempty"`
+	PeerInboxAck     *NodePeerInboxAck      `json:"peer_inbox_ack,omitempty"`
 	SyncNebula       *NodeSyncNebula        `json:"sync_nebula,omitempty"`
 	RexLeaseOpen     *RexLeaseOpenFrame     `json:"rex_lease_open,omitempty"`
 	RexLeaseClose    *RexLeaseCloseFrame    `json:"rex_lease_close,omitempty"`
@@ -303,6 +322,7 @@ type NodeFrame struct {
 
 // NodeHello is sent immediately by `fleet node` when `/v1/node/ws` connects.
 type NodeHello struct {
+	ProtocolVersion   int               `json:"protocol_version,omitempty"`
 	Device            string            `json:"device"`
 	Version           string            `json:"version"`
 	NebulaVersion     string            `json:"nebula_version,omitempty"`
@@ -344,9 +364,9 @@ type SessionSnapshot struct {
 	RemoteURL      string                `json:"remote_url,omitempty"`
 	GitRemoteURL   string                `json:"git_remote_url,omitempty"`
 	ExternalLinks  []events.EventLink    `json:"external_links,omitempty"`
+	FallbackLinks  []FallbackLink        `json:"fallback_links,omitempty"`
 	RexSession     string                `json:"rex_session,omitempty"`
 	RexBlock       string                `json:"rex_block,omitempty"`
-	TmuxPane       string                `json:"tmux_pane,omitempty"`
 }
 
 // NodeSnapshot carries a full reconciled snapshot of all live sessions on a node.
@@ -401,14 +421,15 @@ type NodeSpawnResult struct {
 
 // NodeFollowUpParams is the RPC payload for `node.follow_up`.
 type NodeFollowUpParams struct {
-	SessionID string `json:"session_id"`
-	Harness   string `json:"harness"`
-	Backend   string `json:"backend"`
-	FullRawID string `json:"full_raw_id"`
-	PID       *int   `json:"pid,omitempty"`
-	Message   string `json:"message"`
-	Mode      string `json:"mode"`
-	From      string `json:"from,omitempty"`
+	SessionID      string `json:"session_id"`
+	Harness        string `json:"harness"`
+	Backend        string `json:"backend"`
+	FullRawID      string `json:"full_raw_id"`
+	PID            *int   `json:"pid,omitempty"`
+	Message        string `json:"message"`
+	Mode           string `json:"mode"`
+	From           string `json:"from,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 // NodeFollowUpResult is returned by `node.follow_up`.
@@ -420,16 +441,17 @@ type NodeFollowUpResult struct {
 
 // NodeRespondPendingParams is the RPC payload for `node.respond_pending`.
 type NodeRespondPendingParams struct {
-	SessionID   string `json:"session_id"`
-	Harness     string `json:"harness"`
-	Backend     string `json:"backend"`
-	FullRawID   string `json:"full_raw_id"`
-	PID         *int   `json:"pid,omitempty"`
-	ActionID    string `json:"action_id,omitempty"`
-	Decision    string `json:"decision"` // approve | approve_session | deny | cancel | answer
-	Answer      string `json:"answer,omitempty"`
-	OptionIndex int    `json:"option_index,omitempty"`
-	From        string `json:"from,omitempty"`
+	SessionID      string `json:"session_id"`
+	Harness        string `json:"harness"`
+	Backend        string `json:"backend"`
+	FullRawID      string `json:"full_raw_id"`
+	PID            *int   `json:"pid,omitempty"`
+	ActionID       string `json:"action_id,omitempty"`
+	Decision       string `json:"decision"` // approve | approve_session | deny | cancel | answer
+	Answer         string `json:"answer,omitempty"`
+	OptionIndex    int    `json:"option_index,omitempty"`
+	From           string `json:"from,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 // NodeRespondPendingResult is returned by `node.respond_pending`.

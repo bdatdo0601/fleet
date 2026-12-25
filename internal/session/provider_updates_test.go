@@ -28,7 +28,6 @@ type providerTestEnv struct {
 	brewConfig   string
 	selfLog      string
 	selfVersions string
-	tmuxState    string
 	rexState     string
 	agyDataDir   string
 }
@@ -39,19 +38,6 @@ type fakeBrewConfig struct {
 	Outdated  brewOutdatedReport `json:"outdated"`
 	FailCmd   string             `json:"fail_cmd,omitempty"`
 	FailItems []string           `json:"fail_items,omitempty"`
-}
-
-type fakeTmuxState struct {
-	Sessions []string                     `json:"sessions"`
-	Panes    map[string][]fakeTmuxPane    `json:"panes"`
-	Options  map[string]map[string]string `json:"options"`
-}
-
-type fakeTmuxPane struct {
-	ID   string `json:"id"`
-	Dead bool   `json:"dead"`
-	PID  string `json:"pid"`
-	Cmd  string `json:"cmd"`
 }
 
 type fakeRexState struct {
@@ -86,7 +72,6 @@ func newProviderTestEnv(t *testing.T) *providerTestEnv {
 		brewConfig:   filepath.Join(base, "brew-config.json"),
 		selfLog:      filepath.Join(base, "self-calls.json"),
 		selfVersions: filepath.Join(base, "self-versions.json"),
-		tmuxState:    filepath.Join(base, "tmux-state.json"),
 		rexState:     filepath.Join(base, "rex-state.json"),
 		agyDataDir:   agyDataDir,
 	}
@@ -103,7 +88,6 @@ func newProviderTestEnv(t *testing.T) *providerTestEnv {
 	env.writeJSON(env.selfLog, []any{})
 	env.writeJSON(env.selfVersions, map[string]string{})
 	env.writeJSON(env.brewConfig, fakeBrewConfig{})
-	env.writeJSON(env.tmuxState, fakeTmuxState{Panes: map[string][]fakeTmuxPane{}, Options: map[string]map[string]string{}})
 	env.writeJSON(env.rexState, fakeRexState{})
 
 	return env
@@ -142,12 +126,6 @@ func (pe *providerTestEnv) installFakeBrew(cfg fakeBrewConfig) {
 
 func (pe *providerTestEnv) installBrewManagedBin(name string) {
 	pe.writeExec(filepath.Join(pe.brewBin, name), "#!/bin/sh\necho '"+name+" 1.0.0'\n")
-}
-
-func (pe *providerTestEnv) installFakeTmux(st fakeTmuxState) {
-	pe.writeJSON(pe.tmuxState, st)
-	pe.writeExec(filepath.Join(pe.brewBin, "tmux"), fmt.Sprintf("#!/bin/sh\nexec %s __fake-prov-tmux %s \"$@\"\n",
-		shQuote(testFleetBin), shQuote(pe.tmuxState)))
 }
 
 func (pe *providerTestEnv) installFakeRex(dir string, st fakeRexState) {
@@ -236,7 +214,7 @@ func TestSyncProviderUpdatesBrewBatchAndPinned(t *testing.T) {
 	pe := newProviderTestEnv(t)
 	pe.installFakeBrew(fakeBrewConfig{
 		Casks:    []string{"claude-code@latest", "antigravity-cli", "codex", "antigravity"},
-		Formulae: []string{"rex", "tmux"},
+		Formulae: []string{"rex"},
 		Outdated: brewOutdatedReport{
 			Casks: []brewOutdatedEntry{
 				{Name: "claude-code@latest", InstalledVersions: []string{"2.1.339"}, CurrentVersion: "2.1.341"},
@@ -244,14 +222,13 @@ func TestSyncProviderUpdatesBrewBatchAndPinned(t *testing.T) {
 				{Name: "antigravity", InstalledVersions: []string{"2.39.0"}, CurrentVersion: "2.40.0"},
 			},
 			Formulae: []brewOutdatedEntry{
-				{Name: "tmux", InstalledVersions: []string{"3.8"}, CurrentVersion: "3.8a"},
+				{Name: "rex", InstalledVersions: []string{"1.0.0"}, CurrentVersion: "1.0.1"},
 			},
 		},
 	})
 	for _, bin := range []string{"claude", "agy", "codex", "rex"} {
 		pe.installBrewManagedBin(bin)
 	}
-	pe.installFakeTmux(fakeTmuxState{Panes: map[string][]fakeTmuxPane{}, Options: map[string]map[string]string{}})
 
 	now := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
 	results, err := SyncProviderUpdates(t.Context(), ProviderUpdateOpts{
@@ -276,11 +253,8 @@ func TestSyncProviderUpdatesBrewBatchAndPinned(t *testing.T) {
 	if r := byName["antigravity-app"]; !r.Updated || r.Method != "brew-cask" || r.NewVersion != "2.40.0" {
 		t.Fatalf("unexpected antigravity-app result: %+v", r)
 	}
-	if r := byName["rex"]; r.Updated || r.Method != "brew-formula" || r.Err != nil {
-		t.Fatalf("expected rex up to date via formula, got %+v", r)
-	}
-	if r := byName["tmux"]; !r.Updated || r.Method != "brew-formula" || r.OldVersion != "3.8" || r.NewVersion != "3.8a" {
-		t.Fatalf("unexpected tmux result: %+v", r)
+	if r := byName["rex"]; !r.Updated || r.Method != "brew-formula" || r.OldVersion != "1.0.0" || r.NewVersion != "1.0.1" {
+		t.Fatalf("unexpected rex result: %+v", r)
 	}
 
 	calls := pe.readBrewCalls()
@@ -322,12 +296,10 @@ func TestSyncProviderUpdatesStandalonePrecedenceAndSelfUpdate(t *testing.T) {
 	pe := newProviderTestEnv(t)
 	// Shadowed brew installs exist, plus standalone binaries in ~/.local/bin.
 	pe.installFakeBrew(fakeBrewConfig{
-		Casks:    []string{"claude-code@latest", "codex"},
-		Formulae: []string{"tmux"},
+		Casks: []string{"claude-code@latest", "codex"},
 	})
 	pe.installBrewManagedBin("claude")
 	pe.installBrewManagedBin("codex")
-	pe.installFakeTmux(fakeTmuxState{Panes: map[string][]fakeTmuxPane{}, Options: map[string]map[string]string{}})
 
 	pe.installFakeSelfUpdater(pe.localBin, "claude", "2.1.337 (Claude Code)", "2.1.341 (Claude Code)", false)
 	pe.installFakeSelfUpdater(pe.localBin, "agy", "1.5.27", "1.5.27", false)
@@ -368,7 +340,7 @@ func TestSyncProviderUpdatesPerProviderActiveSessionIsolation(t *testing.T) {
 	pe := newProviderTestEnv(t)
 	pe.installFakeBrew(fakeBrewConfig{
 		Casks:    []string{"claude-code@latest", "antigravity-cli", "codex", "antigravity"},
-		Formulae: []string{"rex", "tmux"},
+		Formulae: []string{"rex"},
 		Outdated: brewOutdatedReport{
 			Casks: []brewOutdatedEntry{
 				{Name: "claude-code@latest", InstalledVersions: []string{"2.1.339"}, CurrentVersion: "2.1.341"},
@@ -378,25 +350,18 @@ func TestSyncProviderUpdatesPerProviderActiveSessionIsolation(t *testing.T) {
 			},
 			Formulae: []brewOutdatedEntry{
 				{Name: "rex", InstalledVersions: []string{"1.0.0"}, CurrentVersion: "1.0.1"},
-				{Name: "tmux", InstalledVersions: []string{"3.8"}, CurrentVersion: "3.8a"},
 			},
 		},
 	})
 	for _, bin := range []string{"claude", "agy", "codex"} {
 		pe.installBrewManagedBin(bin)
 	}
-	// Active tmux claude session + active rex agy session.
-	pe.installFakeTmux(fakeTmuxState{
-		Sessions: []string{"claude-work"},
-		Panes: map[string][]fakeTmuxPane{
-			"claude-work": {{ID: "%1", Dead: false, PID: "999999", Cmd: "claude"}},
-		},
-		Options: map[string]map[string]string{
-			"%1": {"@claude_managed": "1"},
-		},
-	})
+	// Active rex claude + agy sessions.
 	pe.installFakeRex(pe.brewBin, fakeRexState{
-		Sessions: []rexSession{{Label: "agy-work", SessionID: "rex-123"}},
+		Sessions: []rexSession{
+			{Label: "claude-work", SessionID: "rex-122"},
+			{Label: "agy-work", SessionID: "rex-123"},
+		},
 	})
 
 	// Active Antigravity app session backed by live fake hub.
@@ -461,7 +426,7 @@ func TestSyncProviderUpdatesPerProviderActiveSessionIsolation(t *testing.T) {
 	}
 	byName := resultMap(results)
 
-	for _, activeName := range []string{"claude", "agy", "antigravity-app", "rex", "tmux"} {
+	for _, activeName := range []string{"claude", "agy", "antigravity-app", "rex"} {
 		r := byName[activeName]
 		if r.Updated || r.SkippedReason != "active session" || !r.LogSkipped {
 			t.Fatalf("expected %s skipped for active session with LogSkipped=true, got %+v", activeName, r)

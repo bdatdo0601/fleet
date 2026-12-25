@@ -15,7 +15,10 @@ import (
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
-const schemaVersionV2 = 2
+const (
+	schemaVersionV2 = 2
+	schemaVersionV3 = 3
+)
 
 const dropLegacyTablesSQL = `
 DROP TABLE IF EXISTS agent_messages;
@@ -69,9 +72,9 @@ CREATE TABLE IF NOT EXISTS sessions (
   remote_url           TEXT NOT NULL DEFAULT '',
   git_remote_url       TEXT NOT NULL DEFAULT '',
   external_links_json  TEXT NOT NULL DEFAULT '[]',
+  fallback_links_json  TEXT NOT NULL DEFAULT '[]',
   rex_session          TEXT NOT NULL DEFAULT '',
   rex_block           TEXT NOT NULL DEFAULT '',
-  tmux_pane           TEXT NOT NULL DEFAULT '',
   started_at          TEXT NOT NULL,
   updated_at          TEXT NOT NULL
 );
@@ -182,6 +185,31 @@ CREATE TABLE IF NOT EXISTS device_health (
   issues_json TEXT NOT NULL DEFAULT '[]',
   checked_at  TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS peer_inbox (
+  seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+  id             TEXT NOT NULL UNIQUE,
+  target_device  TEXT NOT NULL,
+  target_session TEXT NOT NULL,
+  from_session   TEXT NOT NULL DEFAULT '',
+  kind           TEXT NOT NULL DEFAULT 'watch',
+  title          TEXT NOT NULL DEFAULT '',
+  body           TEXT NOT NULL,
+  created_at     TEXT NOT NULL,
+  acked_at       TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_peer_inbox_unread
+  ON peer_inbox(target_device, acked_at, seq);
+
+CREATE TABLE IF NOT EXISTS rpc_idempotency (
+  key            TEXT PRIMARY KEY,
+  method         TEXT NOT NULL,
+  target_session TEXT NOT NULL,
+  response_json  TEXT NOT NULL,
+  created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rpc_idempotency_created
+  ON rpc_idempotency(created_at);
 `
 
 const (
@@ -253,9 +281,9 @@ type Session struct {
 	RemoteURL       string                `json:"remote_url,omitempty"`
 	GitRemoteURL    string                `json:"git_remote_url,omitempty"`
 	ExternalLinks   []events.EventLink    `json:"external_links,omitempty"`
+	FallbackLinks   []FallbackLink        `json:"fallback_links,omitempty"`
 	RexSession      string                `json:"rex_session,omitempty"`
 	RexBlock        string                `json:"rex_block,omitempty"`
-	TmuxPane        string                `json:"tmux_pane,omitempty"`
 	StartedAt       string                `json:"started_at"`
 	UpdatedAt       string                `json:"updated_at"`
 }
@@ -299,14 +327,16 @@ func (m subMap) notify(key string) {
 	}
 }
 
-// Hub is the SQLite v2 session registry, filtered event store, and watch dispatcher.
+// Hub is the SQLite v3 session registry, filtered event store, durable peer_inbox, and ordered dispatcher.
 type Hub struct {
 	Path             string
 	mu               sync.Mutex
 	db               *sql.DB
 	lastPrune        time.Time
 	turnSubs         subMap
-	watchSubs        map[chan StateTransition]struct{}
+	watchSubs        map[*watchSubscriber]struct{}
+	dispatchMu       sync.Mutex
+	dispatchQueue    []dispatchItem
 	onTransition     func(StateTransition)
 	onProgress       func(Session)
 	onWatchTriggered func(Watch, StateTransition)
@@ -366,10 +396,6 @@ func Open(path string) (*Hub, error) {
 			_ = db.Close()
 			return nil, err
 		}
-		if _, err := db.Exec("PRAGMA user_version = 2"); err != nil {
-			_ = db.Close()
-			return nil, err
-		}
 	}
 	if _, err := db.Exec(schemaV2); err != nil {
 		_ = db.Close()
@@ -380,9 +406,9 @@ func Open(path string) (*Hub, error) {
 		{"remote_url", "TEXT NOT NULL DEFAULT ''"},
 		{"git_remote_url", "TEXT NOT NULL DEFAULT ''"},
 		{"external_links_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"fallback_links_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"rex_session", "TEXT NOT NULL DEFAULT ''"},
 		{"rex_block", "TEXT NOT NULL DEFAULT ''"},
-		{"tmux_pane", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureTableColumn(db, "sessions", col.name, col.def); err != nil {
 			_ = db.Close()
@@ -397,6 +423,12 @@ func Open(path string) (*Hub, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if curVer < schemaVersionV3 {
+		if _, err := db.Exec("PRAGMA user_version = 3"); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
 	// Drop obsolete machine telemetry tables and reset offline nodes on startup.
 	_, _ = db.Exec("DROP TABLE IF EXISTS machine_latest; DROP TABLE IF EXISTS machine_samples; UPDATE nodes SET online = 0")
 	_ = os.Chmod(path, 0o600)
@@ -404,7 +436,7 @@ func Open(path string) (*Hub, error) {
 		Path:      path,
 		db:        db,
 		turnSubs:  subMap{},
-		watchSubs: map[chan StateTransition]struct{}{},
+		watchSubs: map[*watchSubscriber]struct{}{},
 		doneCh:    make(chan struct{}),
 	}, nil
 }
@@ -418,12 +450,20 @@ func (h *Hub) Close() error {
 	}
 	h.closed = true
 	close(h.doneCh)
+	subs := make([]*watchSubscriber, 0, len(h.watchSubs))
+	for s := range h.watchSubs {
+		subs = append(subs, s)
+	}
 	var err error
 	if h.db != nil {
 		err = h.db.Close()
 		h.db = nil
 	}
 	h.mu.Unlock()
+
+	for _, s := range subs {
+		s.close()
+	}
 	return err
 }
 
@@ -441,24 +481,31 @@ func (h *Hub) pruneLocked(force bool) error {
 	}
 	h.lastPrune = now
 	cutoff := now.UTC().Truncate(time.Second).Add(-time.Duration(paths.AgentRetentionSeconds) * time.Second).Format("2006-01-02T15:04:05+00:00")
+	idempCutoff := now.UTC().Truncate(time.Second).Add(-24 * time.Hour).Format("2006-01-02T15:04:05+00:00")
+	inboxCutoff := now.UTC().Truncate(time.Second).Add(-7 * 24 * time.Hour).Format("2006-01-02T15:04:05+00:00")
 	tx, err := h.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for _, stmt := range []string{
-		"DELETE FROM sessions WHERE updated_at < ?",
-		"DELETE FROM session_events WHERE session_id NOT IN (SELECT session_id FROM sessions)",
-		"DELETE FROM session_artifacts WHERE session_id NOT IN (SELECT session_id FROM sessions)",
-		"DELETE FROM session_notes WHERE session_id NOT IN (SELECT session_id FROM sessions)",
-		"DELETE FROM session_watches WHERE updated_at < ?",
-		"DELETE FROM spawn_dedup WHERE updated_at < ?",
+	for _, stmt := range []struct {
+		sql string
+		arg string
+	}{
+		{"DELETE FROM sessions WHERE updated_at < ?", cutoff},
+		{"DELETE FROM session_events WHERE session_id NOT IN (SELECT session_id FROM sessions)", ""},
+		{"DELETE FROM session_artifacts WHERE session_id NOT IN (SELECT session_id FROM sessions)", ""},
+		{"DELETE FROM session_notes WHERE session_id NOT IN (SELECT session_id FROM sessions)", ""},
+		{"DELETE FROM session_watches WHERE updated_at < ?", cutoff},
+		{"DELETE FROM spawn_dedup WHERE updated_at < ?", cutoff},
+		{"DELETE FROM peer_inbox WHERE created_at < ?", inboxCutoff},
+		{"DELETE FROM rpc_idempotency WHERE created_at < ?", idempCutoff},
 	} {
 		var execErr error
-		if strings.Contains(stmt, "?") {
-			_, execErr = tx.Exec(stmt, cutoff)
+		if stmt.arg != "" {
+			_, execErr = tx.Exec(stmt.sql, stmt.arg)
 		} else {
-			_, execErr = tx.Exec(stmt)
+			_, execErr = tx.Exec(stmt.sql)
 		}
 		if execErr != nil {
 			return execErr

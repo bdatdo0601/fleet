@@ -1,12 +1,10 @@
 package session
 
 import (
-	"bufio"
 	"cmp"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -17,7 +15,6 @@ type SetupOpts struct {
 	CheckOnly bool
 	Install   bool
 	Yes       bool
-	TmuxOnly  bool
 	SelfBin   string
 	Stdin     io.Reader
 	Stdout    io.Writer
@@ -43,18 +40,6 @@ func checkDep(name string, required bool, pathEnv, hint string) depCheck {
 	}
 }
 
-func tmuxHasExtendedKeys(home string) bool {
-	for _, cand := range []string{
-		filepath.Join(home, ".config", "tmux", "tmux.conf"),
-		filepath.Join(home, ".tmux.conf"),
-	} {
-		if b, err := os.ReadFile(cand); err == nil && strings.Contains(string(b), "extended-keys") {
-			return true
-		}
-	}
-	return false
-}
-
 func hasCodexHooks(home string) bool {
 	b, err := os.ReadFile(filepath.Join(home, ".codex", "hooks.json"))
 	return err == nil && strings.Contains(string(b), "agent-hook --harness codex")
@@ -70,28 +55,9 @@ func legacyShellPresent(home string) []string {
 	return found
 }
 
-func askConfirm(in io.Reader, out io.Writer, question string, autoYes bool) bool {
-	if autoYes {
-		return true
-	}
-	_, _ = fmt.Fprintf(out, "%s [y/N] ", question)
-	br := bufio.NewReader(in)
-	line, _ := br.ReadString('\n')
-	ans := strings.ToLower(strings.TrimSpace(line))
-	return ans == "y" || ans == "yes"
-}
-
-func installBrewFormula(formula string, stdout, stderr io.Writer) error {
-	cmd := exec.Command("brew", "install", formula)
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	return cmd.Run()
-}
-
 func buildDepChecks(targetHarness, pathEnv string) []depCheck {
 	checks := []depCheck{
-		checkDep("tmux", true, pathEnv, "brew install tmux"),
-		checkDep("rex", false, pathEnv, "Install Rex app / CLI (optional; tmux is used when absent or --tmux)"),
+		checkDep("rex", true, pathEnv, "Install Rex app / CLI (required for managed CLI sessions)"),
 	}
 	if targetHarness == "" || targetHarness == HarnessClaude {
 		checks = append(checks, checkDep("claude", false, pathEnv, "brew install --cask claude-code@latest"))
@@ -126,11 +92,6 @@ func printDepChecks(checks []depCheck, targetHarness, home string, stdout io.Wri
 		_, _ = fmt.Fprintln(stdout)
 	}
 
-	extKeys := tmuxHasExtendedKeys(home)
-	_, _ = fmt.Fprintf(stdout, "  %-21s %v\n", "tmux extended-keys:", extKeys)
-	if !extKeys {
-		_, _ = fmt.Fprintln(stdout, "    tip: add `set -s extended-keys on` and `set -s extended-keys-format csi-u` to ~/.config/tmux/tmux.conf for Shift-Enter.")
-	}
 	if targetHarness == "" || targetHarness == HarnessCodex {
 		_, _ = fmt.Fprintf(stdout, "  %-21s %v\n", "codex fleet hooks:", hasCodexHooks(home))
 	}
@@ -140,21 +101,7 @@ func printDepChecks(checks []depCheck, targetHarness, home string, stdout io.Wri
 	return missingRequired
 }
 
-func applySetupInstalls(checks []depCheck, targetHarness, pathEnv, home, self string, opts SetupOpts, stdin io.Reader, stdout, stderr io.Writer) error {
-	hasBrew := checkDep("brew", false, pathEnv, "").Installed
-	for _, c := range checks {
-		if c.Installed || !hasBrew {
-			continue
-		}
-		if c.Name == "tmux" {
-			if opts.Install || askConfirm(stdin, stdout, fmt.Sprintf("Install %s via Homebrew (`brew install %s`)?", c.Name, c.Name), opts.Yes) {
-				if err := installBrewFormula(c.Name, stdout, stderr); err != nil {
-					return fmt.Errorf("brew install %s: %w", c.Name, err)
-				}
-			}
-		}
-	}
-
+func applySetupInstalls(targetHarness, pathEnv, home, self string, stdout io.Writer) error {
 	if (targetHarness == "" || targetHarness == HarnessAgy) && checkDep("agy", false, pathEnv, "").Installed {
 		if err := EnsureAgyHook(self, ""); err != nil {
 			return err
@@ -164,21 +111,15 @@ func applySetupInstalls(checks []depCheck, targetHarness, pathEnv, home, self st
 	if (targetHarness == "" || targetHarness == HarnessCodex) && checkDep("codex", false, pathEnv, "").Installed && !hasCodexHooks(home) {
 		_, _ = fmt.Fprintln(stdout, "tip: run `fleet mcp install` so Codex reports conversation IDs to `fleet session codex upgrade`.")
 	}
-
-	if !checkDep("tmux", true, AugmentedPath(os.Getenv("PATH"), home), "").Installed {
-		return fmt.Errorf("tmux is required (`brew install tmux`)")
-	}
-	if !opts.TmuxOnly && !checkDep("rex", false, pathEnv, "").Installed {
-		_, _ = fmt.Fprintln(stdout, "Note: `rex` was not found; sessions will run in tmux automatically.")
+	if !checkDep("rex", true, AugmentedPath(os.Getenv("PATH"), home), "").Installed {
+		return ErrRexRequired
 	}
 	return nil
 }
 
-// Setup checks (and optionally installs/configures) tmux, rex, and harness prerequisites for `fleet session`.
+// Setup checks (and optionally configures) rex and harness prerequisites for `fleet session`.
 func Setup(opts SetupOpts) error {
 	stdout := cmp.Or(opts.Stdout, io.Writer(os.Stdout))
-	stderr := cmp.Or(opts.Stderr, io.Writer(os.Stderr))
-	stdin := cmp.Or(opts.Stdin, io.Reader(os.Stdin))
 	home, _ := os.UserHomeDir()
 	pathEnv := AugmentedPath(os.Getenv("PATH"), home)
 
@@ -199,5 +140,5 @@ func Setup(opts SetupOpts) error {
 		}
 		return nil
 	}
-	return applySetupInstalls(checks, targetHarness, pathEnv, home, resolveSelfBin(opts.SelfBin), opts, stdin, stdout, stderr)
+	return applySetupInstalls(targetHarness, pathEnv, home, resolveSelfBin(opts.SelfBin), stdout)
 }

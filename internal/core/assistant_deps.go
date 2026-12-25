@@ -126,7 +126,6 @@ func (d *AssistantDeps) SpawnAgent(ctx context.Context, req assistant.SpawnAgent
 		Prompt:   req.Prompt,
 		Model:    req.Model,
 		Policy:   req.Policy,
-		UseTmux:  req.UseTmux,
 		Role:     req.Role,
 		Meta:     meta,
 	})

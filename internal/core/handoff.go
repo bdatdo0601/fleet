@@ -3,6 +3,7 @@ package core
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -13,14 +14,20 @@ import (
 	"github.com/bdatdo0601/fleet/internal/registry"
 )
 
-// HandoffRequest configures Fleet.HandoffSession.
+// HandoffRequest configures Fleet.HandoffSession with optional typed Session v3 envelope fields.
 type HandoffRequest struct {
-	Message    string `json:"message"`
-	NextStep   string `json:"next_step,omitempty"`
-	Status     string `json:"status,omitempty"`
-	Channel    string `json:"channel,omitempty"`
-	TopicID    string `json:"topic_id,omitempty"`
-	BriefingID string `json:"briefing_id,omitempty"`
+	Message        string   `json:"message"`
+	NextStep       string   `json:"next_step,omitempty"`
+	Status         string   `json:"status,omitempty"`
+	Channel        string   `json:"channel,omitempty"`
+	TopicID        string   `json:"topic_id,omitempty"`
+	BriefingID     string   `json:"briefing_id,omitempty"`
+	Decisions      []string `json:"decisions,omitempty"`
+	Constraints    []string `json:"constraints,omitempty"`
+	OpenQuestions  []string `json:"open_questions,omitempty"`
+	ArtifactRefs   []string `json:"artifact_refs,omitempty"`
+	Outcome        string   `json:"outcome,omitempty"` // pending | accepted | completed
+	IdempotencyKey string   `json:"idempotency_key,omitempty"`
 }
 
 // HandoffResult reports a session-to-assistant handoff persisted and dispatched onto the Event Bus.
@@ -79,7 +86,7 @@ func resolveHandoffTarget(req HandoffRequest, watch *agents.Watch) (channelID, t
 	return channelID, topicID, watchID
 }
 
-func buildHandoffEventPayload(sess agents.Session, status, msg, nextStep, channelID, topicID, briefingID, watchID string, noteID int64, originTrusted bool) map[string]any {
+func buildHandoffEventPayload(sess agents.Session, req HandoffRequest, status, msg, nextStep, channelID, topicID, watchID string, noteID int64, originTrusted bool) map[string]any {
 	payload := map[string]any{
 		"origin_trusted": originTrusted,
 		"session_id":     sess.SessionID,
@@ -95,6 +102,7 @@ func buildHandoffEventPayload(sess agents.Session, status, msg, nextStep, channe
 		"message":        msg,
 		"channel_id":     channelID,
 		"note_id":        noteID,
+		"outcome":        cmp.Or(strings.TrimSpace(req.Outcome), "pending"),
 	}
 	if nextStep != "" {
 		payload["next_step"] = nextStep
@@ -102,11 +110,23 @@ func buildHandoffEventPayload(sess agents.Session, status, msg, nextStep, channe
 	if topicID != "" {
 		payload["topic_id"] = topicID
 	}
-	if cleanBrief := strings.TrimSpace(briefingID); cleanBrief != "" {
+	if cleanBrief := strings.TrimSpace(req.BriefingID); cleanBrief != "" {
 		payload["briefing_id"] = cleanBrief
 	}
 	if watchID != "" {
 		payload["watch_id"] = watchID
+	}
+	if len(req.Decisions) > 0 {
+		payload["decisions"] = req.Decisions
+	}
+	if len(req.Constraints) > 0 {
+		payload["constraints"] = req.Constraints
+	}
+	if len(req.OpenQuestions) > 0 {
+		payload["open_questions"] = req.OpenQuestions
+	}
+	if len(req.ArtifactRefs) > 0 {
+		payload["artifact_refs"] = req.ArtifactRefs
 	}
 	if strings.TrimSpace(sess.GitRemoteURL) != "" {
 		payload["git_remote_url"] = sess.GitRemoteURL
@@ -145,6 +165,14 @@ func (f *Fleet) HandoffSession(_ context.Context, caller *registry.Device, targe
 	if !IsAdmin(caller) && sess.Device != caller.Name {
 		return HandoffResult{}, newFleetErr(fmt.Sprintf("%s cannot hand off session on %s", caller.Name, sess.Device), http.StatusForbidden)
 	}
+	if idemKey := strings.TrimSpace(req.IdempotencyKey); idemKey != "" {
+		if raw, hit, iErr := f.Agents.CheckRPCIdempotency(idemKey, "handoff", sess.SessionID); iErr == nil && hit {
+			var cached HandoffResult
+			if json.Unmarshal(raw, &cached) == nil {
+				return cached, nil
+			}
+		}
+	}
 
 	sess, note, watch, err := f.Agents.RecordSessionHandoff(sess.SessionID, status, msg, nextStep)
 	if err != nil {
@@ -164,6 +192,10 @@ func (f *Fleet) HandoffSession(_ context.Context, caller *registry.Device, targe
 		sess.SessionID, sess.Repo, sess.GitRemoteURL, sess.Branch, sess.Device, sess.Harness, sess.State, "",
 		sess.ExternalLinks, msg+"\n"+nextStep,
 	)
+	dedupeKey := fmt.Sprintf("handoff:%s:%d", sess.SessionID, time.Now().UTC().UnixNano())
+	if idemKey := strings.TrimSpace(req.IdempotencyKey); idemKey != "" {
+		dedupeKey = fmt.Sprintf("handoff:%s:%s", sess.SessionID, idemKey)
+	}
 	ev, _, err := f.Events.Publish(events.Event{
 		Type:        "agent.handoff",
 		Severity:    sev,
@@ -171,17 +203,17 @@ func (f *Fleet) HandoffSession(_ context.Context, caller *registry.Device, targe
 		Actor:       sess.SessionID,
 		Subject:     sess.SessionID,
 		ChannelHint: channelID,
-		DedupeKey:   fmt.Sprintf("handoff:%s:%d", sess.SessionID, time.Now().UTC().UnixNano()),
+		DedupeKey:   dedupeKey,
 		Title:       fmt.Sprintf("Handoff from %s (%s)", label, status),
 		Summary:     agents.TruncateRunes(msg, 400),
 		Links:       links,
 		Entity:      entity,
-		Payload:     buildHandoffEventPayload(sess, status, msg, nextStep, channelID, topicID, req.BriefingID, watchID, note.ID, originTrusted),
+		Payload:     buildHandoffEventPayload(sess, req, status, msg, nextStep, channelID, topicID, watchID, note.ID, originTrusted),
 	})
 	if err != nil {
 		return HandoffResult{}, err
 	}
-	return HandoffResult{
+	out := HandoffResult{
 		OK:        true,
 		SessionID: sess.SessionID,
 		Device:    sess.Device,
@@ -191,7 +223,13 @@ func (f *Fleet) HandoffSession(_ context.Context, caller *registry.Device, targe
 		EventID:   ev.ID,
 		NoteID:    note.ID,
 		WatchID:   watchID,
-	}, nil
+	}
+	if idemKey := strings.TrimSpace(req.IdempotencyKey); idemKey != "" {
+		if raw, mErr := json.Marshal(out); mErr == nil {
+			_ = f.Agents.RecordRPCIdempotency(idemKey, "handoff", sess.SessionID, raw)
+		}
+	}
+	return out, nil
 }
 
 func (f *Fleet) followUpAssistant(ctx context.Context, caller *registry.Device, from, rawTarget, parsedChannel, text string) (FollowUpResult, error) {

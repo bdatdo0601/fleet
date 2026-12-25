@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -63,29 +62,10 @@ func (d *Daemon) gatewayCachePath() string {
 func (d *Daemon) detectInstalledHarnesses() []string {
 	home := d.effectiveHomeDir()
 	var found []string
-	hasBin := func(name string) bool {
-		if _, err := exec.LookPath(name); err == nil {
-			return true
+	for _, reg := range RegisteredHarnesses() {
+		if reg.DetectInstalled(home) {
+			found = append(found, reg.Spec().ID)
 		}
-		for _, dir := range []string{filepath.Join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"} {
-			if fi, err := os.Stat(filepath.Join(dir, name)); err == nil && !fi.IsDir() {
-				return true
-			}
-		}
-		return false
-	}
-	pathExists := func(p string) bool {
-		_, err := os.Stat(p)
-		return err == nil
-	}
-	if pathExists(filepath.Join(home, ".claude")) || pathExists(filepath.Join(home, ".claude.json")) || hasBin("claude") {
-		found = append(found, "claude")
-	}
-	if pathExists(filepath.Join(home, ".codex")) || hasBin("codex") {
-		found = append(found, "codex")
-	}
-	if pathExists(filepath.Join(home, ".gemini")) || hasBin("agy") {
-		found = append(found, "antigravity")
 	}
 	return found
 }
@@ -321,8 +301,11 @@ func (d *Daemon) materializeSkills(merged map[string]agents.SkillBundle) {
 	harnesses := d.detectInstalledHarnesses()
 	var harnessDirs []string
 	if !d.opts.DisableSkillSymlinks {
+		home := d.effectiveHomeDir()
 		for _, h := range harnesses {
-			if dir := paths.HarnessSkillDir(d.effectiveHomeDir(), h); dir != "" {
+			if reg, ok := LookupHarness(h); ok && reg.Spec().SkillDirRel != "" {
+				harnessDirs = append(harnessDirs, filepath.Join(home, reg.Spec().SkillDirRel))
+			} else if dir := paths.HarnessSkillDir(home, h); dir != "" {
 				harnessDirs = append(harnessDirs, dir)
 			}
 		}
@@ -421,6 +404,9 @@ func (d *Daemon) applyWelcome(w *agents.NodeWelcome) {
 	if w == nil {
 		return
 	}
+	if w.ConnEpoch > 0 {
+		d.setConnEpoch(w.ConnEpoch)
+	}
 	d.gatewayMu.Lock()
 	d.deviceProfile = cmp.Or(w.Profile, d.deviceProfile)
 	d.effectiveTags = slices.Clone(w.EffectiveTags)
@@ -444,6 +430,9 @@ func (d *Daemon) applyWelcome(w *agents.NodeWelcome) {
 	d.saveGatewayCacheLocked()
 	d.gatewayMu.Unlock()
 
+	for i := range w.PeerInbox {
+		d.enqueuePeerInbox(&w.PeerInbox[i])
+	}
 	if toMaterialize != nil {
 		d.materializeSkills(toMaterialize)
 	}
@@ -515,6 +504,13 @@ func (d *Daemon) enqueuePeerInbox(item *agents.PeerInboxItem) {
 		d.peerInbox = make(map[string][]agents.PeerInboxItem)
 	}
 	key := strings.TrimSpace(item.TargetSession)
+	if item.ID != "" {
+		for _, existing := range d.peerInbox[key] {
+			if existing.ID == item.ID {
+				return
+			}
+		}
+	}
 	d.peerInbox[key] = append(d.peerInbox[key], *item)
 	if len(d.peerInbox[key]) > 32 {
 		d.peerInbox[key] = d.peerInbox[key][len(d.peerInbox[key])-32:]

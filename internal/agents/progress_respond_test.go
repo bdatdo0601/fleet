@@ -182,8 +182,8 @@ func TestRemoteMetadataMigrationAndSanitizeRemoteURL(t *testing.T) {
 	if got := ProfileFor("antigravity", BackendRex).RemoteUI; got != "antigravity_remote_control" {
 		t.Fatalf("expected antigravity:rex remote_ui antigravity_remote_control, got %q", got)
 	}
-	if got := ProfileFor("antigravity", BackendTmux).RemoteUI; got != "antigravity_remote_control" {
-		t.Fatalf("expected antigravity:tmux remote_ui antigravity_remote_control, got %q", got)
+	if _, err := NormalizeBackend("tmux"); err == nil {
+		t.Fatal("expected tmux backend to be rejected in Session v3")
 	}
 	for _, bad := range []string{
 		"",

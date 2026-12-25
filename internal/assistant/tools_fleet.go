@@ -214,15 +214,11 @@ func (e *Engine) execFleetSpawnTool(ctx context.Context, args map[string]any, ra
 		Prompt:   strArg(args, "prompt"),
 		Model:    strArg(args, "model"),
 		Policy:   strArg(args, "policy"),
-		UseTmux:  boolArg(args, "use_tmux"),
 		Role:     strArg(args, "role"),
 	}
 	frozenRoleJSON, rErr := e.applySpawnRole(&req, tctx)
 	if rErr != nil {
 		return nil, rErr
-	}
-	if req.Backend == "" && req.UseTmux {
-		req.Backend = "tmux"
 	}
 	lh := e.deps.LighthouseWorkerStatus()
 	isLighthouse := lh.Device != "" && strings.EqualFold(req.Device, lh.Device)

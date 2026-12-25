@@ -932,7 +932,7 @@ func TestNodeWSPreHelloCapAndTimeout(t *testing.T) {
 	// 2. Sending hello on c1 frees its pre-hello slot immediately and keeps c1 alive past preHelloTimeout.
 	helloRaw, _ := json.Marshal(agents.NodeFrame{
 		Type:  "hello",
-		Hello: &agents.NodeHello{Device: "lighthouse", Version: "1.0"},
+		Hello: &agents.NodeHello{ProtocolVersion: agents.ProtocolVersionV3, Device: "lighthouse", Version: "1.0"},
 	})
 	if err := c1.WriteText(helloRaw); err != nil {
 		t.Fatalf("c1 write hello: %v", err)
@@ -1041,7 +1041,7 @@ func TestNodeWSFailClosedNonHelloPongRevokeAndShutdown(t *testing.T) {
 	defer func() { _ = c1.Close() }()
 	helloRaw, _ := json.Marshal(agents.NodeFrame{
 		Type:  "hello",
-		Hello: &agents.NodeHello{Device: "lighthouse"},
+		Hello: &agents.NodeHello{ProtocolVersion: agents.ProtocolVersionV3, Device: "lighthouse"},
 	})
 	if err := c1.WriteText(helloRaw); err != nil {
 		t.Fatal(err)
@@ -1065,7 +1065,7 @@ func TestNodeWSFailClosedNonHelloPongRevokeAndShutdown(t *testing.T) {
 	defer func() { _ = cRev.Close() }()
 	helloOffice, _ := json.Marshal(agents.NodeFrame{
 		Type:  "hello",
-		Hello: &agents.NodeHello{Device: "office"},
+		Hello: &agents.NodeHello{ProtocolVersion: agents.ProtocolVersionV3, Device: "office"},
 	})
 	if err := cRev.WriteText(helloOffice); err != nil {
 		t.Fatal(err)

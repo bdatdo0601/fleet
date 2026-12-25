@@ -27,6 +27,7 @@ const IDENTITY_KEYS = [
   'started_at',
   'full_raw_id',
   'remote_url',
+  'fallback_links',
   'rex_session',
   'rex_block',
   'pid',

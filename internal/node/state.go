@@ -17,8 +17,9 @@ import (
 const persistedStateVersion = 1
 
 type persistedNodeState struct {
-	Version  int                `json:"version"`
-	Sessions []persistedSession `json:"sessions"`
+	Version              int                `json:"version"`
+	Sessions             []persistedSession `json:"sessions"`
+	PendingCodexArchives []string           `json:"pending_codex_archives,omitempty"`
 }
 
 type persistedSession struct {
@@ -45,7 +46,6 @@ type persistedSession struct {
 	AgyCSRFToken    string             `json:"agy_csrf_token,omitempty"`
 	RexSession      string             `json:"rex_session,omitempty"`
 	RexBlock        string             `json:"rex_block,omitempty"`
-	TmuxPane        string             `json:"tmux_pane,omitempty"`
 	RemoteURL       string             `json:"remote_url,omitempty"`
 	GitRemoteURL    string             `json:"git_remote_url,omitempty"`
 	ActionSeq       uint64             `json:"action_seq,omitempty"`
@@ -148,13 +148,22 @@ func (d *Daemon) loadPersistedSessions() {
 			agyCSRFToken:    s.AgyCSRFToken,
 			rexSession:      s.RexSession,
 			rexBlock:        s.RexBlock,
-			tmuxPane:        s.TmuxPane,
 			remoteURL:       s.RemoteURL,
 			gitRemoteURL:    s.GitRemoteURL,
 			actionSeq:       s.ActionSeq,
 			lastDigest:      cloneTurnDigest(s.LastDigest),
 			turnCount:       s.TurnCount,
 			artifacts:       map[string]agents.ArtifactInfo{},
+		}
+	}
+	if len(st.PendingCodexArchives) > 0 {
+		if d.pendingCodexArchives == nil {
+			d.pendingCodexArchives = map[string]bool{}
+		}
+		for _, id := range st.PendingCodexArchives {
+			if clean := strings.TrimSpace(id); clean != "" {
+				d.pendingCodexArchives[clean] = true
+			}
 		}
 	}
 }
@@ -191,7 +200,6 @@ func (d *Daemon) snapshotPersistLocked() (uint64, []byte) {
 			AgyCSRFToken:    ts.agyCSRFToken,
 			RexSession:      ts.rexSession,
 			RexBlock:        ts.rexBlock,
-			TmuxPane:        ts.tmuxPane,
 			RemoteURL:       ts.remoteURL,
 			GitRemoteURL:    ts.gitRemoteURL,
 			ActionSeq:       ts.actionSeq,
@@ -202,9 +210,15 @@ func (d *Daemon) snapshotPersistLocked() (uint64, []byte) {
 	slices.SortFunc(list, func(a, b persistedSession) int {
 		return cmp.Compare(a.RawID, b.RawID)
 	})
+	var pendingArchives []string
+	for id := range d.pendingCodexArchives {
+		pendingArchives = append(pendingArchives, id)
+	}
+	slices.Sort(pendingArchives)
 	data, err := json.MarshalIndent(persistedNodeState{
-		Version:  persistedStateVersion,
-		Sessions: list,
+		Version:              persistedStateVersion,
+		Sessions:             list,
+		PendingCodexArchives: pendingArchives,
 	}, "", "  ")
 	if err != nil {
 		return 0, nil

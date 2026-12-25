@@ -147,41 +147,23 @@ func hookPIDAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-// IsNestedSessionChild reports whether a hook invocation belongs to a child CLI process spawned inside a live Rex or tmux Fleet session.
+// IsNestedSessionChild reports whether a hook invocation belongs to a child CLI process spawned inside a live Rex Fleet session.
 func IsNestedSessionChild(harness, rawID string, pid int) bool {
 	if rawID == "" || pid <= 0 {
 		return false
 	}
-	spec, err := GetSpec(harness)
-	if err != nil {
+	if _, err := GetSpec(harness); err != nil {
 		return false
 	}
 	target := cmp.Or(os.Getenv("FLEET_SESSION_TARGET"), os.Getenv("AGY_SESSION_TARGET"))
-	if target == "" {
-		if spec.Name == HarnessClaude && os.Getenv("TMUX_PANE") != "" {
-			target = "tmux"
-		} else {
-			return false
-		}
-	}
-	var st trackedState
-	var ok bool
-	switch target {
-	case "rex":
-		stateFile := cmp.Or(os.Getenv("FLEET_SESSION_STATE_FILE"), os.Getenv("AGY_SESSION_STATE_FILE"))
-		if stateFile == "" {
-			return false
-		}
-		st, ok = readTrackedStateFile(stateFile)
-	case "tmux":
-		pane := os.Getenv("TMUX_PANE")
-		if pane == "" {
-			return false
-		}
-		st, ok = parseTrackedState(tmuxShowPaneOption(pane, spec.PaneOption))
-	default:
+	if target != "rex" {
 		return false
 	}
+	stateFile := cmp.Or(os.Getenv("FLEET_SESSION_STATE_FILE"), os.Getenv("AGY_SESSION_STATE_FILE"))
+	if stateFile == "" {
+		return false
+	}
+	st, ok := readTrackedStateFile(stateFile)
 	if !ok || st.ID == "" || st.ID == rawID {
 		return false
 	}
@@ -192,7 +174,7 @@ func IsNestedSessionChild(harness, rawID string, pid int) bool {
 	return hookPIDAlive(rootPID)
 }
 
-// RecordHookStateWithPID updates tmux pane or Rex state tracking, preserving the root PID and ignoring nested child processes.
+// RecordHookStateWithPID updates Rex state tracking, preserving the root PID and ignoring nested child processes.
 func RecordHookStateWithPID(harness, rawID, cwd, transcript string, pid int) {
 	if rawID == "" || cwd == "" {
 		return
@@ -200,70 +182,32 @@ func RecordHookStateWithPID(harness, rawID, cwd, transcript string, pid int) {
 	if IsNestedSessionChild(harness, rawID, pid) {
 		return
 	}
-	spec, err := GetSpec(harness)
-	if err != nil {
+	if _, err := GetSpec(harness); err != nil {
 		return
 	}
 	target := cmp.Or(os.Getenv("FLEET_SESSION_TARGET"), os.Getenv("AGY_SESSION_TARGET"))
-	if target == "" {
-		// Claude's --settings hook only runs inside fleet-managed tmux panes.
-		if spec.Name == HarnessClaude && os.Getenv("TMUX_PANE") != "" {
-			target = "tmux"
-		} else {
-			return
-		}
+	if target != "rex" {
+		return
 	}
 	policy := cmp.Or(os.Getenv("FLEET_SESSION_POLICY"), string(PolicyAuto))
-
-	switch target {
-	case "tmux":
-		pane := os.Getenv("TMUX_PANE")
-		if pane == "" {
-			return
-		}
-		if expectedName := cmp.Or(os.Getenv("FLEET_SESSION_NAME"), os.Getenv("AGY_SESSION_NAME")); expectedName != "" {
-			sessName, err := tmuxDisplay(pane, "#{session_name}")
-			if err != nil || sessName != spec.Prefix+expectedName {
-				return
-			}
-		}
-		panePID, err := tmuxDisplay(pane, "#{pane_pid}")
-		if err != nil || panePID == "" {
-			return
-		}
-		st := trackedState{
-			ID:         rawID,
-			Directory:  cwd,
-			Transcript: transcript,
-			PID:        panePID,
-			Policy:     policy,
-		}
-		b, err := json.Marshal(st)
-		if err != nil {
-			return
-		}
-		_ = tmuxSetPaneOption(pane, spec.PaneOption, string(b))
-
-	case "rex":
-		stateFile := cmp.Or(os.Getenv("FLEET_SESSION_STATE_FILE"), os.Getenv("AGY_SESSION_STATE_FILE"))
-		if stateFile == "" {
-			return
-		}
-		pidStr := ""
-		if pid > 0 {
-			pidStr = strconv.Itoa(pid)
-		} else if existing, ok := readTrackedStateFile(stateFile); ok {
-			pidStr = existing.PID
-		}
-		_ = writeTrackedStateFile(stateFile, trackedState{
-			ID:         rawID,
-			Directory:  cwd,
-			Transcript: transcript,
-			PID:        pidStr,
-			Policy:     policy,
-			Started:    float64(time.Now().UnixNano()) / 1e9,
-		})
+	stateFile := cmp.Or(os.Getenv("FLEET_SESSION_STATE_FILE"), os.Getenv("AGY_SESSION_STATE_FILE"))
+	if stateFile == "" {
+		return
 	}
+	pidStr := ""
+	if pid > 0 {
+		pidStr = strconv.Itoa(pid)
+	} else if existing, ok := readTrackedStateFile(stateFile); ok {
+		pidStr = existing.PID
+	}
+	_ = writeTrackedStateFile(stateFile, trackedState{
+		ID:         rawID,
+		Directory:  cwd,
+		Transcript: transcript,
+		PID:        pidStr,
+		Policy:     policy,
+		Started:    float64(time.Now().UnixNano()) / 1e9,
+	})
 }
 
 // ExecWithPrompt reads a multiline prompt from promptFile, removes the file, and execs harnessBin with the prompt appended.

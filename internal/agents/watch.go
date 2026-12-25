@@ -387,15 +387,6 @@ func (h *Hub) findAssistantWatchLocked(tx *sql.Tx, row *sessionRow, nowISO strin
 	return &w, nil
 }
 
-func (h *Hub) broadcastTransitionLocked(ev StateTransition) {
-	for ch := range h.watchSubs {
-		select {
-		case ch <- ev:
-		default:
-		}
-	}
-}
-
 func splitPendingTarget(target, targetDevice, targetName string) (dev, name string) {
 	dev = strings.TrimSpace(targetDevice)
 	name = strings.TrimSpace(targetName)
@@ -747,15 +738,16 @@ func (h *Hub) WaitForSessionEvent(ctx context.Context, p WatchWaitParams) (Watch
 		}
 		targetDev = pinnedDev
 	}
-	ch := make(chan StateTransition, 16)
-	h.watchSubs[ch] = struct{}{}
+	sub := newWatchSubscriber()
+	h.watchSubs[sub] = struct{}{}
 	done := h.doneCh
 	h.mu.Unlock()
 
 	defer func() {
 		h.mu.Lock()
-		delete(h.watchSubs, ch)
+		delete(h.watchSubs, sub)
 		h.mu.Unlock()
+		sub.close()
 	}()
 
 	w := watchRow{TargetSession: targetSID, TargetDevice: targetDev, TargetName: targetName, Events: events}
@@ -763,12 +755,18 @@ func (h *Hub) WaitForSessionEvent(ctx context.Context, p WatchWaitParams) (Watch
 	defer timer.Stop()
 
 	for {
-		select {
-		case ev := <-ch:
+		for {
+			ev, ok := sub.pop()
+			if !ok {
+				break
+			}
 			if watchMatchesEvent(w, ev) {
 				evCopy := ev
 				return WatchWaitResult{Matched: true, Event: &evCopy}, nil
 			}
+		}
+		select {
+		case <-sub.notify:
 		case <-timer.C:
 			return WatchWaitResult{TimedOut: true}, nil
 		case <-done:

@@ -14,8 +14,6 @@ import (
 	"time"
 )
 
-var tmuxStartVerifyDelay = 150 * time.Millisecond
-
 // ErrDirectoryNotFound indicates that Start rejected the directory before launching a session.
 var ErrDirectoryNotFound = errors.New("directory does not exist")
 
@@ -41,7 +39,6 @@ type StartOpts struct {
 	Name       string
 	Directory  string
 	UseRex     bool
-	UseTmux    bool
 	Worktree   bool
 	NoWorktree bool
 	Attach     bool
@@ -135,9 +132,6 @@ func validateStartOpts(opts StartOpts) (Spec, string, error) {
 	if err := ValidateName(opts.Name); err != nil {
 		return Spec{}, "", err
 	}
-	if opts.UseRex && opts.UseTmux {
-		return Spec{}, "", errors.New("--rex and --tmux cannot be combined")
-	}
 	if opts.Worktree && opts.NoWorktree {
 		return Spec{}, "", errors.New("--worktree and --no-worktree cannot be combined")
 	}
@@ -159,25 +153,18 @@ func validateStartOpts(opts StartOpts) (Spec, string, error) {
 	return spec, directory, nil
 }
 
-func prepareStartBackend(spec Spec, opts StartOpts, pathEnv string) (harnessBin string, useRex bool, err error) {
+func prepareStartBackend(spec Spec, pathEnv string) (harnessBin string, err error) {
 	if isUpgradeLockActive(upgradeLockPath(spec.Name)) {
-		return "", false, errors.New("an upgrade is running; wait for it to finish before starting sessions")
+		return "", errors.New("an upgrade is running; wait for it to finish before starting sessions")
 	}
 	harnessBin, err = lookPathWithEnv(spec.Binary, pathEnv)
 	if err != nil {
-		return "", false, fmt.Errorf("%s is required. Install %s and sign in first", spec.Binary, spec.DisplayName)
+		return "", fmt.Errorf("%s is required. Install %s and sign in first", spec.Binary, spec.DisplayName)
 	}
-	hasRex := rexInstalled(pathEnv)
-	if opts.UseRex && !hasRex {
-		return "", false, errors.New("rex is required when --rex is specified")
+	if !rexInstalled(pathEnv) {
+		return "", ErrRexRequired
 	}
-	useRex = opts.UseRex || (!opts.UseTmux && (spec.Name != HarnessAgy || opts.Worktree) && hasRex)
-	if !useRex {
-		if _, err := lookPathWithEnv("tmux", pathEnv); err != nil {
-			return "", false, ErrTmuxRequired
-		}
-	}
-	return harnessBin, useRex, nil
+	return harnessBin, nil
 }
 
 func effectiveStartPolicy(opts StartOpts) Policy {
@@ -190,7 +177,7 @@ func effectiveStartPolicy(opts StartOpts) Policy {
 	return PolicyAuto
 }
 
-func prepareLaunchSetup(spec Spec, opts StartOpts, directory, harnessBin, self string, useRex bool) (string, Policy, error) {
+func prepareLaunchSetup(spec Spec, opts StartOpts, directory, self string) (string, Policy, error) {
 	if shouldUseWorktree(opts) {
 		var err error
 		directory, err = ensureSessionWorktree(directory, opts.Name, opts.Stderr)
@@ -198,14 +185,9 @@ func prepareLaunchSetup(spec Spec, opts StartOpts, directory, harnessBin, self s
 			return "", "", err
 		}
 	}
-	switch spec.Name {
-	case HarnessAgy:
+	if spec.Name == HarnessAgy {
 		if err := EnsureAgyHook(self, ""); err != nil {
 			return "", "", err
-		}
-	case HarnessCodex:
-		if !useRex {
-			ensureCodexRemoteControl(harnessBin, opts.Stderr)
 		}
 	}
 	pol := effectiveStartPolicy(opts)
@@ -217,7 +199,7 @@ func prepareLaunchSetup(spec Spec, opts StartOpts, directory, harnessBin, self s
 	return directory, pol, nil
 }
 
-// Start launches a new detached or attached session in the Antigravity app (agy default), Rex, or tmux.
+// Start launches a new detached or attached session in the Antigravity app (agy default) or Rex.
 func Start(opts StartOpts) (string, error) {
 	opts.Stdout = cmp.Or(opts.Stdout, io.Discard)
 	opts.Stderr = cmp.Or(opts.Stderr, io.Discard)
@@ -225,7 +207,7 @@ func Start(opts StartOpts) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if spec.Name == HarnessAgy && !opts.UseRex && !opts.UseTmux && !opts.Worktree {
+	if spec.Name == HarnessAgy && !opts.UseRex && !opts.Worktree {
 		if isUpgradeLockActive(upgradeLockPath(spec.Name)) {
 			return "", errors.New("an upgrade is running; wait for it to finish before starting sessions")
 		}
@@ -234,33 +216,24 @@ func Start(opts StartOpts) (string, error) {
 		}
 		return "app", nil
 	}
-	if spec.Name == HarnessAgy && !opts.UseRex && !opts.UseTmux && opts.Worktree {
-		_, _ = fmt.Fprintln(opts.Stderr, "fleet session agy: --worktree uses CLI backend (Rex/tmux) because Antigravity app sessions bind by project.")
+	if spec.Name == HarnessAgy && !opts.UseRex && opts.Worktree {
+		_, _ = fmt.Fprintln(opts.Stderr, "fleet session agy: --worktree uses Rex CLI backend because Antigravity app sessions bind by project.")
 	}
 
 	pathEnv := AugmentedPath(os.Getenv("PATH"), os.Getenv("HOME"))
-	harnessBin, useRex, err := prepareStartBackend(spec, opts, pathEnv)
-	if err != nil {
+	if _, err := prepareStartBackend(spec, pathEnv); err != nil {
 		return "", err
 	}
 	self := resolveSelfBin(opts.SelfBin)
-	directory, pol, err := prepareLaunchSetup(spec, opts, directory, harnessBin, self, useRex)
+	directory, pol, err := prepareLaunchSetup(spec, opts, directory, self)
 	if err != nil {
 		return "", err
 	}
 
-	if useRex {
-		if err := startRexSession(spec, opts, directory, self, pathEnv, pol); err != nil {
-			return "", err
-		}
-		return "rex", nil
-	}
-	session := spec.Prefix + opts.Name
-	target := "=" + session
-	if err := startTmuxSession(spec, opts, directory, harnessBin, self, pathEnv, session, target, pol); err != nil {
+	if err := startRexSession(spec, opts, directory, self, pathEnv, pol); err != nil {
 		return "", err
 	}
-	return "tmux", nil
+	return "rex", nil
 }
 
 func awaitRexSessionStart(spec Spec, opts StartOpts, directory string, pol Policy, sessionID, blockID string) error {
@@ -378,80 +351,7 @@ func startRexSession(spec Spec, opts StartOpts, directory, self, pathEnv string,
 	return nil
 }
 
-func startTmuxSession(spec Spec, opts StartOpts, directory, harnessBin, self, pathEnv, session, target string, pol Policy) error {
-	var promptFile string
-	if opts.Prompt != "" {
-		var err error
-		promptFile, err = writePromptTempFile(spec.Name, opts.Name, opts.Prompt)
-		if err != nil {
-			return err
-		}
-	}
-	// When using __exec-prompt, buildHarnessArgs gets empty prompt because __exec-prompt appends the prompt from promptFile.
-	baseArgs, err := buildHarnessArgs(spec, harnessLaunchOpts{
-		Name:       opts.Name,
-		Directory:  directory,
-		HarnessBin: harnessBin,
-		PathEnv:    pathEnv,
-		SelfBin:    self,
-		ResumeID:   opts.ResumeID,
-		Policy:     pol,
-	})
-	if err != nil {
-		if promptFile != "" {
-			_ = os.Remove(promptFile)
-		}
-		return err
-	}
-	baseArgs = appendModelArgs(spec.Name, baseArgs, opts.Model)
-
-	tmuxArgs := []string{"new-session", "-d", "-s", session, "-c", directory}
-	tmuxArgs = append(tmuxArgs, tmuxSessionEnvArgs(spec, opts.Name, pathEnv, pol)...)
-	if promptFile != "" {
-		tmuxArgs = append(tmuxArgs, self, "session", spec.Name, "__exec-prompt", harnessBin, promptFile, "--")
-		tmuxArgs = append(tmuxArgs, baseArgs...)
-	} else {
-		tmuxArgs = append(tmuxArgs, harnessBin)
-		tmuxArgs = append(tmuxArgs, baseArgs...)
-	}
-
-	if _, err := tmuxCmd(tmuxArgs...); err != nil {
-		if promptFile != "" {
-			_ = os.Remove(promptFile)
-		}
-		return err
-	}
-	registerTmuxCodexBinding(spec, opts.Name, target+":", directory, opts.ResumeID, pol)
-	time.Sleep(tmuxStartVerifyDelay)
-	if !tmuxHasSession(target) {
-		if spec.Name == HarnessCodex {
-			removeCodexBinding(opts.Name)
-		}
-		return fmt.Errorf("tmux session %s exited immediately after start", opts.Name)
-	}
-	_ = tmuxSetPaneOption(target+":", spec.ManagedOption, "1")
-	if opts.ResumeID != "" && (spec.Name == HarnessAgy || spec.Name == HarnessCodex) && tmuxShowPaneOption(target+":", spec.PaneOption) == "" {
-		if panePID, pErr := tmuxDisplay(target+":", "#{pane_pid}"); pErr == nil && panePID != "" {
-			if seedBytes, mErr := json.Marshal(trackedState{
-				ID:        opts.ResumeID,
-				Directory: directory,
-				PID:       panePID,
-				Policy:    string(pol),
-			}); mErr == nil {
-				_ = tmuxSetPaneOption(target+":", spec.PaneOption, string(seedBytes))
-			}
-		}
-	}
-	_, _ = fmt.Fprintf(opts.Stdout, "Started tmux session %s in %s\n", opts.Name, directory)
-	if opts.Attach {
-		return tmuxAttachExec(spec, target, pathEnv)
-	}
-	_, _ = fmt.Fprintf(opts.Stdout, "Attach: fleet session %s attach %s\n", spec.Name, opts.Name)
-	_, _ = fmt.Fprintf(opts.Stdout, "Attach once to complete any %s login, trust or Remote Control prompts.\n", spec.DisplayName)
-	return nil
-}
-
-// Attach connects to an existing tmux session, selects a Rex session, or opens the Antigravity app for an app session.
+// Attach selects a Rex session or opens the Antigravity app for an app session.
 func Attach(harness, name string, stderr io.Writer) error {
 	stderr = cmp.Or(stderr, io.Discard)
 	spec, err := GetSpec(harness)
@@ -461,16 +361,7 @@ func Attach(harness, name string, stderr io.Writer) error {
 	if err := ValidateName(name); err != nil {
 		return err
 	}
-	pathEnv := AugmentedPath(os.Getenv("PATH"), os.Getenv("HOME"))
-	hasTmux, err := checkTmuxForHarness(spec, pathEnv)
-	if err != nil {
-		return err
-	}
 	session := spec.Prefix + name
-	target := "=" + session
-	if hasTmux && tmuxHasSession(target) {
-		return tmuxAttachExec(spec, target, pathEnv)
-	}
 	if rexID := rexSessionID(spec, session); rexID != "" {
 		if !rexShow(spec, rexID, stderr) {
 			return fmt.Errorf("could not show '%s' in Rex; open it from the Rex session picker (Shift-Cmd-K)", name)
@@ -490,30 +381,14 @@ func Attach(harness, name string, stderr io.Writer) error {
 	return fmt.Errorf("no session named '%s'. Run fleet session %s list", name, spec.Name)
 }
 
-// List prints all active tmux, Rex, and (for agy) Antigravity app sessions for harness.
+// List prints all active Rex and (for agy) Antigravity app sessions for harness.
 func List(harness string, stdout io.Writer) error {
 	stdout = cmp.Or(stdout, io.Discard)
 	spec, err := GetSpec(harness)
 	if err != nil {
 		return err
 	}
-	pathEnv := AugmentedPath(os.Getenv("PATH"), os.Getenv("HOME"))
-	hasTmux, err := checkTmuxForHarness(spec, pathEnv)
-	if err != nil {
-		return err
-	}
 	found := false
-	if hasTmux {
-		for _, s := range tmuxListSessions() {
-			if !strings.HasPrefix(s, spec.Prefix) {
-				continue
-			}
-			if tmuxRunsHarness(spec, s) {
-				_, _ = fmt.Fprintf(stdout, "%s\n", strings.TrimPrefix(s, spec.Prefix))
-				found = true
-			}
-		}
-	}
 	for _, rs := range rexSessionsFor(spec) {
 		rexName := strings.TrimPrefix(rs.Label, spec.Prefix)
 		if _, ok := rexChildPID(spec, rexName); ok {
@@ -535,7 +410,7 @@ func List(harness string, stdout io.Writer) error {
 	return nil
 }
 
-// Kill terminates one tmux or Rex session, or archives an Antigravity app session by exact name.
+// Kill terminates one Rex session or archives an Antigravity app session by exact name.
 func Kill(harness, name string, stdout io.Writer) error {
 	stdout = cmp.Or(stdout, io.Discard)
 	spec, err := GetSpec(harness)
@@ -545,23 +420,7 @@ func Kill(harness, name string, stdout io.Writer) error {
 	if err := ValidateName(name); err != nil {
 		return err
 	}
-	pathEnv := AugmentedPath(os.Getenv("PATH"), os.Getenv("HOME"))
-	hasTmux, err := checkTmuxForHarness(spec, pathEnv)
-	if err != nil {
-		return err
-	}
 	session := spec.Prefix + name
-	target := "=" + session
-	if hasTmux && tmuxHasSession(target) {
-		if _, err := tmuxCmd("kill-session", "-t", target); err != nil {
-			return err
-		}
-		if spec.Name == HarnessCodex {
-			removeCodexBinding(name)
-		}
-		_, _ = fmt.Fprintf(stdout, "Killed %s\n", name)
-		return nil
-	}
 	if rexID := rexSessionID(spec, session); rexID != "" {
 		return killRexSession(spec, name, rexID, stdout)
 	}
@@ -582,27 +441,6 @@ func Kill(harness, name string, stdout io.Writer) error {
 		}
 	}
 	return fmt.Errorf("no session named '%s'. Run fleet session %s list", name, spec.Name)
-}
-
-func killAllTmuxSessions(spec Spec, stdout io.Writer) (found bool, deferredSession string) {
-	currentSession := ""
-	if pane := os.Getenv("TMUX_PANE"); pane != "" {
-		currentSession, _ = tmuxDisplay(pane, "#{session_name}")
-	}
-	for _, s := range tmuxListSessions() {
-		if !strings.HasPrefix(s, spec.Prefix) {
-			continue
-		}
-		found = true
-		if s == currentSession {
-			deferredSession = s
-			continue
-		}
-		if _, err := tmuxCmd("kill-session", "-t", "="+s); err == nil {
-			_, _ = fmt.Fprintf(stdout, "Killed %s\n", strings.TrimPrefix(s, spec.Prefix))
-		}
-	}
-	return found, deferredSession
 }
 
 func killAllRexSessions(spec Spec, stdout, stderr io.Writer) (found bool, deferredName, deferredID string) {
@@ -646,7 +484,7 @@ func killAllAgyAppSessions(spec Spec, stdout, stderr io.Writer) bool {
 	return true
 }
 
-// KillAll terminates all tmux and Rex sessions (and archives Antigravity app sessions) belonging to harness, deferring the caller's own session to last.
+// KillAll terminates all Rex sessions (and archives Antigravity app sessions) belonging to harness, deferring the caller's own session to last.
 func KillAll(harness string, stdout, stderr io.Writer) error {
 	stdout = cmp.Or(stdout, io.Discard)
 	stderr = cmp.Or(stderr, io.Discard)
@@ -654,26 +492,11 @@ func KillAll(harness string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	pathEnv := AugmentedPath(os.Getenv("PATH"), os.Getenv("HOME"))
-	hasTmux, err := checkTmuxForHarness(spec, pathEnv)
-	if err != nil {
-		return err
-	}
-	found := false
-	deferredSession := ""
-	if hasTmux {
-		found, deferredSession = killAllTmuxSessions(spec, stdout)
-	}
-	rexFound, deferredRexName, deferredRexID := killAllRexSessions(spec, stdout, stderr)
-	found = found || rexFound
+	found, deferredRexName, deferredRexID := killAllRexSessions(spec, stdout, stderr)
 	if spec.Name == HarnessAgy && killAllAgyAppSessions(spec, stdout, stderr) {
 		found = true
 	}
 
-	if deferredSession != "" {
-		_, _ = fmt.Fprintf(stdout, "Killing %s\n", strings.TrimPrefix(deferredSession, spec.Prefix))
-		_, _ = tmuxCmd("kill-session", "-t", "="+deferredSession)
-	}
 	if deferredRexID != "" {
 		_, _ = fmt.Fprintf(stdout, "Killing %s (rex)\n", deferredRexName)
 		markRexFleetKill(spec, deferredRexName)
