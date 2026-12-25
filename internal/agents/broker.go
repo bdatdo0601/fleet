@@ -229,6 +229,14 @@ func (b *NodeBroker) SendFrame(device string, frame NodeFrame) error {
 
 // BroadcastFrame writes an asynchronous server push frame to all currently connected nodes.
 func (b *NodeBroker) BroadcastFrame(frame NodeFrame) {
+	b.BroadcastFrameForDevice(func(string) NodeFrame { return frame })
+}
+
+// BroadcastFrameForDevice writes a per-device server push frame to each currently connected node.
+func (b *NodeBroker) BroadcastFrameForDevice(build func(device string) NodeFrame) {
+	if build == nil {
+		return
+	}
 	b.mu.Lock()
 	nodes := make([]*connectedNode, 0, len(b.nodes))
 	for _, n := range b.nodes {
@@ -236,7 +244,7 @@ func (b *NodeBroker) BroadcastFrame(frame NodeFrame) {
 	}
 	b.mu.Unlock()
 	for _, n := range nodes {
-		_ = n.writeFrame(frame)
+		_ = n.writeFrame(build(n.device))
 	}
 }
 

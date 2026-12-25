@@ -372,12 +372,23 @@ func EvaluateEventTrust(rules []EventTrustRule, ev events.Event, trustedDeviceFn
 	return defaultEventTrust(ev, evType, trustedDeviceFn)
 }
 
+func isAuthoritativeInternalEventSource(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "infra", "fleet", "core", "sync", "usage", "memory", "assistant", "assistant_sweep", "events", "lighthouse":
+		return true
+	}
+	return false
+}
+
 func defaultEventTrust(ev events.Event, evType string, trustedDeviceFn func(string) bool) (bool, string) {
 	switch {
 	case strings.HasPrefix(evType, "infra."),
 		strings.HasPrefix(evType, "usage."),
 		strings.HasPrefix(evType, "memory."):
-		return true, "default:internal"
+		if isAuthoritativeInternalEventSource(ev.Source) {
+			return true, "default:internal"
+		}
+		return false, "default:untrusted_internal_spoof"
 	case evType == "mcp.oauth":
 		src := strings.ToLower(strings.TrimSpace(ev.Source))
 		if src == "assistant" || src == "fleet" {

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -68,6 +69,57 @@ func ComputeDirHash(dir string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+var safeBundleVersionRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+
+func validateBundleVersion(v string) (string, error) {
+	trimmed := strings.TrimSpace(v)
+	if !safeBundleVersionRE.MatchString(trimmed) || strings.Contains(trimmed, "..") {
+		return "", newErr(400, "bad_version", fmt.Sprintf("invalid pack version %q", v))
+	}
+	return trimmed, nil
+}
+
+func resolveContainedPackFile(baseDir, rel string) (string, error) {
+	clean := filepath.Clean(filepath.FromSlash(strings.TrimSpace(rel)))
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
+		return "", newErr(400, "bad_path", "unsafe pack file path: "+rel)
+	}
+	baseReal, err := filepath.EvalSymlinks(baseDir)
+	if err != nil {
+		baseReal = filepath.Clean(baseDir)
+	}
+	full := filepath.Join(baseReal, clean)
+	realFull, rErr := filepath.EvalSymlinks(full)
+	if rErr != nil {
+		return "", rErr
+	}
+	if realFull != baseReal && !strings.HasPrefix(realFull, strings.TrimSuffix(baseReal, string(filepath.Separator))+string(filepath.Separator)) {
+		return "", newErr(403, "path_escape", "pack file escapes pack directory")
+	}
+	return realFull, nil
+}
+
+func stageBundleFiles(stageDir string, manifest BundleManifest, files map[string][]byte) ([]byte, error) {
+	mfBytes, _ := json.MarshalIndent(manifest, "", "  ")
+	if err := os.WriteFile(filepath.Join(stageDir, "pack.json"), mfBytes, 0o644); err != nil {
+		return nil, err
+	}
+	for rel, data := range files {
+		clean := filepath.Clean(filepath.FromSlash(rel))
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
+			return nil, newErr(400, "bad_path", "unsafe pack file path: "+rel)
+		}
+		dest := filepath.Join(stageDir, clean)
+		if mErr := os.MkdirAll(filepath.Dir(dest), 0o755); mErr != nil {
+			return nil, mErr
+		}
+		if wErr := os.WriteFile(dest, data, 0o644); wErr != nil {
+			return nil, wErr
+		}
+	}
+	return mfBytes, nil
+}
+
 // DeployBundlePack writes files, runs migrations transactionally, pins SHA-256, retains an immutable
 // version snapshot, and activates the pack in the catalog. Failed migrations leave the old version active.
 func (svc *Service) DeployBundlePack(slug string, manifest BundleManifest, files map[string][]byte) (Pack, error) {
@@ -81,6 +133,12 @@ func (svc *Service) DeployBundlePack(slug string, manifest BundleManifest, files
 	}
 	if manifest.Version == "" {
 		manifest.Version = fmt.Sprintf("v%d", time.Now().Unix())
+	} else {
+		cleanVer, vErr := validateBundleVersion(manifest.Version)
+		if vErr != nil {
+			return Pack{}, vErr
+		}
+		manifest.Version = cleanVer
 	}
 	packDir := filepath.Join(svc.packsDir, cleanSlug)
 	stageDir, err := os.MkdirTemp(svc.packsDir, ".stage-"+cleanSlug+"-*")
@@ -89,22 +147,9 @@ func (svc *Service) DeployBundlePack(slug string, manifest BundleManifest, files
 	}
 	defer func() { _ = os.RemoveAll(stageDir) }()
 
-	mfBytes, _ := json.MarshalIndent(manifest, "", "  ")
-	if err := os.WriteFile(filepath.Join(stageDir, "pack.json"), mfBytes, 0o644); err != nil {
+	mfBytes, err := stageBundleFiles(stageDir, manifest, files)
+	if err != nil {
 		return Pack{}, err
-	}
-	for rel, data := range files {
-		clean := filepath.Clean(filepath.FromSlash(rel))
-		if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
-			return Pack{}, newErr(400, "bad_path", "unsafe pack file path: "+rel)
-		}
-		dest := filepath.Join(stageDir, clean)
-		if mErr := os.MkdirAll(filepath.Dir(dest), 0o755); mErr != nil {
-			return Pack{}, mErr
-		}
-		if wErr := os.WriteFile(dest, data, 0o644); wErr != nil {
-			return Pack{}, wErr
-		}
 	}
 
 	// Apply SQLite migrations transactionally BEFORE activating the new version.
@@ -170,7 +215,11 @@ func (svc *Service) DeployBundlePack(slug string, manifest BundleManifest, files
 // RollbackBundlePack atomically switches a Bundle Pack back to a previously retained version.
 func (svc *Service) RollbackBundlePack(slug, version string) (Pack, error) {
 	cleanSlug := NormalizePackSlug(slug)
-	verDir := filepath.Join(svc.packsDir, cleanSlug, ".versions", strings.TrimSpace(version))
+	cleanVer, vErr := validateBundleVersion(version)
+	if vErr != nil {
+		return Pack{}, vErr
+	}
+	verDir := filepath.Join(svc.packsDir, cleanSlug, ".versions", cleanVer)
 	if fi, err := os.Stat(verDir); err != nil || !fi.IsDir() {
 		return Pack{}, newErr(404, "version_not_found", fmt.Sprintf("version %q not found for pack %q", version, cleanSlug))
 	}
@@ -259,13 +308,17 @@ func (svc *Service) invokeBundleTool(ctx context.Context, p Principal, pack Pack
 			entry = "tools/index.py"
 		}
 	}
-	codeBytes, err := os.ReadFile(filepath.Join(packDir, filepath.FromSlash(entry)))
+	entryPath, err := resolveContainedPackFile(packDir, entry)
+	if err != nil {
+		return nil, newErr(404, "entrypoint_missing", fmt.Sprintf("bundle entrypoint %q invalid or not found", entry))
+	}
+	codeBytes, err := os.ReadFile(entryPath)
 	if err != nil {
 		return nil, newErr(404, "entrypoint_missing", fmt.Sprintf("bundle entrypoint %q not found", entry))
 	}
 	var extraEnv []string
 	if pack.AccountRef != "" {
-		if _, prov, ok, _ := svc.lookupProviderForAccount(pack.AccountRef); ok {
+		if prov, ok, _ := svc.lookupProviderForAccount(pack.AccountRef); ok {
 			handle := svc.secretProxy.MintHandle(pack.Slug, pack.AccountRef, prov.AllowedHosts, prov.Placement)
 			extraEnv = append(extraEnv, "FLEET_SECRET_HANDLE="+handle)
 		}

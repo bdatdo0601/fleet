@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/auth"
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/core"
@@ -260,5 +261,114 @@ func TestRexRevokeHookAndVMUIProxyRestrictions(t *testing.T) {
 	_ = delResp.Body.Close()
 	if delResp.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405 for DELETE on vmui proxy, got %d", delResp.StatusCode)
+	}
+}
+
+func TestManagedDeviceBlockedFromMemoryV2AndPeerFiltering(t *testing.T) {
+	t.Parallel()
+	f, _, _ := setupTestServer(t)
+	managedDev := &registry.Device{Name: "work-mac", IP: "10.213.0.44", Grp: "managed", Kind: "node", Profile: "work"}
+	adminDev := &registry.Device{Name: "admin-mac", IP: "10.213.0.10", Grp: "admin", Kind: "node", Profile: "personal"}
+
+	_, _ = f.Memory.Upsert(memory.UpsertParams{Scope: "assistant", Key: "secret", Body: "private assistant"})
+	_, _ = f.Memory.Upsert(memory.UpsertParams{Scope: "device:admin-mac", Key: "secret", Body: "private admin"})
+	_, _ = f.Memory.Upsert(memory.UpsertParams{Scope: "device:work-mac", Key: "own", Body: "work note"})
+
+	f.IdentifyOverride = func(string) *registry.Device { return managedDev }
+	srv := httptest.NewServer(NewHandler(f, true))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPost, "/v1/memory", map[string]any{"scope": "assistant", "key": "poison", "kind": "project", "body": "bad"}},
+		{http.MethodPost, "/v1/memory", map[string]any{"scope": "device:admin-mac", "key": "poison", "kind": "project", "body": "bad"}},
+		{http.MethodPost, "/v1/memory/suppress", map[string]any{"scope": "assistant", "key": "secret"}},
+		{http.MethodPost, "/v1/memory/bulk", map[string]any{"items": []map[string]any{{"scope": "assistant", "key": "secret"}}, "action": "delete"}},
+		{http.MethodGet, "/v1/memory/evidence?scope=assistant&key=secret", nil},
+		{http.MethodPost, "/v1/memory/observations", map[string]any{"scope": "assistant", "body": "spoof"}},
+		{http.MethodGet, "/v1/memory/graph?scope=assistant", nil},
+		{http.MethodPost, "/v1/memory/reflect", map[string]any{}},
+		{http.MethodPost, "/v1/memory/reflect", map[string]any{"scope": "assistant"}},
+		{http.MethodPost, "/v1/memory/observe", map[string]any{}},
+		{http.MethodGet, "/v1/memory/jobs", nil},
+	} {
+		if err := client.Call(srv.URL, tc.method, tc.path, tc.body, 5*time.Second, nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+			t.Fatalf("expected 403 for managed %s %s, got %v", tc.method, tc.path, err)
+		}
+	}
+
+	// Graph endpoint must filter out assistant and foreign device nodes for managed callers.
+	var graphOut struct {
+		Nodes []memory.Item `json:"nodes"`
+	}
+	if err := client.Call(srv.URL, http.MethodGet, "/v1/memory/graph", nil, 5*time.Second, nil, &graphOut); err != nil {
+		t.Fatalf("GET /v1/memory/graph: %v", err)
+	}
+	for _, n := range graphOut.Nodes {
+		if n.Scope == "assistant" || n.Scope == "device:admin-mac" {
+			t.Fatalf("restricted node %q leaked in /v1/memory/graph", n.Scope)
+		}
+	}
+
+	// PeerSummaries filtering isolates managed nodes to their own device while admins see all peers.
+	peers := []agents.PeerSummary{
+		{SessionID: "s1", Device: "admin-mac", Name: "secret-work"},
+		{SessionID: "s2", Device: "work-mac", Name: "own-work"},
+	}
+	managedPeers := filterPeerSummariesForDevice(managedDev, peers)
+	if len(managedPeers) != 1 || managedPeers[0].Device != "work-mac" {
+		t.Fatalf("expected managed node to receive only own peers, got %+v", managedPeers)
+	}
+	if len(filterPeerSummariesForDevice(adminDev, peers)) != 2 {
+		t.Fatal("expected admin device to see all peers")
+	}
+}
+
+func TestSensitiveCLIAdminMutationsAndEdgeLoopbackGuards(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   bool
+	}{
+		{http.MethodPost, "/v1/settings/hardening", true},
+		{http.MethodPost, "/v1/tools/approvals/apr-1/decide", true},
+		{http.MethodPut, "/v1/tools/admin/policies", true},
+		{http.MethodDelete, "/v1/tools/admin/grants/g1", true},
+		{http.MethodPost, "/v1/tools/admin/packs", true},
+		{http.MethodPost, "/v1/tools/admin/simulate", false},
+		{http.MethodGet, "/v1/tools/admin/policies", false},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		if got := isSensitiveCLIAdminMutation(req); got != tc.want {
+			t.Errorf("isSensitiveCLIAdminMutation(%s %s) = %v, want %v", tc.method, tc.path, got, tc.want)
+		}
+	}
+
+	f, _, _ := setupTestServer(t)
+	f.AdminToken = "super-admin-token"
+	f.EdgeToken = "super-edge-token"
+	if err := f.SetLoopbackEdgeTokenOnly(true); err != nil {
+		t.Fatalf("SetLoopbackEdgeTokenOnly: %v", err)
+	}
+	lh, err := f.Registry.Lighthouse()
+	if err != nil || lh == nil {
+		t.Fatalf("Lighthouse: %v", err)
+	}
+	// Proxied loopback request (X-Forwarded-Proto: https) must NOT bypass admin token on /v1/dns/records, /v1/edge/events, or /v1/sync.
+	for _, p := range []string{"/v1/dns/records", "/v1/edge/events", "/v1/sync"} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		req.Header.Set("X-Forwarded-Proto", "https")
+		if st, _, ok := checkAdminRouteToken(req, f, lh, "127.0.0.1", false, true); ok || st != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for proxied loopback %s without admin token, got ok=%v st=%d", p, ok, st)
+		}
+	}
+	// Direct internal fleet-edge call (without X-Forwarded-Proto) still passes /v1/dns/records.
+	directReq := httptest.NewRequest(http.MethodGet, "/v1/dns/records", nil)
+	if _, _, ok := checkAdminRouteToken(directReq, f, lh, "127.0.0.1", false, true); !ok {
+		t.Fatal("expected direct internal fleet-edge GET /v1/dns/records to succeed")
 	}
 }

@@ -306,12 +306,20 @@ func isAdminGroupName(group string) bool {
 }
 
 func allowEdgeMeshPeer(ctx context.Context, addr netip.Addr, isPlugin bool, route pluginRoute, explicitProvider, fallbackProvider RecordProvider, tracker *edgeConnTracker) (DNSSnapshot, bool) {
-	if addr.IsLoopback() {
-		return DNSSnapshot{}, true
-	}
 	provider := explicitProvider
-	if provider == nil && isPlugin && route.adminOnly {
+	if provider == nil && (addr.IsLoopback() || (isPlugin && route.adminOnly)) {
 		provider = fallbackProvider
+	}
+	if addr.IsLoopback() {
+		if provider != nil {
+			if snap, err := provider(ctx); err == nil {
+				if tracker != nil {
+					tracker.ApplySnapshot(snap)
+				}
+				return snap, true
+			}
+		}
+		return DNSSnapshot{}, true
 	}
 	if provider == nil {
 		return DNSSnapshot{}, !isPlugin || !route.adminOnly

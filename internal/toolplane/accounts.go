@@ -245,6 +245,32 @@ func (svc *Service) CheckAccountHealth(ctx context.Context, accountID string) (A
 		acc.LastError = ""
 		return svc.store.SaveAccount(acc)
 	}
+	if svc.secretProxy != nil {
+		authRes, fErr := svc.secretProxy.FetchWithAccount(ctx, accountID, http.MethodGet, prov.HealthURL, nil, "")
+		if fErr != nil {
+			acc.Status = "error"
+			acc.LastError = scrubSecret(fErr.Error(), secret)
+			_, _ = svc.store.SaveAccount(acc)
+			return acc, newErr(502, "health_probe_failed", acc.LastError)
+		}
+		if authRes.Status < 200 || authRes.Status >= 300 {
+			acc.Status = "error"
+			acc.LastError = fmt.Sprintf("authenticated probe returned HTTP %d", authRes.Status)
+			_, _ = svc.store.SaveAccount(acc)
+			return acc, newErr(502, "health_probe_failed", acc.LastError)
+		}
+		if unauthRes, uErr := svc.secretProxy.FetchWithAccount(ctx, "", http.MethodGet, prov.HealthURL, nil, ""); uErr == nil {
+			if unauthRes.Status >= 200 && unauthRes.Status < 300 {
+				acc.Status = "error"
+				acc.LastError = fmt.Sprintf("unauthenticated probe unexpectedly returned HTTP %d", unauthRes.Status)
+				_, _ = svc.store.SaveAccount(acc)
+				return acc, newErr(502, "health_probe_weak", acc.LastError)
+			}
+		}
+		acc.Status = "healthy"
+		acc.LastError = ""
+		return svc.store.SaveAccount(acc)
+	}
 	cli := svc.httpClient
 	if cli == nil {
 		cli = &http.Client{Timeout: 10 * time.Second}

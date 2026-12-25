@@ -218,6 +218,11 @@ func (f *Fleet) resolveSpawnDevices(caller *registry.Device, req SpawnAgentReque
 	}
 	devs := dedupDevices(req)
 	if len(devs) > 0 {
+		for _, d := range devs {
+			if !IsAdmin(caller) && d != caller.Name {
+				return nil, newFleetErr(fmt.Sprintf("%s cannot spawn agents on %s", caller.Name, d), http.StatusForbidden)
+			}
+		}
 		activeDevs, err := f.ActiveDeviceNames()
 		if err != nil {
 			return nil, err
@@ -229,9 +234,6 @@ func (f *Fleet) resolveSpawnDevices(caller *registry.Device, req SpawnAgentReque
 					hint = fmt.Sprintf(" — did you mean %q?", cand)
 				}
 				return nil, newFleetErr(fmt.Sprintf("unknown or revoked device %q%s (active devices: %s)", d, hint, formatActiveDeviceList(activeDevs)), http.StatusBadRequest)
-			}
-			if !IsAdmin(caller) && d != caller.Name {
-				return nil, newFleetErr(fmt.Sprintf("%s cannot spawn agents on %s", caller.Name, d), http.StatusForbidden)
 			}
 		}
 		return devs, nil

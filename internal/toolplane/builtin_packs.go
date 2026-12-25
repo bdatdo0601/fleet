@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/bdatdo0601/fleet/internal/events"
@@ -165,18 +166,68 @@ func (svc *Service) invokeVaultTool(id string, args map[string]any) (any, error)
 	}
 }
 
+func isAdminPrincipal(p Principal) bool {
+	if p.Kind == PrincipalAdmin || p.Kind == PrincipalAssistant {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Group)) {
+	case "admin", "workstation", "mobile-admin", "lighthouse":
+		return true
+	}
+	return false
+}
+
+func isForbiddenManagedMemoryScope(p Principal, rawScope string) bool {
+	if isAdminPrincipal(p) {
+		return false
+	}
+	norm, err := memory.NormalizeScope(strings.TrimSpace(rawScope))
+	if err != nil {
+		return false
+	}
+	if norm == "assistant" || strings.HasPrefix(norm, "channel:") {
+		return true
+	}
+	if dev, ok := strings.CutPrefix(norm, "device:"); ok {
+		return strings.TrimSpace(p.Device) == "" || !strings.EqualFold(dev, strings.TrimSpace(p.Device))
+	}
+	return false
+}
+
 func (svc *Service) invokeMemoryTool(p Principal, id string, args map[string]any) (any, error) {
 	switch id {
 	case "memory.search":
-		return svc.memory.Search(memory.SearchFilter{
+		reqScope := strFrom(args, "scope")
+		if reqScope != "" && isForbiddenManagedMemoryScope(p, reqScope) {
+			return nil, newErr(403, "forbidden_scope", "managed devices cannot access restricted memory scope")
+		}
+		items, err := svc.memory.Search(memory.SearchFilter{
 			Query:            strFrom(args, "query"),
-			Scope:            strFrom(args, "scope"),
+			Scope:            reqScope,
 			IncludeGraphHops: true,
 			Limit:            intFrom(args, "limit", 20),
 		})
+		if err != nil || isAdminPrincipal(p) {
+			return items, err
+		}
+		filtered := make([]memory.Item, 0, len(items))
+		for _, it := range items {
+			if !isForbiddenManagedMemoryScope(p, it.Scope) {
+				filtered = append(filtered, it)
+			}
+		}
+		return filtered, nil
 	case "memory.get":
-		return svc.memory.Get(strFrom(args, "scope"), strFrom(args, "key"), false)
+		scope := strFrom(args, "scope")
+		if isForbiddenManagedMemoryScope(p, scope) {
+			return nil, newErr(403, "forbidden_scope", "managed devices cannot access restricted memory scope")
+		}
+		return svc.memory.Get(scope, strFrom(args, "key"), false)
 	case "memory.set":
+		scope := strFrom(args, "scope")
+		if isForbiddenManagedMemoryScope(p, scope) {
+			return nil, newErr(403, "forbidden_scope", "managed devices cannot write to restricted memory scope")
+		}
 		var pinned *bool
 		if raw, ok := args["pinned"].(bool); ok {
 			pinned = &raw
@@ -185,7 +236,7 @@ func (svc *Service) invokeMemoryTool(p Principal, id string, args map[string]any
 			pinned = &v
 		}
 		return svc.memory.Upsert(memory.UpsertParams{
-			Scope:     strFrom(args, "scope"),
+			Scope:     scope,
 			Key:       strFrom(args, "key"),
 			Summary:   strFrom(args, "summary"),
 			Body:      strFrom(args, "content"),
@@ -196,7 +247,11 @@ func (svc *Service) invokeMemoryTool(p Principal, id string, args map[string]any
 			SessionID: p.SessionID,
 		})
 	case "memory.delete":
-		err := svc.memory.Delete(strFrom(args, "scope"), strFrom(args, "key"), false, p.Device, string(p.Kind), p.SessionID, "toolplane delete")
+		scope := strFrom(args, "scope")
+		if isForbiddenManagedMemoryScope(p, scope) {
+			return nil, newErr(403, "forbidden_scope", "managed devices cannot delete from restricted memory scope")
+		}
+		err := svc.memory.Delete(scope, strFrom(args, "key"), false, p.Device, string(p.Kind), p.SessionID, "toolplane delete")
 		return map[string]any{"ok": err == nil}, err
 	default:
 		return nil, newErr(404, "unknown_tool", "unknown built-in tool "+id)
@@ -206,13 +261,30 @@ func (svc *Service) invokeMemoryTool(p Principal, id string, args map[string]any
 func (svc *Service) invokeEventsTool(p Principal, id string, args map[string]any) (any, error) {
 	switch id {
 	case "events.list":
-		evs, err := svc.events.List(events.Filter{TypePrefix: strFrom(args, "type"), Limit: intFrom(args, "limit", 25)})
+		filter := events.Filter{TypePrefix: strFrom(args, "type"), Limit: intFrom(args, "limit", 25)}
+		if !isAdminPrincipal(p) {
+			filter.Source = "device:" + strings.TrimSpace(p.Device)
+		}
+		evs, err := svc.events.List(filter)
 		return map[string]any{"events": evs}, err
 	case "events.emit":
+		evType := strings.TrimSpace(strFrom(args, "type"))
+		sev := events.NormalizeSeverity(strFrom(args, "severity"))
+		src := "toolplane:" + string(p.Kind)
+		if !isAdminPrincipal(p) {
+			if !strings.HasPrefix(strings.ToLower(evType), "external.") {
+				return nil, newErr(403, "forbidden_event_type", "managed devices may only publish external.* events")
+			}
+			if sev == "critical" {
+				return nil, newErr(403, "forbidden_event_severity", "managed devices cannot publish critical events")
+			}
+			evType = strings.ToLower(evType)
+			src = "device:" + strings.TrimSpace(p.Device)
+		}
 		ev, dedup, err := svc.events.Publish(events.Event{
-			Type:     strFrom(args, "type"),
-			Severity: strFrom(args, "severity"),
-			Source:   "toolplane:" + string(p.Kind),
+			Type:     evType,
+			Severity: sev,
+			Source:   src,
 			Title:    strFrom(args, "title"),
 			Summary:  strFrom(args, "summary"),
 		})
@@ -271,16 +343,7 @@ func (svc *Service) invokePolicyTool(ctx context.Context, p Principal, tool Tool
 	case "grant.list":
 		return svc.store.ListGrants()
 	case "grant.upsert":
-		b, _ := json.Marshal(args)
-		var g SessionGrant
-		if err := json.Unmarshal(b, &g); err != nil {
-			return nil, err
-		}
-		saved, err := svc.store.UpsertGrant(g)
-		if err == nil {
-			_ = svc.ReloadCatalog(ctx)
-		}
-		return saved, err
+		return svc.invokeGrantUpsert(ctx, p, tool, args)
 	case "grant.revoke":
 		g, ok, err := svc.store.GetGrant(strFrom(args, "id"))
 		if err != nil || !ok {
@@ -299,22 +362,102 @@ func (svc *Service) invokePolicyTool(ctx context.Context, p Principal, tool Tool
 	}
 }
 
+func isGrantRelaxation(existing *SessionGrant, next SessionGrant) bool {
+	if next.AllowCodeExec {
+		if existing == nil || !existing.AllowCodeExec {
+			return true
+		}
+	}
+	if existing == nil {
+		return false
+	}
+	if existing.Revoked && !next.Revoked {
+		return true
+	}
+	// Narrowing requires preserving or restricting packs, effects, tools_allow, and keeping all existing tools_deny.
+	if len(existing.Packs) > 0 && (len(next.Packs) == 0 || slices.ContainsFunc(next.Packs, func(p string) bool { return !slices.Contains(existing.Packs, p) })) {
+		return true
+	}
+	if len(existing.Effects) > 0 && !slices.Contains(existing.Effects, "mutation") && (len(next.Effects) == 0 || slices.Contains(next.Effects, "mutation")) {
+		return true
+	}
+	if len(existing.ToolsAllow) > 0 && (len(next.ToolsAllow) == 0 || slices.ContainsFunc(next.ToolsAllow, func(t string) bool { return !slices.Contains(existing.ToolsAllow, t) })) {
+		return true
+	}
+	for _, denied := range existing.ToolsDeny {
+		if !slices.Contains(next.ToolsDeny, denied) {
+			return true
+		}
+	}
+	return false
+}
+
+func (svc *Service) invokeGrantUpsert(ctx context.Context, p Principal, tool ToolDef, args map[string]any) (any, error) {
+	b, _ := json.Marshal(args)
+	var g SessionGrant
+	if err := json.Unmarshal(b, &g); err != nil {
+		return nil, err
+	}
+	if p.Kind == PrincipalAssistant && !isHumanApproved(ctx) {
+		var existingPtr *SessionGrant
+		if cur, ok, gErr := svc.store.GetGrant(g.ID); gErr == nil && ok {
+			existingPtr = &cur
+		}
+		if isGrantRelaxation(existingPtr, g) {
+			argsBytes, _ := json.Marshal(args)
+			apr, err := svc.approvals.Create(Approval{
+				PrincipalKind: p.Kind,
+				PrincipalID:   p.ID,
+				ChannelID:     p.Channel,
+				TopicID:       p.TopicID,
+				RunID:         p.RunID,
+				ToolID:        tool.ID,
+				Pack:          tool.Pack,
+				ArgsJSON:      string(argsBytes),
+				Summary:       fmt.Sprintf("Relax SessionGrant %q", g.ID),
+				Reason:        "grant relaxation requires Web/Passkey approval",
+				WebOnly:       true,
+			})
+			if err != nil {
+				return nil, err
+			}
+			return nil, &ApprovalRequiredError{Approval: apr}
+		}
+	}
+	saved, err := svc.store.UpsertGrant(g)
+	if err == nil {
+		_ = svc.ReloadCatalog(ctx)
+	}
+	return saved, err
+}
+
 func (svc *Service) invokePolicyUpsert(ctx context.Context, p Principal, tool ToolDef, args map[string]any) (any, error) {
 	rawCedar := strFrom(args, "cedar")
 	if err := ValidateCedar(rawCedar); err != nil {
 		return nil, err
 	}
 	id := strFrom(args, "id")
-	oldCedar := ""
+	en := true
+	if b, ok := args["enabled"].(bool); ok {
+		en = b
+	}
+	var existingRule *PolicyRule
 	if existing, lErr := svc.store.ListPolicies(); lErr == nil {
 		for _, r := range existing {
 			if r.ID == id {
-				oldCedar = r.Cedar
+				cp := r
+				existingRule = &cp
 				break
 			}
 		}
 	}
-	if p.Kind == PrincipalAssistant && IsRelaxation(oldCedar, rawCedar) {
+	oldCedar := ""
+	if existingRule != nil {
+		oldCedar = existingRule.Cedar
+	}
+	disablingRule := existingRule != nil && existingRule.Enabled && !en
+	needsApproval := IsRelaxation(oldCedar, rawCedar) || disablingRule
+	if p.Kind == PrincipalAssistant && !isHumanApproved(ctx) && needsApproval {
 		argsBytes, _ := json.Marshal(args)
 		apr, err := svc.approvals.Create(Approval{
 			PrincipalKind: p.Kind,
@@ -328,16 +471,12 @@ func (svc *Service) invokePolicyUpsert(ctx context.Context, p Principal, tool To
 			Summary:       fmt.Sprintf("Relax Cedar policy %q", id),
 			Reason:        "policy relaxation requires Web/Passkey approval",
 			WebOnly:       true,
-			Metadata:      map[string]any{"old_cedar": oldCedar, "new_cedar": rawCedar},
+			Metadata:      map[string]any{"old_cedar": oldCedar, "new_cedar": rawCedar, "enabled": en},
 		})
 		if err != nil {
 			return nil, err
 		}
 		return nil, &ApprovalRequiredError{Approval: apr}
-	}
-	en := true
-	if b, ok := args["enabled"].(bool); ok {
-		en = b
 	}
 	rule, err := svc.store.UpsertPolicy(PolicyRule{
 		ID:          id,
@@ -356,10 +495,10 @@ func (svc *Service) invokePolicyUpsert(ctx context.Context, p Principal, tool To
 
 func (svc *Service) invokePolicyRemove(ctx context.Context, p Principal, tool ToolDef, args map[string]any) (any, error) {
 	id := strFrom(args, "id")
-	if p.Kind == PrincipalAssistant {
+	if p.Kind == PrincipalAssistant && !isHumanApproved(ctx) {
 		if existing, lErr := svc.store.ListPolicies(); lErr == nil {
 			for _, r := range existing {
-				if r.ID == id && strings.Contains(strings.ToLower(r.Cedar), "forbid") {
+				if r.ID == id {
 					argsBytes, _ := json.Marshal(args)
 					apr, err := svc.approvals.Create(Approval{
 						PrincipalKind: p.Kind,
@@ -370,8 +509,8 @@ func (svc *Service) invokePolicyRemove(ctx context.Context, p Principal, tool To
 						ToolID:        tool.ID,
 						Pack:          tool.Pack,
 						ArgsJSON:      string(argsBytes),
-						Summary:       fmt.Sprintf("Remove forbid Cedar policy %q", id),
-						Reason:        "removing a forbid policy requires Web/Passkey approval",
+						Summary:       fmt.Sprintf("Remove Cedar policy %q", id),
+						Reason:        "removing a Cedar policy requires Web/Passkey approval",
 						WebOnly:       true,
 						Metadata:      map[string]any{"old_cedar": r.Cedar},
 					})

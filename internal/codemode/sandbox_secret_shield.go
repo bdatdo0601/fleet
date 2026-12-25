@@ -33,6 +33,53 @@ func secretSubdirs() []string {
 	return []string{"pki", "tls", "plugins", "toolplane"}
 }
 
+func sensitiveHomeSubdirs() []string {
+	return []string{
+		".ssh",
+		".gnupg",
+		".aws",
+		".kube",
+		".docker",
+		".fleet",
+		".fleet-assistant",
+		filepath.Join(".config", "gh"),
+		filepath.Join(".config", "gcloud"),
+		filepath.Join(".config", "op"),
+	}
+}
+
+func sensitiveHomeFiles() []string {
+	return []string{
+		".netrc",
+		".git-credentials",
+		".npmrc",
+		".pypirc",
+	}
+}
+
+func candidateHomeDirs(stateRoot string) []string {
+	var raw []string
+	if h := strings.TrimSpace(paths.HomeForUser("")); h != "" && h != "/" {
+		raw = append(raw, h)
+	}
+	if h, err := os.UserHomeDir(); err == nil && strings.TrimSpace(h) != "" && h != "/" {
+		raw = append(raw, h)
+	}
+	if sr := strings.TrimSpace(stateRoot); sr != "" {
+		base := filepath.Base(filepath.Clean(sr))
+		if strings.HasPrefix(base, ".fleet") {
+			if parent := filepath.Dir(filepath.Clean(sr)); parent != "" && parent != "/" && parent != "." {
+				raw = append(raw, parent)
+			}
+		}
+	}
+	var out []string
+	for _, h := range raw {
+		out = appendResolvedPathVariants(out, h)
+	}
+	return out
+}
+
 func isPathEqualOrUnder(p, base string) bool {
 	if p == base {
 		return true
@@ -74,14 +121,15 @@ func appendSecretShield(b *strings.Builder, opts LocalExecOpts) {
 		deniedLiterals = appendResolvedPathVariants(deniedLiterals, filepath.Join(dir, "assistant.sock"))
 		deniedLiterals = appendResolvedPathVariants(deniedLiterals, filepath.Join(dir, "toolplane.sock"))
 	}
-	for _, home := range []string{paths.HomeForUser(""), func() string { h, _ := os.UserHomeDir(); return h }()} {
-		if h := strings.TrimSpace(home); h != "" && h != "/" {
-			deniedSubpaths = appendResolvedPathVariants(deniedSubpaths, filepath.Join(h, ".ssh"))
-			deniedSubpaths = appendResolvedPathVariants(deniedSubpaths, filepath.Join(h, ".gnupg"))
-			homeFleet := filepath.Join(h, ".fleet")
-			if !isWorkDirInside(opts.WorkDir, homeFleet) {
-				deniedSubpaths = appendResolvedPathVariants(deniedSubpaths, homeFleet)
+	for _, h := range candidateHomeDirs(opts.StateRoot) {
+		for _, sub := range sensitiveHomeSubdirs() {
+			p := filepath.Join(h, sub)
+			if !isWorkDirInside(opts.WorkDir, p) {
+				deniedSubpaths = appendResolvedPathVariants(deniedSubpaths, p)
 			}
+		}
+		for _, name := range sensitiveHomeFiles() {
+			deniedLiterals = appendResolvedPathVariants(deniedLiterals, filepath.Join(h, name))
 		}
 	}
 	b.WriteString("(deny file-read* file-write* (with no-report)\n")
@@ -92,7 +140,9 @@ func appendSecretShield(b *strings.Builder, opts LocalExecOpts) {
 		fmt.Fprintf(b, "  (subpath %s)\n", sbQuote(d))
 	}
 	b.WriteString("  (regex #\"/(assistant|fleet-rpc|toolplane|sandbox)\\.sock$\")\n")
-	b.WriteString("  (regex #\"/\\.(ssh|gnupg)(/|$)\")\n")
+	b.WriteString("  (regex #\"/\\.(ssh|gnupg|aws|kube|docker)(/|$)\")\n")
+	b.WriteString("  (regex #\"/\\.config/(gh|gcloud|op)(/|$)\")\n")
+	b.WriteString("  (regex #\"/\\.(netrc|git-credentials|npmrc|pypirc)$\")\n")
 	b.WriteString("  (regex #\"/\\.fleet(-assistant)?/(op-service-account\\.token|admin\\.token|edge\\.token|assistant-approval\\.key|assistant-rpc\\.token|rpc\\.token|slacker\\.json|ca\\.key|identity\\.key|edge-session\\.key|ssh-user-ca(\\.pub)?|auth\\.json|proxy\\.json|assistant-policy\\.json|agents\\.json|(fleet|assistant|slacker|agents|memory|events|toolplane)\\.db(-wal|-shm|-journal)?|assistant\\.json|sandbox\\.sock|(pki|tls|plugins|toolplane)(/.*)?)$\")\n")
 	b.WriteString(")\n")
 }

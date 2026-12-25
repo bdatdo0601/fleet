@@ -72,19 +72,23 @@ func TestCedarPolicyMatrixAndSessionGrants(t *testing.T) {
 func TestSecretProxyHandleAndRedirectScrubbing(t *testing.T) {
 	const realSecret = "sk_super_secret_token_123456"
 	var sawAuthSecondHost string
+	var sawCustomSecondHost string
 	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sawAuthSecondHost = r.Header.Get("Authorization")
+		sawCustomSecondHost = r.Header.Get("X-Custom-Secret")
 		_, _ = w.Write([]byte("echo:" + realSecret))
 	}))
 	defer srv2.Close()
 
 	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+realSecret {
+		if r.Header.Get("Authorization") != "Bearer "+realSecret && r.Header.Get("X-Custom-Secret") != realSecret {
 			http.Error(w, "missing secret", http.StatusUnauthorized)
 			return
 		}
 		if r.URL.Path == "/redirect" {
-			http.Redirect(w, r, srv2.URL+"/dest", http.StatusFound)
+			// Redirect from 127.0.0.1 to localhost (cross-host) to verify all secret headers are stripped.
+			dest := strings.Replace(srv2.URL, "127.0.0.1", "localhost", 1) + "/dest"
+			http.Redirect(w, r, dest, http.StatusFound)
 			return
 		}
 		_, _ = w.Write([]byte("ok:" + realSecret))
@@ -108,15 +112,41 @@ func TestSecretProxyHandleAndRedirectScrubbing(t *testing.T) {
 	if strings.Contains(resp.Body, realSecret) || !strings.Contains(resp.Body, "[redacted]") {
 		t.Fatalf("expected secret scrubbed from body, got %q", resp.Body)
 	}
-	// Wrong pack must fail.
-	if _, err := sp.HandleFetch(context.Background(), codemode.FetchRequest{
-		URL:     srv1.URL + "/ok",
-		Pack:    "other-pack",
-		Headers: map[string]string{"Authorization": "Bearer " + handle},
-	}); err == nil {
-		t.Fatal("expected handle rejected for wrong pack")
+	// Cross-host redirect must strip Authorization AND custom injected secret headers.
+	redirResp, err := sp.HandleFetch(context.Background(), codemode.FetchRequest{
+		URL:  srv1.URL + "/redirect",
+		Pack: "demo-pack",
+		Headers: map[string]string{
+			"Authorization":   "Bearer " + handle,
+			"X-Custom-Secret": handle,
+		},
+	})
+	if err != nil {
+		t.Fatalf("HandleFetch redirect failed: %v", err)
 	}
-	_ = sawAuthSecondHost
+	if sawAuthSecondHost != "" || sawCustomSecondHost != "" {
+		t.Fatalf("credentials leaked across host redirect: auth=%q custom=%q", sawAuthSecondHost, sawCustomSecondHost)
+	}
+	if strings.Contains(redirResp.Body, realSecret) {
+		t.Fatalf("expected secret scrubbed on redirect body, got %q", redirResp.Body)
+	}
+	// Wrong pack or omitted pack must fail.
+	for _, badPack := range []string{"other-pack", ""} {
+		if _, err := sp.HandleFetch(context.Background(), codemode.FetchRequest{
+			URL:     srv1.URL + "/ok",
+			Pack:    badPack,
+			Headers: map[string]string{"Authorization": "Bearer " + handle},
+		}); err == nil {
+			t.Fatalf("expected handle rejected for pack=%q", badPack)
+		}
+	}
+	// Handle-less fetch must be rejected (prevents Offline CodeMode HTTPS exfiltration).
+	if _, err := sp.HandleFetch(context.Background(), codemode.FetchRequest{
+		URL:  srv1.URL + "/ok",
+		Pack: "demo-pack",
+	}); err == nil {
+		t.Fatal("expected handle-less HandleFetch to be rejected")
+	}
 }
 
 func TestBundlePackSQLiteMigrationsAndRollback(t *testing.T) {

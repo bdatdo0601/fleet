@@ -93,6 +93,23 @@ func populateWelcomeSyncMeta(fleet *core.Fleet, w *agents.NodeWelcome) {
 	}
 }
 
+func filterPeerSummariesForDevice(dev *registry.Device, peers []agents.PeerSummary) []agents.PeerSummary {
+	if core.IsAdmin(dev) || len(peers) == 0 {
+		return peers
+	}
+	devName := ""
+	if dev != nil {
+		devName = dev.Name
+	}
+	filtered := make([]agents.PeerSummary, 0, len(peers))
+	for _, p := range peers {
+		if p.Device == devName {
+			filtered = append(filtered, p)
+		}
+	}
+	return filtered
+}
+
 func buildNodeWelcome(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundleFunc, dev *registry.Device, hello agents.NodeHello) agents.NodeWelcome {
 	var devTags []string
 	prof := "work"
@@ -120,7 +137,7 @@ func buildNodeWelcome(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundl
 				CatalogChanged:    false,
 			}
 			if fleet != nil && fleet.Agents != nil {
-				welcome.Peers = fleet.Agents.PeerSummaries()
+				welcome.Peers = filterPeerSummariesForDevice(dev, fleet.Agents.PeerSummaries())
 			}
 			populateWelcomeSyncMeta(fleet, &welcome)
 			return welcome
@@ -145,7 +162,7 @@ func buildNodeWelcome(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundl
 		welcome.Tools = bundle.Tools
 	}
 	if fleet != nil && fleet.Agents != nil {
-		welcome.Peers = fleet.Agents.PeerSummaries()
+		welcome.Peers = filterPeerSummariesForDevice(dev, fleet.Agents.PeerSummaries())
 	}
 	populateWelcomeSyncMeta(fleet, &welcome)
 	return welcome

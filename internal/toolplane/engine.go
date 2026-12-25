@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -217,10 +218,11 @@ func (svc *Service) ReloadCatalog(ctx context.Context) error {
 	svc.mu.Lock()
 	svc.packs = packs
 	svc.tools = tools
+	cb := svc.onCatalogChanged
 	svc.mu.Unlock()
 
-	if svc.onCatalogChanged != nil {
-		go svc.onCatalogChanged()
+	if cb != nil {
+		go cb()
 	}
 	return compileErr
 }
@@ -646,6 +648,21 @@ func (svc *Service) dispatchAuthorizedTool(ctx context.Context, p Principal, pk 
 			remoteName = t.Name
 		}
 		hdrs := PrincipalHeaders(p)
+		if pk.Runtime == RuntimeMCP && svc.secretProxy != nil {
+			u, pErr := url.Parse(strings.TrimSpace(pk.Endpoint))
+			if pErr != nil || u.Hostname() == "" {
+				return nil, newErr(400, "invalid_endpoint", "invalid MCP endpoint URL")
+			}
+			var allowHosts []string
+			if pk.AccountRef != "" {
+				if prov, ok, _ := svc.lookupProviderForAccount(pk.AccountRef); ok {
+					allowHosts = prov.AllowedHosts
+				}
+			}
+			if _, cErr := svc.secretProxy.checkHost(ctx, u, allowHosts); cErr != nil {
+				return nil, cErr
+			}
+		}
 		if pk.AccountRef != "" {
 			if secret, prov, err := svc.ResolveAccountSecret(ctx, pk.AccountRef); err == nil {
 				if prov.Placement == "" || strings.EqualFold(prov.Placement, "bearer") {
@@ -667,6 +684,39 @@ func (svc *Service) dispatchAuthorizedTool(ctx context.Context, p Principal, pk 
 	}
 }
 
+type humanApprovedCtxKey struct{}
+
+func withHumanApproved(ctx context.Context) context.Context {
+	return context.WithValue(ctx, humanApprovedCtxKey{}, true)
+}
+
+func isHumanApproved(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(humanApprovedCtxKey{}).(bool)
+	return v
+}
+
+func principalOwnsApproval(p Principal, apr Approval) bool {
+	if p.Kind == PrincipalAdmin {
+		return true
+	}
+	if p.Kind != apr.PrincipalKind {
+		return false
+	}
+	if apr.PrincipalID != "" && p.ID != apr.PrincipalID {
+		return false
+	}
+	if apr.Device != "" && p.Device != apr.Device {
+		return false
+	}
+	if apr.SessionID != "" && p.SessionID != apr.SessionID {
+		return false
+	}
+	return true
+}
+
 // ResumeRequest executes a previously approved request_id, strictly trusting only the
 // persisted server-side browser/Passkey decision (ignoring any client-supplied approval payload).
 func (svc *Service) ResumeRequest(ctx context.Context, p Principal, requestID string) (any, error) {
@@ -677,11 +727,18 @@ func (svc *Service) ResumeRequest(ctx context.Context, p Principal, requestID st
 	if !ok {
 		return nil, newErr(404, "not_found", fmt.Sprintf("approval %q not found", requestID))
 	}
+	if !principalOwnsApproval(p, apr) {
+		return nil, newErr(403, "approval_forbidden", "caller does not own this approval request")
+	}
 	switch apr.Status {
 	case "pending":
 		return nil, &ApprovalRequiredError{Approval: apr}
 	case "denied":
 		return nil, newErr(403, "approval_denied", "approval was denied: "+apr.DecisionNote)
+	case "executing":
+		return nil, newErr(409, "already_executing", "approval is already executing")
+	case "failed":
+		return nil, newErr(409, "approval_failed", "approval previously failed: "+apr.ResultJSON)
 	case "consumed":
 		var cached any
 		if json.Unmarshal([]byte(apr.ResultJSON), &cached) == nil {
@@ -689,17 +746,47 @@ func (svc *Service) ResumeRequest(ctx context.Context, p Principal, requestID st
 		}
 		return map[string]any{"status": "consumed"}, nil
 	case "approved":
+		claimed, cErr := svc.approvals.ClaimApproved(apr.ID)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if !claimed {
+			return nil, newErr(409, "already_executing", "approval was already claimed")
+		}
 		var args map[string]any
 		_ = json.Unmarshal([]byte(apr.ArgsJSON), &args)
+		if apr.ToolID == "codemode.exec" || apr.ToolID == "code_exec" {
+			lang, _ := args["lang"].(string)
+			code, _ := args["code"].(string)
+			timeout := time.Duration(intFrom(args, "timeout_sec", 0)) * time.Second
+			res, execErr := codemode.Execute(ctx, svc.runner, codemode.ExecRequest{
+				Lang:       lang,
+				Code:       code,
+				Offline:    true,
+				Ephemeral:  true,
+				StateRoot:  svc.stateRoot,
+				Timeout:    timeout,
+				Dispatcher: svc.newBridgeDispatcher(p),
+			})
+			if execErr != nil {
+				_ = svc.approvals.MarkFailed(apr.ID, execErr.Error())
+				return nil, execErr
+			}
+			resBytes, _ := json.Marshal(res)
+			_ = svc.approvals.MarkConsumed(apr.ID, string(resBytes))
+			return res, nil
+		}
 		svc.mu.RLock()
 		t, found := svc.tools[apr.ToolID]
 		pk := svc.packs[t.Pack]
 		svc.mu.RUnlock()
 		if !found {
+			_ = svc.approvals.MarkFailed(apr.ID, "tool no longer registered: "+apr.ToolID)
 			return nil, newErr(404, "tool_not_found", "tool no longer registered: "+apr.ToolID)
 		}
-		res, execErr := svc.dispatchAuthorizedTool(ctx, p, pk, t, args)
+		res, execErr := svc.dispatchAuthorizedTool(withHumanApproved(ctx), p, pk, t, args)
 		if execErr != nil {
+			_ = svc.approvals.MarkFailed(apr.ID, execErr.Error())
 			return nil, execErr
 		}
 		resBytes, _ := json.Marshal(res)
@@ -710,13 +797,81 @@ func (svc *Service) ResumeRequest(ctx context.Context, p Principal, requestID st
 	}
 }
 
+func (svc *Service) evaluateCodeExecGate(ctx context.Context, p Principal, lang, code string) PolicyDecision {
+	if !svc.policy.CanCodeExec(p) {
+		return PolicyDecision{
+			Decision: DecisionDeny,
+			Reason:   "code_exec is not permitted for this principal or grant",
+		}
+	}
+	args := map[string]any{"lang": lang, "code": code}
+	// Check custom Cedar invoke rules targeting codemode.exec or code_exec.
+	for _, tid := range []string{"codemode.exec", "code_exec"} {
+		pk := Pack{Slug: "codemode", Runtime: RuntimeBuiltin, Exposure: ExposureSpec{Profile: "any"}}
+		td := ToolDef{ID: tid, Pack: "codemode", Effect: EffectMutation}
+		if allowInv, reasons := svc.policy.authorize(p, "invoke", pk, td, args, nil); !allowInv {
+			return PolicyDecision{
+				Decision:        DecisionDeny,
+				MatchedPolicies: reasons,
+				Reason:          "denied by Cedar invoke policy for " + tid,
+			}
+		}
+	}
+	dec := PolicyDecision{Decision: DecisionAllow, Reason: "allowed by Cedar code_exec policy"}
+	jcfg := svc.store.LoadJevConfig()
+	if svc.jev != nil && (jcfg.ShouldInspect("code_exec") || jcfg.ShouldInspect("codemode.exec")) {
+		jr := svc.jev.Assess(ctx, jcfg, p, "code_exec", args)
+		dec.JevLabel = jr.Label
+		dec.JevProb = jr.Prob
+		if jr.Failed {
+			dec.Decision = DecisionAsk
+			dec.Reason = "jev risk check unavailable (fail-closed): " + jr.Error
+			return dec
+		}
+		if jr.Suspicious >= jcfg.SuspiciousThreshold {
+			dec.Decision = DecisionAsk
+			dec.WebOnly = true
+			dec.Reason = fmt.Sprintf("jev flagged suspicious code_exec input (p=%.2f)", jr.Suspicious)
+			return dec
+		}
+		if jr.Label != "safe_routine" || jr.Prob < jcfg.SafeThreshold {
+			dec.Decision = DecisionAsk
+			dec.Reason = fmt.Sprintf("jev requested review for code_exec (%s p=%.2f)", jr.Label, jr.Prob)
+		}
+	}
+	return dec
+}
+
 // ExecCode executes Python 3 or Bun TypeScript inside Seatbelt/bwrap bound strictly to caller Principal.
 func (svc *Service) ExecCode(ctx context.Context, p Principal, lang, code string, timeout time.Duration) (codemode.ExecResult, error) {
-	if !svc.policy.CanCodeExec(p) {
-		return codemode.ExecResult{}, newErr(403, "code_exec_denied", "code_exec is not permitted for this principal or grant")
+	dec := svc.evaluateCodeExecGate(ctx, p, lang, code)
+	if dec.Decision == DecisionDeny {
+		return codemode.ExecResult{}, newErr(403, "code_exec_denied", dec.Reason)
 	}
-	if dec := svc.EvaluateSecurityGate(ctx, p, "code_exec", map[string]any{"lang": lang, "code": code}, nil); dec.Decision == DecisionDeny {
-		return codemode.ExecResult{}, newErr(403, "denied", dec.Reason)
+	if dec.Decision == DecisionAsk {
+		argsBytes, _ := json.Marshal(map[string]any{"lang": lang, "code": code, "timeout_sec": int(timeout.Seconds())})
+		apr, err := svc.approvals.Create(Approval{
+			PrincipalKind: p.Kind,
+			PrincipalID:   p.ID,
+			Device:        p.Device,
+			SessionID:     p.SessionID,
+			ChannelID:     p.Channel,
+			TopicID:       p.TopicID,
+			RunID:         p.RunID,
+			ToolID:        "codemode.exec",
+			Pack:          "codemode",
+			ArgsJSON:      string(argsBytes),
+			Summary:       fmt.Sprintf("%s executes %s code_exec", p.ID, lang),
+			Reason:        dec.Reason,
+			MatchedRules:  dec.MatchedPolicies,
+			JevLabel:      dec.JevLabel,
+			JevProb:       dec.JevProb,
+			WebOnly:       dec.WebOnly,
+		})
+		if err != nil {
+			return codemode.ExecResult{}, err
+		}
+		return codemode.ExecResult{}, &ApprovalRequiredError{Approval: apr}
 	}
 	return codemode.Execute(ctx, svc.runner, codemode.ExecRequest{
 		Lang:       lang,
@@ -729,13 +884,12 @@ func (svc *Service) ExecCode(ctx context.Context, p Principal, lang, code string
 	})
 }
 
-func (svc *Service) lookupProviderForAccount(accountID string) (Account, Provider, bool, error) {
+func (svc *Service) lookupProviderForAccount(accountID string) (Provider, bool, error) {
 	acc, ok, err := svc.store.GetAccount(accountID)
 	if err != nil || !ok {
-		return Account{}, Provider{}, false, err
+		return Provider{}, false, err
 	}
-	prov, ok, err := svc.store.GetProvider(acc.ProviderID)
-	return acc, prov, ok, err
+	return svc.store.GetProvider(acc.ProviderID)
 }
 
 func (svc *Service) newBridgeDispatcher(p Principal) codemode.Dispatcher {

@@ -121,9 +121,22 @@ func (f *Fleet) publishAgentTransition(ev agents.StateTransition) {
 		return
 	}
 	if f.Broker != nil && f.Agents != nil {
-		f.Broker.BroadcastFrame(agents.NodeFrame{
-			Type:       "peers_delta",
-			PeersDelta: &agents.NodePeersDelta{Peers: f.Agents.PeerSummaries()},
+		allPeers := f.Agents.PeerSummaries()
+		f.Broker.BroadcastFrameForDevice(func(devName string) agents.NodeFrame {
+			peers := allPeers
+			if !isTrustedAdminDevice(f.Registry, devName) {
+				filtered := make([]agents.PeerSummary, 0, len(allPeers))
+				for _, p := range allPeers {
+					if p.Device == devName {
+						filtered = append(filtered, p)
+					}
+				}
+				peers = filtered
+			}
+			return agents.NodeFrame{
+				Type:       "peers_delta",
+				PeersDelta: &agents.NodePeersDelta{Peers: peers},
+			}
 		})
 	}
 	if f.OnAgentAttention != nil {
