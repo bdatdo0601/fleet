@@ -206,8 +206,9 @@ func handleNodeHello(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundle
 	if hello.NebulaVersion != "" && fleet.Registry != nil {
 		_ = fleet.Registry.SetNebulaVersion(device, hello.NebulaVersion)
 	}
+	var connEpoch uint64
 	if fleet.Broker != nil {
-		fleet.Broker.Register(device, conn, hello)
+		connEpoch = fleet.Broker.Register(device, conn, hello)
 	}
 	_ = fleet.Agents.UpsertNode(hello, true)
 	if fleet.Agents != nil {
@@ -223,13 +224,51 @@ func handleNodeHello(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundle
 		}
 	}
 	welcome := buildNodeWelcome(ctx, fleet, bundleFn, dev, hello)
+	welcome.ConnEpoch = connEpoch
+	if fleet.Agents != nil {
+		if unread, err := fleet.Agents.ListUnreadPeerInbox(device); err == nil && len(unread) > 0 {
+			welcome.PeerInbox = unread
+		}
+	}
 	_ = fleet.Broker.SendFrame(device, agents.NodeFrame{
-		Type:    "welcome",
-		Welcome: &welcome,
+		Type:      "welcome",
+		ConnEpoch: connEpoch,
+		Welcome:   &welcome,
 	})
 }
 
+func handleNodeHeartbeat(fleet *core.Fleet, device string, hb *agents.NodeHeartbeat) {
+	if hb == nil {
+		return
+	}
+	_ = fleet.Agents.TouchDeviceSessions(device, hb.RawIDs)
+	if hb.Machine == nil {
+		return
+	}
+	sample := *hb.Machine
+	sample.Device = device
+	if fleet.MachineCache != nil {
+		fleet.MachineCache.Update(sample)
+	}
+	observability.DefaultHose(fleet.Root).RecordMachineSample(sample)
+}
+
+func handleAuthPresetResultFrame(res *agents.AuthPresetResultFrame, rexHubs []*RexHub) {
+	if res == nil {
+		return
+	}
+	for _, h := range rexHubs {
+		if h != nil {
+			h.HandleAuthPresetResult(*res)
+			return
+		}
+	}
+}
+
 func handleNodeFrame(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundleFunc, caller *registry.Device, device string, conn *ws.WSConn, frame agents.NodeFrame, rexHubs ...*RexHub) {
+	if frame.Type != "hello" && fleet.Broker != nil && !fleet.Broker.IsActiveConn(device, conn, frame.ConnEpoch) {
+		return
+	}
 	switch frame.Type {
 	case "hello":
 		if frame.Hello != nil {
@@ -239,44 +278,28 @@ func handleNodeFrame(ctx context.Context, fleet *core.Fleet, bundleFn NodeBundle
 			}
 		}
 	case "snapshot":
-		if frame.Snapshot == nil {
-			return
+		if frame.Snapshot != nil {
+			_ = fleet.Agents.ApplyNodeSnapshot(device, *frame.Snapshot)
+			reconcileSnapshotDuplicates(ctx, fleet, device, frame.Snapshot)
 		}
-		_ = fleet.Agents.ApplyNodeSnapshot(device, *frame.Snapshot)
-		reconcileSnapshotDuplicates(ctx, fleet, device, frame.Snapshot)
 	case "heartbeat":
-		if frame.Heartbeat == nil {
-			return
-		}
-		_ = fleet.Agents.TouchDeviceSessions(device, frame.Heartbeat.RawIDs)
-		if frame.Heartbeat.Machine != nil {
-			sample := *frame.Heartbeat.Machine
-			sample.Device = device
-			if fleet.MachineCache != nil {
-				fleet.MachineCache.Update(sample)
-			}
-			observability.DefaultHose(fleet.Root).RecordMachineSample(sample)
-		}
+		handleNodeHeartbeat(fleet, device, frame.Heartbeat)
 	case "event":
-		if frame.Event == nil {
-			return
+		if frame.Event != nil {
+			if sess, aErr := fleet.Agents.ApplyNodeEvent(device, *frame.Event); aErr == nil {
+				fleet.ReconcileDuplicateSpawn(ctx, sess)
+			}
 		}
-		if sess, aErr := fleet.Agents.ApplyNodeEvent(device, *frame.Event); aErr == nil {
-			fleet.ReconcileDuplicateSpawn(ctx, sess)
+	case "peer_inbox_ack":
+		if frame.PeerInboxAck != nil && fleet.Agents != nil {
+			_ = fleet.Agents.AckPeerInbox(device, frame.PeerInboxAck.IDs)
 		}
 	case "rpc_resp":
 		if frame.RPCResp != nil && fleet.Broker != nil {
 			fleet.Broker.HandleRPCResponse(*frame.RPCResp)
 		}
 	case "cli_auth_preset_result":
-		if frame.AuthPresetResult != nil {
-			for _, h := range rexHubs {
-				if h != nil {
-					h.HandleAuthPresetResult(*frame.AuthPresetResult)
-					break
-				}
-			}
-		}
+		handleAuthPresetResultFrame(frame.AuthPresetResult, rexHubs)
 	}
 }
 
@@ -407,6 +430,9 @@ func registerNodeWSRouteWithConfig(
 				continue
 			}
 			if !helloDone && (frame.Type != "hello" || frame.Hello == nil) {
+				return nil
+			}
+			if !helloDone && frame.Hello.ProtocolVersion < agents.ProtocolVersionV3 {
 				return nil
 			}
 			handleNodeFrame(r.Context(), fleet, bundleFn, caller, device, conn, frame, cfg.rexHub)

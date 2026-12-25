@@ -187,8 +187,13 @@ func TestCodexHookChecksLiveApprovalStatus(t *testing.T) {
 }
 
 func TestCodexArchiveClosesManagedTerminalOnce(t *testing.T) {
-	for _, backend := range []string{agents.BackendRex, agents.BackendTmux} {
-		t.Run(backend, func(t *testing.T) {
+	for _, withAppServerReq := range []bool{false, true} {
+		name := "rex_hook_only"
+		if withAppServerReq {
+			name = "rex_with_app_server_approval"
+		}
+		t.Run(name, func(t *testing.T) {
+			backend := agents.BackendRex
 			d := newOutboxTestDaemon(t)
 			d.opts.CodexBin = "/bin/echo"
 			d.opts.StateDir = t.TempDir()
@@ -220,7 +225,7 @@ func TestCodexArchiveClosesManagedTerminalOnce(t *testing.T) {
 					t.Fatal("unload closed the terminal")
 				}
 				d.ProcessHook(t.Context(), HookEnvelope{Harness: "codex", RawID: archiveTestID, State: "waiting_permission", Event: "PermissionRequest"})
-				if backend == agents.BackendTmux {
+				if withAppServerReq {
 					params, _ := json.Marshal(map[string]string{"threadId": archiveTestID})
 					d.codexAS.handleServerRequest(codexRPCMsg{ID: json.RawMessage("42"), Method: "item/commandExecution/requestApproval", Params: params})
 					time.Sleep(d.opts.CodexPermissionGrace + time.Second)
@@ -272,7 +277,7 @@ func TestCodexArchiveAppOnlyAndOtherHarness(t *testing.T) {
 		t.Error("unexpected terminal cleanup")
 		return nil
 	}
-	d.sessions["app"] = &trackedSession{rawID: "app", harness: "codex", backend: agents.BackendStandalone, state: "idle"}
+	d.sessions["app"] = &trackedSession{rawID: "app", harness: "codex", backend: agents.BackendApp, state: "idle"}
 	d.sessions["claude"] = &trackedSession{rawID: "claude", harness: "claude", backend: agents.BackendRex, state: "working"}
 	d.codexAS.handleThreadLifecycleNotification(t.Context(), "thread/archived", "app", nil)
 	d.codexAS.handleThreadLifecycleNotification(t.Context(), "thread/archived", "claude", nil)

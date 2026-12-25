@@ -132,10 +132,10 @@ func TestCodexAppThreadSpawnCreatesFleetSessionAndOpensRex(t *testing.T) {
 	}
 	startMu.Unlock()
 
-	// Unmanaged hook without Rex metadata must not downgrade BackendRex back to standalone.
+	// Standalone hook must be ignored and never downgrade BackendRex.
 	d.ProcessHook(ctx, HookEnvelope{
 		Harness: "codex",
-		Backend: agents.BackendStandalone,
+		Backend: "standalone",
 		Event:   "UserPromptSubmit",
 		RawID:   threadID,
 		CWD:     repoDir,

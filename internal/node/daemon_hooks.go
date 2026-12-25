@@ -49,9 +49,6 @@ func (d *Daemon) resolveHookSelfAndLocalPeers(normHarness string, env HookEnvelo
 	rawID = strings.TrimSpace(env.RawID)
 	var selfCWD string
 	d.mu.Lock()
-	if strings.HasPrefix(rawID, "pid-") {
-		rawID = d.resolveHookRawIDLocked(normHarness, rawID, env)
-	}
 	if ts := d.sessions[rawID]; ts != nil {
 		selfRepo = ts.repo
 		selfCWD = ts.cwd
@@ -152,8 +149,8 @@ func (d *Daemon) buildSessionStartPeers(selfSessionID, selfRepo string, localPee
 
 func (d *Daemon) drainPeerInbox(sessionID, rawID string) []agents.PeerInboxItem {
 	d.gatewayMu.Lock()
-	defer d.gatewayMu.Unlock()
 	if len(d.peerInbox) == 0 {
+		d.gatewayMu.Unlock()
 		return nil
 	}
 	var keys []string
@@ -179,6 +176,22 @@ func (d *Daemon) drainPeerInbox(sessionID, rawID string) []agents.PeerInboxItem 
 		if len(drained) >= 5 {
 			break
 		}
+	}
+	d.gatewayMu.Unlock()
+
+	var ackIDs []string
+	for _, item := range drained {
+		if id := strings.TrimSpace(item.ID); id != "" {
+			ackIDs = append(ackIDs, id)
+		}
+	}
+	if len(ackIDs) > 0 {
+		d.mu.Lock()
+		d.enqueueLocked(agents.NodeFrame{
+			Type:         "peer_inbox_ack",
+			PeerInboxAck: &agents.NodePeerInboxAck{IDs: ackIDs},
+		})
+		d.mu.Unlock()
 	}
 	return drained
 }
@@ -312,19 +325,18 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 	if !ok {
 		return
 	}
+	backend := strings.ToLower(strings.TrimSpace(env.Backend))
+	if backend == "standalone" || backend == "tmux" {
+		return
+	}
 	rawID := strings.TrimSpace(env.RawID)
 	state := strings.ToLower(strings.TrimSpace(env.State))
 	if state == "exited" || state == "closed" {
 		d.handleSessionEndHook(ctx, normHarness, rawID, env)
 		return
 	}
-	if rawID == "" {
+	if rawID == "" || strings.HasPrefix(rawID, "pid-") {
 		return
-	}
-	if strings.HasPrefix(rawID, "pid-") {
-		d.mu.Lock()
-		rawID = d.resolveHookRawIDLocked(normHarness, rawID, env)
-		d.mu.Unlock()
 	}
 	if env.Event == "SubagentStart" || env.Event == "SubagentStop" {
 		d.processSubagentHook(ctx, normHarness, rawID, env)
@@ -342,9 +354,6 @@ func (d *Daemon) ProcessHook(ctx context.Context, env HookEnvelope) {
 
 func (d *Daemon) matchSessionForEndHookLocked(normHarness, rawID string, env HookEnvelope) (string, *trackedSession) {
 	resolvedID := rawID
-	if strings.HasPrefix(resolvedID, "pid-") {
-		resolvedID = d.resolveHookRawIDLocked(normHarness, resolvedID, env)
-	}
 	if resolvedID != "" {
 		if ts, ok := d.sessions[resolvedID]; ok {
 			return resolvedID, ts
@@ -383,8 +392,7 @@ func (d *Daemon) handleSessionEndHook(ctx context.Context, normHarness, rawID st
 	d.mu.Lock()
 	resolvedID, ts := d.matchSessionForEndHookLocked(normHarness, rawID, env)
 	envBackend := strings.TrimSpace(env.Backend)
-	wasManaged := envBackend == agents.BackendRex || envBackend == agents.BackendTmux ||
-		(ts != nil && (ts.backend == agents.BackendRex || ts.backend == agents.BackendTmux))
+	wasManaged := envBackend == agents.BackendRex || (ts != nil && ts.backend == agents.BackendRex)
 	var tsTranscript string
 	var seq uint64
 	var data []byte

@@ -333,10 +333,11 @@ func registerSessionReplyRoutes(
 ) {
 	mux.HandleFunc("POST /v1/sessions/{id}/follow-up", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		var req struct {
-			Message string `json:"message"`
-			Mode    string `json:"mode"`
-			From    string `json:"from"`
-			Grant   string `json:"grant"`
+			Message        string `json:"message"`
+			Mode           string `json:"mode"`
+			From           string `json:"from"`
+			Grant          string `json:"grant"`
+			IdempotencyKey string `json:"idempotency_key"`
 		}
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
@@ -380,7 +381,7 @@ func registerSessionReplyRoutes(
 				}
 			}
 		}
-		res, err := fleet.FollowUpSession(r.Context(), c, cmp.Or(req.From, c.Name), sid, req.Message, req.Mode)
+		res, err := fleet.FollowUpSessionIdempotent(r.Context(), c, cmp.Or(req.From, c.Name), sid, req.Message, req.Mode, req.IdempotencyKey)
 		if err != nil {
 			return err
 		}

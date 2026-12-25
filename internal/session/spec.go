@@ -1,4 +1,4 @@
-// Package session provides native Go session management for claude, agy, and codex across Rex and tmux.
+// Package session provides native Go session management for claude, agy, and codex across Rex and desktop apps.
 package session
 
 import (
@@ -42,16 +42,13 @@ type Spec struct {
 	DisplayName        string
 	Prefix             string
 	Binary             string
-	PaneOption         string
-	ExitOption         string
-	ManagedOption      string
 	RequiresTranscript bool
 	UsesExternalHook   bool
 }
 
 var (
-	// ErrTmuxRequired is returned when tmux is needed for a session operation but not found on PATH.
-	ErrTmuxRequired = errors.New("tmux is required (macOS: brew install tmux)")
+	// ErrRexRequired is returned when rex is needed for a CLI session operation but not found on PATH.
+	ErrRexRequired = errors.New("rex is required for CLI sessions")
 
 	nameRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
 	uuidRE = regexp.MustCompile(`^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$`)
@@ -86,9 +83,6 @@ func GetSpec(raw string) (Spec, error) {
 			DisplayName:        "Claude",
 			Prefix:             "claude-",
 			Binary:             "claude",
-			PaneOption:         "@claude_session",
-			ExitOption:         "@claude_exit_option",
-			ManagedOption:      "@claude_managed",
 			RequiresTranscript: true,
 		}, nil
 	case HarnessAgy:
@@ -97,9 +91,6 @@ func GetSpec(raw string) (Spec, error) {
 			DisplayName:      "agy",
 			Prefix:           "agy-",
 			Binary:           "agy",
-			PaneOption:       "@agy_session",
-			ExitOption:       "@agy_exit_option",
-			ManagedOption:    "@agy_managed",
 			UsesExternalHook: true,
 		}, nil
 	default:
@@ -108,9 +99,6 @@ func GetSpec(raw string) (Spec, error) {
 			DisplayName:      "Codex",
 			Prefix:           "codex-",
 			Binary:           "codex",
-			PaneOption:       "@codex_session",
-			ExitOption:       "@codex_exit_option",
-			ManagedOption:    "@codex_managed",
 			UsesExternalHook: true,
 		}, nil
 	}
@@ -130,7 +118,7 @@ func ParsePolicy(raw string, def Policy) (Policy, error) {
 	}
 }
 
-// ValidateName checks that name is safe for tmux/Rex session naming.
+// ValidateName checks that name is safe for Rex session naming.
 func ValidateName(name string) error {
 	if !nameRE.MatchString(name) {
 		return errors.New("invalid name; use letters, digits, underscores and hyphens, starting with a letter or digit")

@@ -19,14 +19,14 @@ func (a *agyDriver) Capabilities(ts *trackedSession) agents.EffectiveCapabilitie
 	caps := agents.ComputeEffectiveCapabilities(prof, hasAgentAPI, "agentapi binary not found on node")
 	caps.LiveStream = agents.CapabilityStatus{OK: true, Via: "jsonl_tail", ParallelSafe: true}
 
-	if ts.backend == agents.BackendRex || ts.backend == agents.BackendTmux {
+	if ts.backend == agents.BackendRex {
 		if tgt, ok := resolvePTYTarget(ts); ok {
 			caps.RemoteApprove = agents.CapabilityStatus{OK: true, Via: tgt.via(), ParallelSafe: true}
 		} else {
 			caps.RemoteApprove = agents.CapabilityStatus{
 				OK:     false,
 				Code:   agents.ErrCodeCapabilityUnavailable,
-				Reason: "no Rex/tmux terminal handle available for agy CLI remote approval",
+				Reason: "no Rex terminal handle available for agy CLI remote approval",
 			}
 		}
 	} else {
@@ -57,30 +57,11 @@ func (a *agyDriver) FollowUp(ctx context.Context, ts *trackedSession, p agents.N
 }
 
 func (a *agyDriver) RespondPending(ctx context.Context, ts *trackedSession, p agents.NodeRespondPendingParams) (agents.NodeRespondPendingResult, *agents.CapabilityError) {
-	if ts.backend != agents.BackendRex && ts.backend != agents.BackendTmux {
-		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
-			Code:                  agents.ErrCodeCapabilityUnsupported,
-			Provider:              "antigravity",
-			Backend:               ts.backend,
-			Device:                a.daemon.device,
-			SessionID:             p.SessionID,
-			Capability:            "remote_approve",
-			SessionState:          ts.state,
-			Reason:                "Antigravity app does not expose a parallel approval RPC; approve in Antigravity App or Web",
-			SupportedAlternatives: []string{"respond_in_antigravity_app_web"},
-		}
-	}
-	tgt, ok := resolvePTYTarget(ts)
-	if !ok {
-		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
-			Code:       agents.ErrCodeCapabilityUnavailable,
-			Provider:   "antigravity",
-			Backend:    ts.backend,
-			Device:     a.daemon.device,
-			SessionID:  p.SessionID,
-			Capability: "remote_approve",
-			Reason:     "no Rex/tmux terminal handle available for agy remote approval",
-		}
-	}
-	return a.daemon.sendPTYDecision(ctx, ts, tgt, p)
+	return a.daemon.respondPendingRexOnly(
+		ctx, ts, p,
+		"antigravity",
+		"Antigravity app does not expose a parallel approval RPC; approve in Antigravity App or Web",
+		"respond_in_antigravity_app_web",
+		"no Rex terminal handle available for agy remote approval",
+	)
 }

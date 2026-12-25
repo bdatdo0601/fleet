@@ -191,16 +191,13 @@ func rexSessionReadyCtx(ctx context.Context, spec Spec, name string) bool {
 	return rexSupportsIdleStart(spec) && hasRexReadyFile(rexReadyFilePath(spec, name))
 }
 
-// CodexSessionExistsContext reports whether a named Codex session exists in tmux or Rex.
+// CodexSessionExistsContext reports whether a named Codex session exists in Rex.
 func CodexSessionExistsContext(ctx context.Context, name string) bool {
 	spec, err := GetSpec(HarnessCodex)
 	if err != nil {
 		return false
 	}
 	sess := spec.Prefix + name
-	if tmuxHasSessionCtx(ctx, "="+sess) {
-		return true
-	}
 	return rexSessionIDCtx(ctx, spec, sess) != "" && rexSessionReadyCtx(ctx, spec, name)
 }
 

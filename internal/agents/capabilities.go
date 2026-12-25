@@ -6,15 +6,15 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+
+	"github.com/bdatdo0601/fleet/internal/paths"
 )
 
-// Supported session execution backends.
+// Supported session execution backends (Session v3: Rex + desktop apps only).
 const (
-	BackendAuto       = "auto"
-	BackendApp        = "app"
-	BackendRex        = "rex"
-	BackendTmux       = "tmux"
-	BackendStandalone = "standalone"
+	BackendAuto = "auto"
+	BackendApp  = "app"
+	BackendRex  = "rex"
 )
 
 // Supported follow-up delivery modes.
@@ -51,9 +51,11 @@ type CapabilityRule struct {
 	ParallelSafe         bool   `json:"parallel_safe,omitempty"`
 }
 
-// ProviderProfile describes the capabilities of a (provider, backend) pair on a node.
+// ProviderProfile describes the capabilities of a (provider, backend) pair advertised by a node.
 type ProviderProfile struct {
 	Provider         string         `json:"provider"`
+	DisplayName      string         `json:"display_name,omitempty"`
+	DefaultBackend   string         `json:"default_backend,omitempty"`
 	Backend          string         `json:"backend"`
 	Available        bool           `json:"available"`
 	UnavailableWhy   string         `json:"unavailable_reason,omitempty"`
@@ -104,6 +106,7 @@ type CapabilityError struct {
 	Reason                string            `json:"reason"`
 	SupportedAlternatives []string          `json:"supported_alternatives,omitempty"`
 	PendingAction         map[string]string `json:"pending_action,omitempty"`
+	FallbackLinks         []FallbackLink    `json:"fallback_links,omitempty"`
 }
 
 func (e *CapabilityError) Error() string {
@@ -160,33 +163,37 @@ func (e *CapabilityError) ErrorPayload() map[string]any {
 	if len(e.PendingAction) > 0 {
 		out["pending_action"] = e.PendingAction
 	}
+	if len(e.FallbackLinks) > 0 {
+		out["fallback_links"] = e.FallbackLinks
+	}
 	return out
 }
 
-// NormalizeProvider maps harness aliases ("agy", "antigravity", "claude", "codex") to canonical provider names.
+// NormalizeProvider maps known aliases ("agy" -> "antigravity") and validates any lowercase harness slug.
 func NormalizeProvider(raw string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "agy", "antigravity":
-		return "antigravity", true
-	case "claude":
-		return "claude", true
-	case "codex":
-		return "codex", true
-	default:
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
 		return "", false
 	}
+	if s == "agy" {
+		return "antigravity", true
+	}
+	if paths.ValidHarness(s) {
+		return s, true
+	}
+	return "", false
 }
 
-// NormalizeBackend validates and normalizes a session backend ("auto", "app", "rex", "tmux").
+// NormalizeBackend validates and normalizes a session backend ("auto", "app", "rex").
 func NormalizeBackend(raw string) (string, error) {
 	b := strings.ToLower(strings.TrimSpace(raw))
 	switch b {
 	case "", BackendAuto:
 		return BackendAuto, nil
-	case BackendApp, BackendRex, BackendTmux:
+	case BackendApp, BackendRex:
 		return b, nil
 	default:
-		return "", newAgentErr(fmt.Sprintf("invalid backend %q (expected auto, app, rex, or tmux)", raw), 400)
+		return "", newAgentErr(fmt.Sprintf("invalid backend %q (expected auto, app, or rex)", raw), 400)
 	}
 }
 
@@ -227,6 +234,8 @@ func NormalizeRespondDecision(raw string) (string, error) {
 func agyCLIProfile(backend, remoteUI, notes string) ProviderProfile {
 	return ProviderProfile{
 		Provider:         "antigravity",
+		DisplayName:      "Antigravity",
+		DefaultBackend:   BackendApp,
 		Backend:          backend,
 		Available:        true,
 		RemoteUI:         remoteUI,
@@ -245,6 +254,8 @@ func agyCLIProfile(backend, remoteUI, notes string) ProviderProfile {
 func codexProfile(backend, notes string) ProviderProfile {
 	return ProviderProfile{
 		Provider:         "codex",
+		DisplayName:      "Codex",
+		DefaultBackend:   BackendRex,
 		Backend:          backend,
 		Available:        true,
 		RemoteUI:         "codex_remote_control",
@@ -263,6 +274,8 @@ func codexProfile(backend, notes string) ProviderProfile {
 func claudeProfile(backend, notes string) ProviderProfile {
 	return ProviderProfile{
 		Provider:         "claude",
+		DisplayName:      "Claude",
+		DefaultBackend:   BackendRex,
 		Backend:          backend,
 		Available:        true,
 		RemoteUI:         "claude_remote_control",
@@ -278,11 +291,13 @@ func claudeProfile(backend, notes string) ProviderProfile {
 	}
 }
 
-// DefaultProviderProfiles returns the built-in static provider capability matrix.
+// DefaultProviderProfiles returns the built-in Rex + desktop app provider capability matrix.
 func DefaultProviderProfiles() []ProviderProfile {
 	return []ProviderProfile{
 		{
 			Provider:         "antigravity",
+			DisplayName:      "Antigravity",
+			DefaultBackend:   BackendApp,
 			Backend:          BackendApp,
 			Available:        true,
 			RemoteUI:         "antigravity_app_web",
@@ -297,11 +312,8 @@ func DefaultProviderProfiles() []ProviderProfile {
 			Notes:            "Best for multi-turn idle follow-ups, UI archive sync, and rich markdown plans/walkthroughs; approvals happen in Antigravity App/Web.",
 		},
 		agyCLIProfile(BackendRex, "antigravity_remote_control", "Antigravity CLI inside Rex terminal with Remote Control."),
-		agyCLIProfile(BackendTmux, "antigravity_remote_control", "Antigravity CLI inside tmux with Remote Control."),
-		codexProfile(BackendRex, "Rex + Codex Remote Control. Tracks Codex archives and Rex terminal closure. Supports app-server streaming and approvals with JSONL and PTY fallbacks."),
-		codexProfile(BackendTmux, "tmux + Codex Remote Control."),
-		claudeProfile(BackendRex, "Rex + Claude Remote Control; supports UDS or idle Rex PTY follow-ups and verified Rex PTY approvals."),
-		claudeProfile(BackendTmux, "tmux + Claude Remote Control; supports UDS or idle tmux PTY follow-ups and verified tmux PTY approvals."),
+		codexProfile(BackendRex, "Rex + Codex Remote Control. Tracks Codex archives and Rex terminal closure. Uses codex app-server for streaming, steering, and approvals."),
+		claudeProfile(BackendRex, "Rex + Claude Remote Control; supports dial-verified UDS or idle Rex PTY follow-ups and hardened Rex PTY approvals."),
 	}
 }
 
@@ -319,27 +331,11 @@ func ProfileFor(provider, backend string) ProviderProfile {
 			normBack = BackendRex
 		}
 	}
-	if normProv == "claude" && normBack == BackendStandalone {
-		return ProviderProfile{
-			Provider:         normProv,
-			Backend:          BackendStandalone,
-			Available:        false,
-			UnavailableWhy:   "standalone Claude sessions without Rex or tmux are not supported",
-			RemoteUI:         "none",
-			FollowUpIdle:     CapabilityRule{Supported: false},
-			QueueWhileBusy:   CapabilityRule{Supported: false},
-			SteerMidTurn:     CapabilityRule{Supported: false},
-			LiveStream:       CapabilityRule{Supported: false},
-			RemoteApprove:    CapabilityRule{Supported: false},
-			TurnReplyCapture: CapabilityRule{Supported: true, Mechanism: "stop_hook_digest"},
-			ArchiveReconcile: CapabilityRule{Supported: false, Mechanism: "pid_exit"},
-			Artifacts:        []string{"claude_plans", "transcript", "git_diff"},
-			Notes:            "Standalone Claude sessions without Rex or tmux have streaming, follow-up, and remote approval disabled.",
-		}
-	}
 	if normProv == "claude" && normBack == BackendApp {
 		return ProviderProfile{
 			Provider:         normProv,
+			DisplayName:      "Claude",
+			DefaultBackend:   BackendRex,
 			Backend:          BackendApp,
 			Available:        true,
 			RemoteUI:         "claude_app",
@@ -364,6 +360,8 @@ func ProfileFor(provider, backend string) ProviderProfile {
 	}
 	return ProviderProfile{
 		Provider:         normProv,
+		DisplayName:      normProv,
+		DefaultBackend:   normBack,
 		Backend:          normBack,
 		RemoteUI:         "none",
 		TurnReplyCapture: CapabilityRule{Supported: true, Mechanism: "stop_hook_digest"},
@@ -415,6 +413,53 @@ func ComputeEffectiveCapabilities(prof ProviderProfile, runtimeReady bool, runti
 	}
 }
 
+func spawnBackendOrder(normProv, requestedBackend string, profiles []ProviderProfile) []string {
+	if requestedBackend != "" && requestedBackend != BackendAuto {
+		return []string{requestedBackend}
+	}
+	defaultBack := BackendRex
+	if normProv == "antigravity" {
+		defaultBack = BackendApp
+	}
+	for _, p := range profiles {
+		if p.Provider == normProv && p.DefaultBackend != "" {
+			defaultBack = p.DefaultBackend
+			break
+		}
+	}
+	if defaultBack == BackendApp {
+		return []string{BackendApp, BackendRex}
+	}
+	return []string{defaultBack, BackendApp}
+}
+
+func buildSpawnUnavailableError(device, normProv, requestedBackend, explicitWhy string, hasAnyProfile, hasRequestedProfile bool, availBackends []string) *CapabilityError {
+	alts := make([]string, 0, len(availBackends))
+	for _, b := range availBackends {
+		alts = append(alts, "backend:"+b)
+	}
+	code := ErrCodeCapabilityUnavailable
+	reason := explicitWhy
+	switch {
+	case requestedBackend != "" && requestedBackend != BackendAuto && hasAnyProfile && !hasRequestedProfile:
+		code = ErrCodeCapabilityUnsupported
+		reason = fmt.Sprintf("provider %s does not support backend %q", normProv, requestedBackend)
+	case requestedBackend != "" && requestedBackend != BackendAuto && reason == "":
+		reason = fmt.Sprintf("provider %s with backend %q is not available on %s", normProv, requestedBackend, device)
+	case reason == "":
+		reason = fmt.Sprintf("provider %s is not installed or available on %s", normProv, device)
+	}
+	return &CapabilityError{
+		Code:                  code,
+		Device:                device,
+		Provider:              normProv,
+		Backend:               requestedBackend,
+		Capability:            "spawn",
+		Reason:                reason,
+		SupportedAlternatives: alts,
+	}
+}
+
 // ResolveSpawnBackend picks or validates the concrete backend for a spawn request against a node's advertised profiles.
 func ResolveSpawnBackend(device, provider, requestedBackend string, profiles []ProviderProfile) (string, *CapabilityError) {
 	normProv, ok := NormalizeProvider(provider)
@@ -425,25 +470,24 @@ func ResolveSpawnBackend(device, provider, requestedBackend string, profiles []P
 			Device:     device,
 			Provider:   provider,
 			Capability: "spawn",
-			Reason:     fmt.Sprintf("unknown provider %q (expected agy, claude, or codex)", provider),
+			Reason:     fmt.Sprintf("invalid provider slug %q", provider),
 		}
 	}
-	order := []string{BackendRex, BackendTmux}
-	if normProv == "antigravity" {
-		order = []string{BackendApp, BackendRex, BackendTmux}
-	}
-	if requestedBackend != "" && requestedBackend != BackendAuto {
-		order = []string{requestedBackend}
-	}
+	order := spawnBackendOrder(normProv, requestedBackend, profiles)
 	if len(profiles) == 0 {
-		// Node didn't restrict profiles; use first preferred backend.
 		return order[0], nil
 	}
-	availBackends := make([]string, 0, 3)
+	availBackends := make([]string, 0, 2)
 	var explicitWhy string
+	hasAnyProfile := false
+	hasRequestedProfile := false
 	for _, p := range profiles {
 		if p.Provider != normProv {
 			continue
+		}
+		hasAnyProfile = true
+		if p.Backend == requestedBackend {
+			hasRequestedProfile = true
 		}
 		if p.Available {
 			availBackends = append(availBackends, p.Backend)
@@ -456,31 +500,7 @@ func ResolveSpawnBackend(device, provider, requestedBackend string, profiles []P
 			return cand, nil
 		}
 	}
-	alts := make([]string, 0, len(availBackends))
-	for _, b := range availBackends {
-		alts = append(alts, "backend:"+b)
-	}
-	code := ErrCodeCapabilityUnavailable
-	reason := explicitWhy
-	if requestedBackend != "" && requestedBackend != BackendAuto {
-		if normProv != "antigravity" && requestedBackend == BackendApp {
-			code = ErrCodeCapabilityUnsupported
-			reason = fmt.Sprintf("provider %s does not support backend %q", normProv, requestedBackend)
-		} else if reason == "" {
-			reason = fmt.Sprintf("provider %s with backend %q is not available on %s", normProv, requestedBackend, device)
-		}
-	} else if reason == "" {
-		reason = fmt.Sprintf("provider %s is not installed or available on %s", normProv, device)
-	}
-	return "", &CapabilityError{
-		Code:                  code,
-		Device:                device,
-		Provider:              normProv,
-		Backend:               requestedBackend,
-		Capability:            "spawn",
-		Reason:                reason,
-		SupportedAlternatives: alts,
-	}
+	return "", buildSpawnUnavailableError(device, normProv, requestedBackend, explicitWhy, hasAnyProfile, hasRequestedProfile, availBackends)
 }
 
 // EvaluateFollowUpCapability checks whether follow-up with mode can execute on sess right now.
@@ -612,5 +632,6 @@ func EvaluateRespondPendingCapability(sess Session, actionID string) *Capability
 		Reason:                cmp.Or(sess.Capabilities.RemoteApprove.Reason, fmt.Sprintf("%s:%s does not support remote_approve; respond in %s", sess.Harness, sess.Backend, uiHint)),
 		SupportedAlternatives: []string{"respond_in_" + uiHint, "fleet_inspect_agent"},
 		PendingAction:         sess.PendingAction,
+		FallbackLinks:         slices.Clone(sess.FallbackLinks),
 	}
 }

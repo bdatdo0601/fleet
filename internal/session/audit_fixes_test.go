@@ -13,6 +13,7 @@ import (
 
 func TestUpgradePropagatesRestoreErrorOnResumeFailure(t *testing.T) {
 	se := newSessionEnv(t)
+	_ = se.installFakeRex()
 	repo := filepath.Join(se.base, "repo")
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatal(err)
@@ -20,12 +21,12 @@ func TestUpgradePropagatesRestoreErrorOnResumeFailure(t *testing.T) {
 
 	var out, errBuf bytes.Buffer
 	if _, err := Start(StartOpts{
-		Harness: "claude", Name: "alpha-fail", Directory: repo, UseTmux: true,
+		Harness: "claude", Name: "alpha-fail", Directory: repo, UseRex: true,
 		Stdout: &out, Stderr: &errBuf,
 	}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	se.waitTmuxReady("claude", "alpha-fail")
+	_ = se.waitRexReady("claude", "alpha-fail", 0)
 
 	// Simulate an upgrade command that succeeds, while resuming the stopped session fails.
 	se.writeExec("claude", "#!/bin/sh\nexit 1\n")
@@ -80,7 +81,7 @@ func TestHandleHookPassesCallerPIDAndGuardsNestedChild(t *testing.T) {
 	}
 }
 
-func TestStartOptsModelForwardingOnTmuxAndRex(t *testing.T) {
+func TestStartOptsModelForwardingOnRex(t *testing.T) {
 	se := newSessionEnv(t)
 	_ = se.installFakeRex()
 	repo := filepath.Join(se.base, "repo")
@@ -90,16 +91,16 @@ func TestStartOptsModelForwardingOnTmuxAndRex(t *testing.T) {
 
 	var out, errBuf bytes.Buffer
 	if _, err := Start(StartOpts{
-		Harness: "claude", Name: "model-tmux", Directory: repo, UseTmux: true,
+		Harness: "claude", Name: "model-claude", Directory: repo, UseRex: true,
 		Model: "claude-opus-4-6", Stdout: &out, Stderr: &errBuf,
 	}); err != nil {
-		t.Fatalf("claude tmux Start with model failed: %v", err)
+		t.Fatalf("claude Rex Start with model failed: %v", err)
 	}
-	se.waitTmuxReady("claude", "model-tmux")
-	tmRec := se.readRecord("claude", "model-tmux")
-	idxTm := slices.Index(tmRec.Args, "--model")
-	if idxTm < 0 || idxTm+1 >= len(tmRec.Args) || tmRec.Args[idxTm+1] != "claude-opus-4-6" {
-		t.Fatalf("expected --model claude-opus-4-6 in tmux args, got %v", tmRec.Args)
+	_ = se.waitRexReady("claude", "model-claude", 0)
+	clRec := se.readRecord("claude", "model-claude")
+	idxCl := slices.Index(clRec.Args, "--model")
+	if idxCl < 0 || idxCl+1 >= len(clRec.Args) || clRec.Args[idxCl+1] != "claude-opus-4-6" {
+		t.Fatalf("expected --model claude-opus-4-6 in rex args, got %v", clRec.Args)
 	}
 
 	if _, err := Start(StartOpts{
@@ -116,7 +117,7 @@ func TestStartOptsModelForwardingOnTmuxAndRex(t *testing.T) {
 	}
 
 	if _, err := Start(StartOpts{
-		Harness: "claude", Name: "bad-model", Directory: repo, UseTmux: true,
+		Harness: "claude", Name: "bad-model", Directory: repo, UseRex: true,
 		Model: "--dangerously-inject", Stdout: &out, Stderr: &errBuf,
 	}); err == nil {
 		t.Fatal("expected flag-like Model starting with '-' to be rejected")

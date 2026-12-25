@@ -278,10 +278,17 @@ export interface AgentPendingAction {
   summary?: string;
 }
 
+export interface FallbackLink {
+  kind: string;
+  label: string;
+  url: string;
+}
+
 export interface AgentSession {
   session_id: string;
   full_raw_id?: string;
   remote_url?: string;
+  fallback_links?: FallbackLink[];
   rex_session?: string;
   rex_block?: string;
   device?: string;

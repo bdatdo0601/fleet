@@ -46,7 +46,7 @@ func TestRevokeUnifiedKillSwitchOrchestration(t *testing.T) {
 	defer func() { _ = conn.Close() }()
 	helloBytes, _ := json.Marshal(agents.NodeFrame{
 		Type:  "hello",
-		Hello: &agents.NodeHello{Device: "laptop", Version: "test"},
+		Hello: &agents.NodeHello{ProtocolVersion: agents.ProtocolVersionV3, Device: "laptop", Version: "test"},
 	})
 	if err := conn.WriteText(helloBytes); err != nil {
 		t.Fatalf("write hello: %v", err)

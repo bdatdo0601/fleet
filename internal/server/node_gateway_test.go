@@ -71,7 +71,7 @@ func TestSetTagsAndNodeWSGatewayHandshakeAndDeltas(t *testing.T) {
 	}
 	hello1, _ := json.Marshal(agents.NodeFrame{
 		Type:  "hello",
-		Hello: &agents.NodeHello{Device: "workbox", Providers: agents.DefaultProviderProfiles()},
+		Hello: &agents.NodeHello{ProtocolVersion: agents.ProtocolVersionV3, Device: "workbox", Providers: agents.DefaultProviderProfiles()},
 	})
 	if err := conn1.WriteText(hello1); err != nil {
 		t.Fatal(err)
@@ -97,6 +97,7 @@ func TestSetTagsAndNodeWSGatewayHandshakeAndDeltas(t *testing.T) {
 	hello2, _ := json.Marshal(agents.NodeFrame{
 		Type: "hello",
 		Hello: &agents.NodeHello{
+			ProtocolVersion:   agents.ProtocolVersionV3,
 			Device:            "workbox",
 			Providers:         agents.DefaultProviderProfiles(),
 			SkillManifestHash: w1.SkillManifestHash,

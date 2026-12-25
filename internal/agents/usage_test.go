@@ -14,8 +14,8 @@ func TestUsageUpsertAntiWedgeAndOrdering(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = hub.Close() })
 
-	if _, err := hub.UpsertUsage(HarnessUsage{Harness: "invalid-cli"}); err == nil {
-		t.Fatal("expected unknown harness error")
+	if _, err := hub.UpsertUsage(HarnessUsage{Harness: "bad harness!"}); err == nil {
+		t.Fatal("expected invalid harness slug error")
 	}
 
 	// 1. Fresh ok with quota windows stays protected against transient error or empty ok within 24h.

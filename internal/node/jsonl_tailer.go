@@ -57,9 +57,6 @@ func (d *Daemon) PollTranscriptStreams(ctx context.Context) {
 		if ts.state != "working" && ts.state != "waiting_process" {
 			continue
 		}
-		if ts.harness == "claude" && ts.backend == agents.BackendStandalone {
-			continue
-		}
 		pt := ts.ensureProgressLocked()
 		targets = append(targets, tailTarget{
 			rawID:          rawID,

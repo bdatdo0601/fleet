@@ -70,7 +70,7 @@ function buildSampleSessions() {
       name: 'beta-builder',
       device: 'studio',
       harness: 'codex',
-      backend: 'tmux',
+      backend: 'rex',
       repo: 'docs',
       branch: 'feat',
       live: true,
@@ -79,7 +79,7 @@ function buildSampleSessions() {
       updated_at: '2026-12-09T04:59:00Z',
       started_at: '2026-12-09T04:50:00Z',
       effective_capabilities: {
-        follow_up_idle: { ok: true, via: 'tmux' },
+        follow_up_idle: { ok: true, via: 'rex_pty' },
       },
     },
     {
@@ -117,7 +117,7 @@ function buildSampleProviders() {
         version: '1.2.3',
         providers: [
           { provider: 'claude', backend: 'rex', available: true },
-          { provider: 'codex', backend: 'tmux', available: true },
+          { provider: 'codex', backend: 'rex', available: true },
         ],
       },
     ],
@@ -808,5 +808,45 @@ describe('MemoryView integration', () => {
     await appStore.refresh({ background: true });
     await screen.findByText(/entries refresh broken/i);
     expect(screen.getByText('Visible entry')).toBeTruthy();
+  });
+
+  it('renders one-click fallback_links on waiting sessions without remote approval', async () => {
+    const waitingAppSession = {
+      session_id: 'macbook:claude:app-wait-1',
+      name: 'claude-desktop-wait',
+      device: 'macbook',
+      harness: 'claude',
+      backend: 'app',
+      repo: 'fleet',
+      live: true,
+      state: 'waiting_permission',
+      pending_action: {
+        action_id: 'act-app-1',
+        tool: 'Bash',
+        detail: 'rm -rf dist',
+      },
+      effective_capabilities: {
+        remote_approve: { ok: false, reason: 'Approve in Claude app' },
+      },
+      fallback_links: [
+        { kind: 'app', label: 'Open in Claude', url: 'https://claude.ai/code/session_app1' },
+      ],
+      updated_at: '2026-12-09T05:00:00Z',
+    };
+
+    testServer.use(
+      http.get('/v1/sessions', () => HttpResponse.json({ sessions: [waitingAppSession] })),
+      http.get('/v1/providers', () => HttpResponse.json(buildSampleProviders())),
+      http.get('/v1/paths', () => HttpResponse.json({ devices: [] })),
+      http.get('/v1/devices', () => HttpResponse.json({ devices: [] })),
+      http.get('/v1/assistant/triage/sessions/owners', () => HttpResponse.json({ owners: {} }))
+    );
+
+    window.location.hash = '#agents';
+    await appStore.refresh();
+    render(AgentsView);
+
+    const link = await screen.findByRole('link', { name: /Open in Claude/i });
+    expect(link.getAttribute('href')).toBe('https://claude.ai/code/session_app1');
   });
 });

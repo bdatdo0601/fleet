@@ -251,30 +251,20 @@ func TestClaudePTYFallbackApprovalAndStandaloneDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Standalone Claude session disables stream, follow-up, and remote approve.
+	// 1. Standalone Claude hooks are ignored at ingress in Session v3.
 	d.ProcessHook(t.Context(), HookEnvelope{
 		Harness: "claude",
-		Backend: agents.BackendStandalone,
+		Backend: "standalone",
 		Event:   "SessionStart",
 		RawID:   "cl-standalone",
 		CWD:     t.TempDir(),
 		State:   "idle",
 	})
 	d.mu.Lock()
-	stCaps := d.toSnapshot(d.sessions["cl-standalone"]).Capabilities
+	_, standaloneTracked := d.sessions["cl-standalone"]
 	d.mu.Unlock()
-	if stCaps.LiveStream.OK || stCaps.FollowUpIdle.OK || stCaps.QueueWhileBusy.OK || stCaps.RemoteApprove.OK {
-		t.Fatalf("expected standalone claude capabilities disabled, got %+v", stCaps)
-	}
-	if _, capErr := d.deliverFollowUp(t.Context(), agents.NodeFollowUpParams{
-		SessionID: "laptop:claude:cl-standalone",
-		Harness:   "claude",
-		Backend:   agents.BackendStandalone,
-		FullRawID: "cl-standalone",
-		Message:   "hi",
-		Mode:      agents.FollowUpWakeIdle,
-	}); capErr == nil || capErr.Code != agents.ErrCodeCapabilityUnsupported {
-		t.Fatalf("expected capability_unsupported for standalone claude, got %+v", capErr)
+	if standaloneTracked {
+		t.Fatal("expected standalone claude hook to be dropped in Session v3")
 	}
 
 	// 2. Rex Claude session without UDS falls back to Rex PTY when idle, and approves via verified Rex PTY.
@@ -978,18 +968,7 @@ func TestExtractAndProbeAntigravityRemoteURL(t *testing.T) {
 		t.Fatalf("expected rex PTY capture URL, got %q", got)
 	}
 
-	// 6. antigravity:tmux PTY capture.
-	tmuxID := "55555555-6666-4777-8888-999999999999"
-	if got := d.probeAntigravityRemoteURL(t.Context(), &trackedSession{
-		harness:  "antigravity",
-		backend:  agents.BackendTmux,
-		rawID:    tmuxID,
-		tmuxPane: "%9",
-	}); got != "https://antigravity.google.com/r/tmux-inst-77?p=c%2F"+tmuxID {
-		t.Fatalf("expected tmux PTY capture URL, got %q", got)
-	}
-
-	// 7. Restart round-trip + bare URL upgrade on reconcile.
+	// 6. Restart round-trip + bare URL upgrade on reconcile.
 	d2, err := New(Opts{
 		Device:              "laptop",
 		APIURL:              "http://127.0.0.1:7443",
@@ -1009,32 +988,19 @@ func TestExtractAndProbeAntigravityRemoteURL(t *testing.T) {
 		t.Fatalf("expected antigravity remote_url persisted across restart, got %+v", restored)
 	}
 
-	// 8. pid-* placeholder coalescing preserves remoteURL and upgrades with conversation UUID.
+	// 7. Reconcile upgrades a bare Antigravity remoteURL with the conversation UUID.
 	pid := os.Getpid()
 	dstID := "66666666-7777-4888-8999-000000000000"
 	d2.mu.Lock()
-	d2.sessions["pid-42"] = &trackedSession{
-		harness:   "antigravity",
-		backend:   agents.BackendRex,
-		rawID:     "pid-42",
-		pid:       &pid,
-		remoteURL: "https://antigravity.google/r/rex-bare",
-		artifacts: map[string]agents.ArtifactInfo{},
-	}
-	dst := &trackedSession{
+	d2.sessions[dstID] = &trackedSession{
 		harness:   "antigravity",
 		backend:   agents.BackendRex,
 		rawID:     dstID,
 		pid:       &pid,
+		remoteURL: "https://antigravity.google/r/rex-bare",
 		artifacts: map[string]agents.ArtifactInfo{},
 	}
-	d2.sessions[dstID] = dst
-	d2.coalescePIDPlaceholdersLocked(dst, &pid, "")
-	carried := dst.remoteURL
 	d2.mu.Unlock()
-	if carried != "https://antigravity.google/r/rex-bare" {
-		t.Fatalf("expected coalescing to preserve placeholder remoteURL, got %q", carried)
-	}
 	d2.reconcileOne(t.Context(), dstID)
 	d2.mu.Lock()
 	upgraded := d2.sessions[dstID].remoteURL
@@ -1101,7 +1067,7 @@ func TestCodexDisconnectClearsStateAndTruncatesOptionsJSON(t *testing.T) {
 	}
 }
 
-func TestPTYTmuxSendKeysDashSeparatorAndWaitingPrompt(t *testing.T) {
+func TestPTYRexSendDashSeparatorAndWaitingPrompt(t *testing.T) {
 	t.Setenv("FLEET_AGY_APP_DATA_DIR", t.TempDir())
 	var cmds [][]string
 	d, err := New(Opts{
@@ -1118,10 +1084,10 @@ func TestPTYTmuxSendKeysDashSeparatorAndWaitingPrompt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.sendPTYText(t.Context(), ptyTarget{backend: agents.BackendTmux, pane: "%5"}, "-rf"); err != nil {
-		t.Fatalf("sendPTYText tmux failed: %v", err)
+	if err := d.sendPTYText(t.Context(), ptyTarget{backend: agents.BackendRex, session: "claude-work", block: "blk-5"}, "-rf"); err != nil {
+		t.Fatalf("sendPTYText rex failed: %v", err)
 	}
-	want := []string{"tmux", "send-keys", "-t", "%5", "-l", "--", "-rf"}
+	want := []string{"rex", "send", "-s", "claude-work", "-b", "blk-5", "--", "-rf"}
 	if len(cmds) != 1 || !slices.Equal(cmds[0], want) {
 		t.Fatalf("expected %v, got %v", want, cmds)
 	}

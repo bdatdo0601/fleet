@@ -106,7 +106,6 @@ func (h *ListenerHub) emitReactionSpawn(
 			"strategy":    chMap.Strategy,
 			"policy":      policy,
 			"repo_path":   chMap.RepoPath,
-			"use_tmux":    chMap.UseTmux,
 			"prompt":      FormatTaskPrompt(acctID, rev, msg, chMap, emMap),
 			"meta": map[string]string{
 				"account":      acctID,

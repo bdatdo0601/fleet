@@ -21,6 +21,7 @@ type NodeConn interface {
 type connectedNode struct {
 	device    string
 	conn      NodeConn
+	epoch     uint64
 	hello     NodeHello
 	connected time.Time
 	writeMu   sync.Mutex
@@ -45,9 +46,10 @@ type pendingRPC struct {
 
 // NodeBroker manages live `/v1/node/ws` connections and synchronous RPC calls to connected Macs.
 type NodeBroker struct {
-	mu      sync.Mutex
-	nodes   map[string]*connectedNode
-	pending map[string]pendingRPC
+	mu        sync.Mutex
+	nextEpoch uint64
+	nodes     map[string]*connectedNode
+	pending   map[string]pendingRPC
 }
 
 // NewNodeBroker constructs an empty NodeBroker.
@@ -90,13 +92,17 @@ func (b *NodeBroker) failPendingForConnLocked(conn NodeConn) {
 	}
 }
 
-// Register attaches a live node connection, replacing and closing any previous connection for device.
-func (b *NodeBroker) Register(device string, conn NodeConn, hello NodeHello) {
+// Register attaches a live node connection with a new monotonic conn_epoch, replacing and closing
+// any previous connection for device.
+func (b *NodeBroker) Register(device string, conn NodeConn, hello NodeHello) uint64 {
 	b.mu.Lock()
+	b.nextEpoch++
+	epoch := b.nextEpoch
 	old := b.nodes[device]
 	b.nodes[device] = &connectedNode{
 		device:    device,
 		conn:      conn,
+		epoch:     epoch,
 		hello:     hello,
 		connected: time.Now().UTC(),
 	}
@@ -107,6 +113,19 @@ func (b *NodeBroker) Register(device string, conn NodeConn, hello NodeHello) {
 	if old != nil && old.conn != conn {
 		_ = old.conn.Close()
 	}
+	return epoch
+}
+
+// IsActiveConn reports whether conn is still the current registered connection for device
+// and (when frameEpoch > 0) matches its assigned conn_epoch.
+func (b *NodeBroker) IsActiveConn(device string, conn NodeConn, frameEpoch uint64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cur := b.nodes[device]
+	if cur == nil || cur.conn != conn {
+		return false
+	}
+	return frameEpoch == 0 || cur.epoch == frameEpoch
 }
 
 // Unregister detaches conn if it is still the active connection for device.

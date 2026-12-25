@@ -83,13 +83,13 @@ describe('resolveSessionDeepLink for Antigravity', () => {
     }
   });
 
-  it('routes antigravity:tmux to Antigravity app for both new and legacy remote_ui', () => {
+  it('routes antigravity:rex without rex metadata to Antigravity app for both new and legacy remote_ui', () => {
     for (const remoteUI of ['antigravity_remote_control', 'none'] as const) {
       const link = resolveSessionDeepLink(
         {
-          session_id: 'laptop:antigravity:tmux-1',
+          session_id: 'laptop:antigravity:rex-no-meta',
           harness: 'antigravity',
-          backend: 'tmux',
+          backend: 'rex',
           full_raw_id: CONV_ID,
           remote_url: REX_URL,
           effective_capabilities: { remote_ui: remoteUI },

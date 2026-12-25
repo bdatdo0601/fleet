@@ -28,10 +28,10 @@ func nodeUsageText() string {
 	return `usage: fleet node [subcommand] [options]
 
 Daemon mode (default when no subcommand given):
-  fleet node [--backend auto|rex|tmux] [--policy auto|bypass|safe]
+  fleet node [--backend auto|rex] [--policy auto|bypass|safe]
 
 Service management (logged-in macOS gui/<uid> user agent):
-  install   [--backend auto|rex|tmux] [--policy auto|bypass|safe]
+  install   [--backend auto|rex] [--policy auto|bypass|safe]
   uninstall
   start
   stop
@@ -47,10 +47,10 @@ func nodeLogPath() string {
 func normalizeNodeBackend(raw string) (string, error) {
 	b := strings.ToLower(strings.TrimSpace(cmp.Or(raw, agents.BackendAuto)))
 	switch b {
-	case agents.BackendAuto, agents.BackendRex, agents.BackendTmux:
+	case agents.BackendAuto, agents.BackendRex:
 		return b, nil
 	default:
-		return "", fmt.Errorf("invalid --backend %q (expected auto, rex, or tmux)", raw)
+		return "", fmt.Errorf("invalid --backend %q (expected auto or rex)", raw)
 	}
 }
 
@@ -61,16 +61,12 @@ func buildNodeInstallArgs(instBin, pathEnv, backend string, pol session.Policy) 
 	}
 	var summary string
 	switch {
-	case backend == agents.BackendTmux:
-		summary = "tmux (forced)"
 	case backend == agents.BackendRex:
 		summary = "rex (forced)"
 	case binExistsInPathEnv("rex", pathEnv):
 		summary = "auto (agy=app, claude/codex=rex)"
-	case binExistsInPathEnv("tmux", pathEnv):
-		summary = "auto (agy=app, claude/codex=tmux)"
 	default:
-		summary = "auto (agy=app; install rex or tmux for claude/codex)"
+		summary = "auto (agy=app; install rex for claude/codex)"
 	}
 	return nodeArgs, summary
 }
@@ -102,14 +98,14 @@ func cmdNode(args []string, cio *IO) error {
 
 func cmdNodeRun(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("node", flag.ContinueOnError)
-	backendFlag := fs.String("backend", agents.BackendAuto, "default terminal backend (auto|rex|tmux)")
+	backendFlag := fs.String("backend", agents.BackendAuto, "default terminal backend (auto|rex)")
 	policyFlag := fs.String("policy", string(session.PolicyAuto), "fallback permission policy (auto|bypass|safe)")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) > 0 {
-		return fmt.Errorf("usage: fleet node [--backend auto|rex|tmux] [--policy auto|bypass|safe]")
+		return fmt.Errorf("usage: fleet node [--backend auto|rex] [--policy auto|bypass|safe]")
 	}
 	backend, err := normalizeNodeBackend(*backendFlag)
 	if err != nil {
@@ -216,14 +212,14 @@ func installNodeLaunchAgent(backendFlag, policyFlag, callerName string) (string,
 
 func cmdNodeInstall(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("node install", flag.ContinueOnError)
-	backendFlag := fs.String("backend", agents.BackendAuto, "default terminal backend (auto|rex|tmux)")
+	backendFlag := fs.String("backend", agents.BackendAuto, "default terminal backend (auto|rex)")
 	policyFlag := fs.String("policy", "", "fallback permission policy (auto|bypass|safe)")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) > 0 {
-		return fmt.Errorf("usage: fleet node install [--backend auto|rex|tmux] [--policy auto|bypass|safe]")
+		return fmt.Errorf("usage: fleet node install [--backend auto|rex] [--policy auto|bypass|safe]")
 	}
 	backendDesc, pathEnv, err := installNodeLaunchAgent(*backendFlag, *policyFlag, "node install")
 	if err != nil {

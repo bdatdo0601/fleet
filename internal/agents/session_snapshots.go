@@ -103,9 +103,11 @@ func applyExistingSessionRow(row *sessionRow, existing *sessionRow, state string
 		unmarshalSessionExternalLinksJSON(row.externalLinksJSON),
 		unmarshalSessionExternalLinksJSON(existing.externalLinksJSON),
 	))
+	if row.fallbackLinksJSON == "" || row.fallbackLinksJSON == "[]" {
+		row.fallbackLinksJSON = existing.fallbackLinksJSON
+	}
 	row.rexSession = cmp.Or(row.rexSession, existing.rexSession)
 	row.rexBlock = cmp.Or(row.rexBlock, existing.rexBlock)
-	row.tmuxPane = cmp.Or(row.tmuxPane, existing.tmuxPane)
 	if state == "closed" {
 		row.closeReason = cmp.Or(row.closeReason, existing.closeReason)
 	} else {
@@ -183,9 +185,9 @@ func mergeSnapshotFields(device, sid, shortID, normHarness, fullRaw, state, nowI
 		remoteURL:         sanitizeRemoteURL(snap.RemoteURL),
 		gitRemoteURL:      NormalizeGitRemoteWebURL(snap.GitRemoteURL),
 		externalLinksJSON: marshalSessionExternalLinksJSON(snap.ExternalLinks),
+		fallbackLinksJSON: marshalFallbackLinksJSON(snap.FallbackLinks),
 		rexSession:        strings.TrimSpace(snap.RexSession),
 		rexBlock:          strings.TrimSpace(snap.RexBlock),
-		tmuxPane:          strings.TrimSpace(snap.TmuxPane),
 		startedAt:         nowISO,
 		updatedAt:         nowISO,
 		stateChangedAt:    nowISO,
@@ -269,7 +271,7 @@ func upsertSessionRowLocked(tx *sql.Tx, row sessionRow) error {
 		   session_id, device, harness, backend, raw_id, full_raw_id, pid, cwd, repo, branch,
 		   state, stop_reason, close_reason, state_changed_at, pending_action_json, capabilities_json,
 		   title, name, custom_name, summary, git_status, git_diff_stat, transcript_path, live_progress_json, last_digest_json,
-		   turn_count, remote_url, git_remote_url, external_links_json, rex_session, rex_block, tmux_pane, started_at, updated_at
+		   turn_count, remote_url, git_remote_url, external_links_json, fallback_links_json, rex_session, rex_block, started_at, updated_at
 		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(session_id) DO UPDATE SET
 		   backend = excluded.backend, full_raw_id = excluded.full_raw_id, pid = excluded.pid,
@@ -282,13 +284,14 @@ func upsertSessionRowLocked(tx *sql.Tx, row sessionRow) error {
 		   live_progress_json = excluded.live_progress_json, last_digest_json = excluded.last_digest_json,
 		   turn_count = excluded.turn_count, remote_url = excluded.remote_url,
 		   git_remote_url = excluded.git_remote_url, external_links_json = excluded.external_links_json,
-		   rex_session = excluded.rex_session, rex_block = excluded.rex_block, tmux_pane = excluded.tmux_pane,
+		   fallback_links_json = excluded.fallback_links_json,
+		   rex_session = excluded.rex_session, rex_block = excluded.rex_block,
 		   updated_at = excluded.updated_at`,
 		row.sessionID, row.device, row.harness, row.backend, row.rawID, row.fullRawID, row.pid,
 		row.cwd, row.repo, row.branch, row.state, row.stopReason, row.closeReason, row.stateChangedAt,
 		row.pendingActionJSON, row.capabilitiesJSON, row.title, row.name, row.customName, row.summary,
 		row.gitStatus, row.gitDiffStat, row.transcriptPath, row.liveProgressJSON, row.lastDigestJSON, row.turnCount,
-		row.remoteURL, row.gitRemoteURL, row.externalLinksJSON, row.rexSession, row.rexBlock, row.tmuxPane, row.startedAt, row.updatedAt,
+		row.remoteURL, row.gitRemoteURL, row.externalLinksJSON, row.fallbackLinksJSON, row.rexSession, row.rexBlock, row.startedAt, row.updatedAt,
 	)
 	return err
 }
@@ -464,28 +467,25 @@ func (h *Hub) applyNodeEvent(device string, push NodeEventPush, onlyIfMissing bo
 	if err == nil && notifyTurn {
 		h.turnSubs.notify(sess.SessionID)
 	}
-	onTr := h.onTransition
-	onProgress := h.onProgress
-	onWatch := h.onWatchTriggered
-	if err == nil && tr != nil {
-		h.broadcastTransitionLocked(*tr)
+	if err == nil {
+		item := dispatchItem{
+			transition: tr,
+			triggers:   triggers,
+		}
+		if push.EventKind == EventProgressUpdate || push.Session.LiveProgress != nil || tr != nil || notifyTurn {
+			sCopy := sess
+			item.progress = &sCopy
+		}
+		if item.progress != nil || item.transition != nil || len(item.triggers) > 0 {
+			h.enqueueDispatchLocked(item)
+		}
 	}
 	h.mu.Unlock()
 
 	if err != nil {
 		return Session{}, err
 	}
-	if (push.EventKind == EventProgressUpdate || push.Session.LiveProgress != nil || tr != nil || notifyTurn) && onProgress != nil {
-		onProgress(sess)
-	}
-	if tr != nil && onTr != nil {
-		onTr(*tr)
-	}
-	if onWatch != nil {
-		for _, trig := range triggers {
-			onWatch(trig.Watch, trig.Event)
-		}
-	}
+	h.drainDispatcher()
 	return sess, nil
 }
 
@@ -558,22 +558,14 @@ func (h *Hub) ApplyNodeSnapshot(device string, snap NodeSnapshot) error {
 		}
 	}
 
-	onTr := h.onTransition
-	onWatch := h.onWatchTriggered
-	for _, tr := range transitions {
-		h.broadcastTransitionLocked(tr)
+	for i := range transitions {
+		tr := transitions[i]
+		h.enqueueDispatchLocked(dispatchItem{transition: &tr})
+	}
+	if len(allTriggers) > 0 {
+		h.enqueueDispatchLocked(dispatchItem{triggers: allTriggers})
 	}
 	h.mu.Unlock()
-
-	if onTr != nil {
-		for _, tr := range transitions {
-			onTr(tr)
-		}
-	}
-	if onWatch != nil {
-		for _, trig := range allTriggers {
-			onWatch(trig.Watch, trig.Event)
-		}
-	}
+	h.drainDispatcher()
 	return nil
 }

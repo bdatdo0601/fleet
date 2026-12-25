@@ -190,14 +190,19 @@ func SendClaudeSocketMessage(socketPath, token, text string) error {
 	return nil
 }
 
-// ProbeSocketLive reports whether a Unix domain socket path currently exists on disk.
+// ProbeSocketLive dials socketPath with a short timeout to verify an active listener
+// (avoiding stale socket files left behind by crashed processes).
 func ProbeSocketLive(socketPath string) bool {
 	p := strings.TrimSpace(socketPath)
 	if p == "" {
 		return false
 	}
-	fi, err := os.Stat(p)
-	return err == nil && !fi.IsDir()
+	conn, err := net.DialTimeout("unix", p, 250*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 func findBinaryInPath(name, pathEnv string) bool {
@@ -216,53 +221,21 @@ func findBinaryInPath(name, pathEnv string) bool {
 	return false
 }
 
-func cliBackendAvailability(backend, cliName string, hasCLI, hasRex, hasTmux bool) (bool, string) {
-	switch {
-	case !hasCLI:
-		return false, cliName + " CLI not installed"
-	case backend == agents.BackendRex && !hasRex:
-		return false, "rex not installed"
-	case backend == agents.BackendTmux && !hasTmux:
-		return false, "tmux not installed"
-	case backend == agents.BackendRex || backend == agents.BackendTmux:
-		return true, ""
-	default:
-		return false, ""
-	}
+// ProbeLocalProviders inspects registered harnesses to produce this node's advertised provider profiles.
+// ProbeLocalProviders inspects the local machine for installed harnesses and backends.
+func ProbeLocalProviders() []agents.ProviderProfile {
+	return ProbeLocalProvidersCtx(context.Background())
 }
 
-// ProbeLocalProviders inspects local binaries and apps to produce this node's advertised provider profiles.
-func ProbeLocalProviders() []agents.ProviderProfile {
+// ProbeLocalProvidersCtx inspects the local machine for installed harnesses and backends using ctx.
+func ProbeLocalProvidersCtx(ctx context.Context) []agents.ProviderProfile {
 	home, _ := os.UserHomeDir()
 	pathEnv := session.AugmentedPath(os.Getenv("PATH"), home)
 	hasRex := findBinaryInPath("rex", pathEnv)
-	hasTmux := findBinaryInPath("tmux", pathEnv)
-	hasClaude := findBinaryInPath("claude", pathEnv)
-	hasCodex := findBinaryInPath("codex", pathEnv)
-	hasAgy := findBinaryInPath("agy", pathEnv)
-	agyAppOK, agyAppWhy := session.AgyAppAvailable()
-	hasAgentAPI := FindAgentAPIBinary() != ""
 
-	profiles := agents.DefaultProviderProfiles()
-	for i := range profiles {
-		p := &profiles[i]
-		switch p.Provider {
-		case "antigravity":
-			if p.Backend == agents.BackendApp {
-				p.Available = agyAppOK
-				p.UnavailableWhy = agyAppWhy
-			} else {
-				p.Available, p.UnavailableWhy = cliBackendAvailability(p.Backend, "agy", hasAgy, hasRex, hasTmux)
-			}
-			if !hasAgentAPI {
-				p.FollowUpIdle.RequiresRuntimeCheck = true
-				p.QueueWhileBusy.RequiresRuntimeCheck = true
-			}
-		case "codex":
-			p.Available, p.UnavailableWhy = cliBackendAvailability(p.Backend, "codex", hasCodex, hasRex, hasTmux)
-		case "claude":
-			p.Available, p.UnavailableWhy = cliBackendAvailability(p.Backend, "claude", hasClaude, hasRex, hasTmux)
-		}
+	var profiles []agents.ProviderProfile
+	for _, reg := range RegisteredHarnesses() {
+		profiles = append(profiles, reg.ProbeProfiles(ctx, pathEnv, hasRex)...)
 	}
 	return profiles
 }

@@ -3,6 +3,7 @@ package core
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
@@ -16,6 +17,11 @@ import (
 
 // FollowUpSession validates effective capabilities and dispatches a follow-up prompt over WS RPC.
 func (f *Fleet) FollowUpSession(ctx context.Context, caller *registry.Device, from, target, message, mode string) (FollowUpResult, error) {
+	return f.FollowUpSessionIdempotent(ctx, caller, from, target, message, mode, "")
+}
+
+// FollowUpSessionIdempotent dispatches a capability-checked follow-up with optional idempotency_key deduplication.
+func (f *Fleet) FollowUpSessionIdempotent(ctx context.Context, caller *registry.Device, from, target, message, mode, idempotencyKey string) (FollowUpResult, error) {
 	if caller == nil {
 		return FollowUpResult{}, newFleetErr("caller authentication required", http.StatusUnauthorized)
 	}
@@ -37,6 +43,14 @@ func (f *Fleet) FollowUpSession(ctx context.Context, caller *registry.Device, fr
 	if !IsAdmin(caller) && sess.Device != caller.Name {
 		return FollowUpResult{}, newFleetErr(fmt.Sprintf("%s cannot control session on %s", caller.Name, sess.Device), http.StatusForbidden)
 	}
+	if idemKey := strings.TrimSpace(idempotencyKey); idemKey != "" {
+		if raw, hit, iErr := f.Agents.CheckRPCIdempotency(idemKey, "follow_up", sess.SessionID); iErr == nil && hit {
+			var cached FollowUpResult
+			if json.Unmarshal(raw, &cached) == nil {
+				return cached, nil
+			}
+		}
+	}
 	if capErr := agents.EvaluateFollowUpCapability(sess, normMode); capErr != nil {
 		return FollowUpResult{}, capErr
 	}
@@ -55,14 +69,15 @@ func (f *Fleet) FollowUpSession(ctx context.Context, caller *registry.Device, fr
 	defer cancel()
 	var rpcRes agents.NodeFollowUpResult
 	if err := f.Broker.Call(rpcCtx, sess.Device, agents.RPCNodeFollowUp, agents.NodeFollowUpParams{
-		SessionID: sess.SessionID,
-		Harness:   sess.Harness,
-		Backend:   sess.Backend,
-		FullRawID: sess.FullRawID,
-		PID:       sess.PID,
-		Message:   text,
-		Mode:      normMode,
-		From:      fromLabel,
+		SessionID:      sess.SessionID,
+		Harness:        sess.Harness,
+		Backend:        sess.Backend,
+		FullRawID:      sess.FullRawID,
+		PID:            sess.PID,
+		Message:        text,
+		Mode:           normMode,
+		From:           fromLabel,
+		IdempotencyKey: strings.TrimSpace(idempotencyKey),
 	}, &rpcRes); err != nil {
 		return FollowUpResult{}, err
 	}
@@ -70,13 +85,19 @@ func (f *Fleet) FollowUpSession(ctx context.Context, caller *registry.Device, fr
 	if rpcRes.Accepted {
 		_, _ = f.Agents.RecordSessionFollowUp(sess.SessionID, fromLabel, text, effMode, rpcRes.Via)
 	}
-	return FollowUpResult{
+	out := FollowUpResult{
 		SessionID: sess.SessionID,
 		Device:    sess.Device,
 		Accepted:  rpcRes.Accepted,
 		Via:       rpcRes.Via,
 		Mode:      effMode,
-	}, nil
+	}
+	if idemKey := strings.TrimSpace(idempotencyKey); idemKey != "" && out.Accepted {
+		if raw, mErr := json.Marshal(out); mErr == nil {
+			_ = f.Agents.RecordRPCIdempotency(idemKey, "follow_up", sess.SessionID, raw)
+		}
+	}
+	return out, nil
 }
 
 // RespondPendingSession validates effective capabilities and dispatches a pending permission/question response over WS RPC.
@@ -94,6 +115,14 @@ func (f *Fleet) RespondPendingSession(ctx context.Context, caller *registry.Devi
 	}
 	if !IsAdmin(caller) && sess.Device != caller.Name {
 		return RespondPendingResult{}, newFleetErr(fmt.Sprintf("%s cannot respond to session on %s", caller.Name, sess.Device), http.StatusForbidden)
+	}
+	if idemKey := strings.TrimSpace(req.IdempotencyKey); idemKey != "" {
+		if raw, hit, iErr := f.Agents.CheckRPCIdempotency(idemKey, "respond_pending", sess.SessionID); iErr == nil && hit {
+			var cached RespondPendingResult
+			if json.Unmarshal(raw, &cached) == nil {
+				return cached, nil
+			}
+		}
 	}
 	if capErr := agents.EvaluateRespondPendingCapability(sess, req.ActionID); capErr != nil {
 		return RespondPendingResult{}, capErr
@@ -113,27 +142,34 @@ func (f *Fleet) RespondPendingSession(ctx context.Context, caller *registry.Devi
 	defer cancel()
 	var rpcRes agents.NodeRespondPendingResult
 	if err := f.Broker.Call(rpcCtx, sess.Device, agents.RPCNodeRespondPending, agents.NodeRespondPendingParams{
-		SessionID:   sess.SessionID,
-		Harness:     sess.Harness,
-		Backend:     sess.Backend,
-		FullRawID:   sess.FullRawID,
-		PID:         sess.PID,
-		ActionID:    actionID,
-		Decision:    normDec,
-		Answer:      strings.TrimSpace(req.Answer),
-		OptionIndex: req.OptionIndex,
-		From:        cmp.Or(strings.TrimSpace(from), strings.TrimSpace(req.From), caller.Name),
+		SessionID:      sess.SessionID,
+		Harness:        sess.Harness,
+		Backend:        sess.Backend,
+		FullRawID:      sess.FullRawID,
+		PID:            sess.PID,
+		ActionID:       actionID,
+		Decision:       normDec,
+		Answer:         strings.TrimSpace(req.Answer),
+		OptionIndex:    req.OptionIndex,
+		From:           cmp.Or(strings.TrimSpace(from), strings.TrimSpace(req.From), caller.Name),
+		IdempotencyKey: strings.TrimSpace(req.IdempotencyKey),
 	}, &rpcRes); err != nil {
 		return RespondPendingResult{}, err
 	}
-	return RespondPendingResult{
+	out := RespondPendingResult{
 		SessionID: sess.SessionID,
 		Device:    sess.Device,
 		Accepted:  rpcRes.Accepted,
 		Via:       rpcRes.Via,
 		ActionID:  cmp.Or(rpcRes.ActionID, actionID),
 		Decision:  cmp.Or(rpcRes.Decision, normDec),
-	}, nil
+	}
+	if idemKey := strings.TrimSpace(req.IdempotencyKey); idemKey != "" && out.Accepted {
+		if raw, mErr := json.Marshal(out); mErr == nil {
+			_ = f.Agents.RecordRPCIdempotency(idemKey, "respond_pending", sess.SessionID, raw)
+		}
+	}
+	return out, nil
 }
 
 // AskSession dispatches a capability-checked follow-up and waits for the target's next TurnDigest final response.

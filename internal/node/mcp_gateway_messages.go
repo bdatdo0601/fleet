@@ -34,6 +34,12 @@ type messageGatewayArgs struct {
 	TopicID        string   `json:"topic_id"`
 	TimeoutSeconds *float64 `json:"timeout_seconds"`
 	Name           string   `json:"name"`
+	IdempotencyKey string   `json:"idempotency_key"`
+	Decisions      []string `json:"decisions"`
+	Constraints    []string `json:"constraints"`
+	OpenQuestions  []string `json:"open_questions"`
+	ArtifactRefs   []string `json:"artifact_refs"`
+	Outcome        string   `json:"outcome"`
 }
 
 func (d *Daemon) callGatewayMessage(ctx context.Context, rawArgs json.RawMessage, meta mcpCallerMeta) (any, error) {
@@ -71,11 +77,15 @@ func (d *Daemon) callGatewayMessageFollowUp(ctx context.Context, a messageGatewa
 			from, _ = d.resolveGatewayCallerSession(ctx, meta, a.SessionID)
 		}
 	}
-	return d.callGatewayAPI(ctx, http.MethodPost, "/v1/sessions/"+url.PathEscape(target)+"/follow-up", map[string]any{
+	body := map[string]any{
 		"message": a.Message,
 		"mode":    a.Mode,
 		"from":    from,
-	}, 30*time.Second)
+	}
+	if k := strings.TrimSpace(a.IdempotencyKey); k != "" {
+		body["idempotency_key"] = k
+	}
+	return d.callGatewayAPI(ctx, http.MethodPost, "/v1/sessions/"+url.PathEscape(target)+"/follow-up", body, 30*time.Second)
 }
 
 func (d *Daemon) callGatewayMessageAsk(ctx context.Context, a messageGatewayArgs) (any, error) {
@@ -141,11 +151,17 @@ func (d *Daemon) callGatewayMessageHandoff(ctx context.Context, a messageGateway
 		return nil, rErr
 	}
 	body := map[string]any{
-		"message":   a.Message,
-		"next_step": a.NextStep,
-		"status":    a.Status,
-		"channel":   a.Channel,
-		"topic_id":  a.TopicID,
+		"message":         a.Message,
+		"next_step":       a.NextStep,
+		"status":          a.Status,
+		"channel":         a.Channel,
+		"topic_id":        a.TopicID,
+		"decisions":       a.Decisions,
+		"constraints":     a.Constraints,
+		"open_questions":  a.OpenQuestions,
+		"artifact_refs":   a.ArtifactRefs,
+		"outcome":         a.Outcome,
+		"idempotency_key": strings.TrimSpace(a.IdempotencyKey),
 	}
 	if sid != "" {
 		return d.callGatewayAPI(ctx, http.MethodPost, "/v1/sessions/"+url.PathEscape(sid)+"/handoff", body, 30*time.Second)

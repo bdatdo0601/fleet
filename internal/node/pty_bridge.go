@@ -23,26 +23,16 @@ import (
 type RunCaptureCmdFn func(ctx context.Context, cmd []string) (stdout, stderr string, exitCode int)
 
 type ptyTarget struct {
-	backend string // "rex" | "tmux"
+	backend string // "rex"
 	session string
 	block   string
-	pane    string
 }
 
 func (t ptyTarget) valid() bool {
-	if t.backend == agents.BackendRex {
-		return t.session != "" || t.block != ""
-	}
-	if t.backend == agents.BackendTmux {
-		return t.pane != ""
-	}
-	return false
+	return t.backend == agents.BackendRex && (t.session != "" || t.block != "")
 }
 
 func (t ptyTarget) via() string {
-	if t.backend == agents.BackendTmux {
-		return "tmux_pty"
-	}
 	return "rex_pty"
 }
 
@@ -67,21 +57,8 @@ func readRexBlockFromState(harness, name string) string {
 }
 
 func resolvePTYTarget(ts *trackedSession) (ptyTarget, bool) {
-	if ts == nil {
+	if ts == nil || ts.backend == agents.BackendApp {
 		return ptyTarget{}, false
-	}
-	if ts.backend == agents.BackendStandalone || ts.backend == agents.BackendApp {
-		return ptyTarget{}, false
-	}
-	if ts.backend == agents.BackendTmux || ts.tmuxPane != "" {
-		pane := strings.TrimSpace(ts.tmuxPane)
-		if pane == "" && ts.name != "" {
-			if spec, err := session.GetSpec(ts.harness); err == nil {
-				pane = "=" + spec.Prefix + ts.name
-			}
-		}
-		tgt := ptyTarget{backend: agents.BackendTmux, pane: pane}
-		return tgt, tgt.valid()
 	}
 	if ts.rexSession != "" || ts.rexBlock != "" {
 		tgt := ptyTarget{backend: agents.BackendRex, session: ts.rexSession, block: ts.rexBlock}
@@ -141,15 +118,10 @@ func tailLines(s string, maxLines int) string {
 }
 
 func (d *Daemon) capturePTYLines(ctx context.Context, tgt ptyTarget, maxLines int) (string, error) {
-	var cmd []string
-	switch tgt.backend {
-	case agents.BackendRex:
-		cmd = append([]string{"rex", "capture", "--trim"}, rexScopeFlags(tgt)...)
-	case agents.BackendTmux:
-		cmd = []string{"tmux", "capture-pane", "-t", tgt.pane, "-p", "-S", fmt.Sprintf("-%d", maxLines)}
-	default:
+	if tgt.backend != agents.BackendRex {
 		return "", fmt.Errorf("unsupported PTY backend %q", tgt.backend)
 	}
+	cmd := append([]string{"rex", "capture", "--trim"}, rexScopeFlags(tgt)...)
 	stdout, stderr, rc := d.runCaptureCmd(ctx, cmd)
 	if rc != 0 {
 		return "", fmt.Errorf("%s capture exited %d: %s", tgt.backend, rc, cmp.Or(stderr, "unknown error"))
@@ -266,7 +238,7 @@ func (d *Daemon) probeAntigravityRemoteURL(ctx context.Context, ts *trackedSessi
 	switch ts.backend {
 	case agents.BackendApp:
 		return d.probeAntigravityAppRemoteURL(ctx, ts)
-	case agents.BackendRex, agents.BackendTmux:
+	case agents.BackendRex:
 		return d.probeAntigravityCLIRemoteURL(ctx, ts)
 	default:
 		return ""
@@ -292,50 +264,36 @@ func (d *Daemon) sendPTYText(ctx context.Context, tgt ptyTarget, text string) er
 	if text == "" {
 		return nil
 	}
-	switch tgt.backend {
-	case agents.BackendRex:
-		sendCmd := append([]string{"rex", "send"}, rexScopeFlags(tgt)...)
-		if strings.HasPrefix(text, "-") {
-			sendCmd = append(sendCmd, "--")
-		}
-		sendCmd = append(sendCmd, text)
-		if rc, detail := d.runDeliveryCmd(ctx, sendCmd); rc != 0 {
-			return fmt.Errorf("rex send failed (%d): %s", rc, detail)
-		}
-		return nil
-	case agents.BackendTmux:
-		if rc, detail := d.runDeliveryCmd(ctx, []string{"tmux", "send-keys", "-t", tgt.pane, "-l", "--", text}); rc != 0 {
-			return fmt.Errorf("tmux send-keys failed (%d): %s", rc, detail)
-		}
-		return nil
-	default:
+	if tgt.backend != agents.BackendRex {
 		return fmt.Errorf("unsupported PTY backend %q", tgt.backend)
 	}
+	sendCmd := append([]string{"rex", "send"}, rexScopeFlags(tgt)...)
+	if strings.HasPrefix(text, "-") {
+		sendCmd = append(sendCmd, "--")
+	}
+	sendCmd = append(sendCmd, text)
+	if rc, detail := d.runDeliveryCmd(ctx, sendCmd); rc != 0 {
+		return fmt.Errorf("rex send failed (%d): %s", rc, detail)
+	}
+	return nil
 }
 
-func (d *Daemon) sendPTYKey(ctx context.Context, tgt ptyTarget, rexKey, tmuxKey string) error {
-	switch tgt.backend {
-	case agents.BackendRex:
-		keyCmd := append(append([]string{"rex", "send-key"}, rexScopeFlags(tgt)...), rexKey)
-		if rc, detail := d.runDeliveryCmd(ctx, keyCmd); rc != 0 {
-			return fmt.Errorf("rex send-key %s failed (%d): %s", rexKey, rc, detail)
-		}
-		return nil
-	case agents.BackendTmux:
-		if rc, detail := d.runDeliveryCmd(ctx, []string{"tmux", "send-keys", "-t", tgt.pane, tmuxKey}); rc != 0 {
-			return fmt.Errorf("tmux send-keys %s failed (%d): %s", tmuxKey, rc, detail)
-		}
-		return nil
-	default:
+func (d *Daemon) sendPTYKey(ctx context.Context, tgt ptyTarget, rexKey string) error {
+	if tgt.backend != agents.BackendRex {
 		return fmt.Errorf("unsupported PTY backend %q", tgt.backend)
 	}
+	keyCmd := append(append([]string{"rex", "send-key"}, rexScopeFlags(tgt)...), rexKey)
+	if rc, detail := d.runDeliveryCmd(ctx, keyCmd); rc != 0 {
+		return fmt.Errorf("rex send-key %s failed (%d): %s", rexKey, rc, detail)
+	}
+	return nil
 }
 
 func (d *Daemon) sendPTYTextAndEnter(ctx context.Context, tgt ptyTarget, text string) error {
 	if err := d.sendPTYText(ctx, tgt, text); err != nil {
 		return err
 	}
-	return d.sendPTYKey(ctx, tgt, "enter", "Enter")
+	return d.sendPTYKey(ctx, tgt, "enter")
 }
 
 func (d *Daemon) ptyMenuPause(ctx context.Context) {
@@ -351,7 +309,7 @@ func (d *Daemon) ptyMenuPause(ctx context.Context) {
 }
 
 func (d *Daemon) sendPTYEscape(ctx context.Context, tgt ptyTarget) error {
-	return d.sendPTYKey(ctx, tgt, "escape", "Escape")
+	return d.sendPTYKey(ctx, tgt, "escape")
 }
 
 func looksLikeWaitingPrompt(screen string) bool {
@@ -439,19 +397,28 @@ func findCustomAnswerOptionIndex(screen string) int {
 	return fallback
 }
 
+func (d *Daemon) ptyDecisionCapError(ts *trackedSession, sessionID, code, reason string, fallbackLinks []agents.FallbackLink) *agents.CapabilityError {
+	return &agents.CapabilityError{
+		Code:          code,
+		Provider:      ts.harness,
+		Backend:       ts.backend,
+		Device:        d.device,
+		SessionID:     sessionID,
+		Capability:    "remote_approve",
+		SessionState:  ts.state,
+		Reason:        reason,
+		FallbackLinks: fallbackLinks,
+	}
+}
+
 func (d *Daemon) sendPTYDecision(ctx context.Context, ts *trackedSession, tgt ptyTarget, p agents.NodeRespondPendingParams) (agents.NodeRespondPendingResult, *agents.CapabilityError) {
+	fallbackLinks := d.buildFallbackLinks(ts)
 	screen, err := d.capturePTYTail(ctx, tgt)
 	if err != nil {
-		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
-			Code:         agents.ErrCodeCapabilityUnavailable,
-			Provider:     ts.harness,
-			Backend:      ts.backend,
-			Device:       d.device,
-			SessionID:    p.SessionID,
-			Capability:   "remote_approve",
-			SessionState: ts.state,
-			Reason:       fmt.Sprintf("could not verify terminal prompt before replying: %v", err),
-		}
+		return agents.NodeRespondPendingResult{}, d.ptyDecisionCapError(
+			ts, p.SessionID, agents.ErrCodeCapabilityUnavailable,
+			fmt.Sprintf("could not verify terminal prompt before replying: %v", err), fallbackLinks,
+		)
 	}
 	if strings.TrimSpace(screen) == "" || !looksLikeWaitingPrompt(screen) {
 		if p.ActionID != "" {
@@ -459,16 +426,10 @@ func (d *Daemon) sendPTYDecision(ctx context.Context, ts *trackedSession, tgt pt
 		} else {
 			d.clearPendingActionOptimistic(ts.rawID)
 		}
-		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
-			Code:         agents.ErrCodeActionResolved,
-			Provider:     ts.harness,
-			Backend:      ts.backend,
-			Device:       d.device,
-			SessionID:    p.SessionID,
-			Capability:   "remote_approve",
-			SessionState: ts.state,
-			Reason:       "terminal screen does not show an active permission or question prompt (it may already have been answered locally)",
-		}
+		return agents.NodeRespondPendingResult{}, d.ptyDecisionCapError(
+			ts, p.SessionID, agents.ErrCodeActionResolved,
+			"terminal screen does not show an active permission or question prompt (it may already have been answered locally)", fallbackLinks,
+		)
 	}
 
 	var sendErr error
@@ -481,16 +442,10 @@ func (d *Daemon) sendPTYDecision(ctx context.Context, ts *trackedSession, tgt pt
 		}
 	case agents.DecisionApproveSession:
 		if !looksLikeSessionApproveOption(screen) {
-			return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
-				Code:         agents.ErrCodeCapabilityUnavailable,
-				Provider:     ts.harness,
-				Backend:      ts.backend,
-				Device:       d.device,
-				SessionID:    p.SessionID,
-				Capability:   "remote_approve",
-				SessionState: ts.state,
-				Reason:       "session-wide approval option is not visible in the current terminal prompt",
-			}
+			return agents.NodeRespondPendingResult{}, d.ptyDecisionCapError(
+				ts, p.SessionID, agents.ErrCodeCapabilityUnavailable,
+				"session-wide approval option is not visible in the current terminal prompt", fallbackLinks,
+			)
 		}
 		sendErr = d.sendPTYTextAndEnter(ctx, tgt, "2")
 	case agents.DecisionDeny, agents.DecisionCancel:
@@ -514,39 +469,22 @@ func (d *Daemon) sendPTYDecision(ctx context.Context, ts *trackedSession, tgt pt
 			}
 			sendErr = d.sendPTYTextAndEnter(ctx, tgt, ans)
 		default:
-			return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
-				Code:       agents.ErrCodeCapabilityUnavailable,
-				Provider:   ts.harness,
-				Backend:    ts.backend,
-				Device:     d.device,
-				SessionID:  p.SessionID,
-				Capability: "remote_approve",
-				Reason:     "answer or option_index is required for answer decision",
-			}
+			return agents.NodeRespondPendingResult{}, d.ptyDecisionCapError(
+				ts, p.SessionID, agents.ErrCodeCapabilityUnavailable,
+				"answer or option_index is required for answer decision", fallbackLinks,
+			)
 		}
 	default:
-		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
-			Code:       agents.ErrCodeCapabilityUnsupported,
-			Provider:   ts.harness,
-			Backend:    ts.backend,
-			Device:     d.device,
-			SessionID:  p.SessionID,
-			Capability: "remote_approve",
-			Reason:     fmt.Sprintf("unsupported decision %q", p.Decision),
-		}
+		return agents.NodeRespondPendingResult{}, d.ptyDecisionCapError(
+			ts, p.SessionID, agents.ErrCodeCapabilityUnsupported,
+			fmt.Sprintf("unsupported decision %q", p.Decision), fallbackLinks,
+		)
 	}
 
 	if sendErr != nil {
-		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
-			Code:         agents.ErrCodeCapabilityUnavailable,
-			Provider:     ts.harness,
-			Backend:      ts.backend,
-			Device:       d.device,
-			SessionID:    p.SessionID,
-			Capability:   "remote_approve",
-			SessionState: ts.state,
-			Reason:       sendErr.Error(),
-		}
+		return agents.NodeRespondPendingResult{}, d.ptyDecisionCapError(
+			ts, p.SessionID, agents.ErrCodeCapabilityUnavailable, sendErr.Error(), fallbackLinks,
+		)
 	}
 
 	d.clearPendingActionOptimistic(ts.rawID)

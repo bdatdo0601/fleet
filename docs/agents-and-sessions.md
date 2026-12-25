@@ -10,7 +10,7 @@ See also: [Chat Sessions Drawer Design](chat-sessions-drawer-design.md) · [Comm
 
 `fleet serve` brokers live session discovery, ACP v2-shaped filtered events, on-demand artifact/transcript reads, watches, and capability-checked control in `~/.fleet/agents.db` on the lighthouse across all active Macs (`admin` and `managed` alike).
 
-- **`fleet node` per-Mac daemon:** Each Mac runs `fleet node` (`fleet node install`, per-user `gui/<uid>` LaunchAgent `io.github.bdatdo0601.fleet.node`) maintaining a persistent WebSocket control plane (`/v1/node/ws`) to the lighthouse, receiving local UDS lifecycle hooks (`fleet agent-hook`), reconciling live provider state (`claude`, `codex`, `antigravity` across `app`, `rex`, and `tmux` backends), and serving on-demand diff/artifact/transcript RPCs (`node.read_artifact`, `node.follow_up`, `node.respond_pending`, `node.spawn`, `node.close`).
+- **`fleet node` per-Mac daemon:** Each Mac runs `fleet node` (`fleet node install`, per-user `gui/<uid>` LaunchAgent `io.github.bdatdo0601.fleet.node`) maintaining a persistent Session v3 WebSocket control plane (`/v1/node/ws`, `protocol_version: 3` with `conn_epoch` fencing) to the lighthouse, receiving local UDS lifecycle hooks (`fleet agent-hook`), reconciling live provider state (`claude`, `codex`, `antigravity` across `app` and `rex` backends), and serving on-demand diff/artifact/transcript RPCs (`node.read_artifact`, `node.follow_up`, `node.respond_pending`, `node.spawn`, `node.close`).
 - **Auto-configured everywhere:** `fleet init`, `fleet join`, and `fleet sync` register `fleet mcp bridge --harness <name>` as a thin stdio-to-UDS MCP forwarder alongside lifecycle hook handlers and canonical core skills (`~/.local/share/fleet/skills`) for whichever harnesses exist on each Mac (**Claude Code**, **Codex CLI**, and **Antigravity**). Run `fleet mcp status` or `fleet mcp install` to inspect or refresh manually. In Codex CLI, approve new hook entries once via `/hooks` when prompted.
 - **Friendly session names & titles:** Sessions automatically pick up harness titles (Claude `customTitle`/`aiTitle`, Codex `thread_name`, Antigravity `conversation_summaries`) and derive short handles (`name`), or can be renamed anytime with `fleet agents rename`. Peer tools accept `name`, `device/name`, `title`, short ID, or `session_id`.
 - **Permission, question & capability tracking:** Sessions report `working`, `waiting_permission`, `waiting_question`, `waiting_process`, `idle`, or `closed`, alongside `pending_action` metadata, last `TurnDigest`, and `effective_capabilities` (`follow_up_idle`, `queue_while_busy`, `steer_mid_turn`, `remote_approve`, `live_stream`, `turn_reply_capture`). Follow-ups validate against live provider capabilities upfront and return structured error JSON (`capability_unsupported`, `capability_unavailable`, `session_blocked`, `device_offline`, `session_closed`, `action_already_resolved`) when a path is unavailable.
@@ -25,7 +25,7 @@ See also: [Chat Sessions Drawer Design](chat-sessions-drawer-design.md) · [Comm
 
 When you spawn a chat in the ChatGPT app or Codex Desktop (`codex app-server`), `fleet node` creates a matching Fleet session and opens an attached Rex terminal (`codex resume --remote unix://`) when Rex is running. When you spawn a session in Claude Desktop (`Claude.app`) or `claude remote-control`, Fleet hooks track it as a `claude:app` session with live JSONL streaming.
 
-Archiving or deleting a thread in Codex/ChatGPT or archiving a Claude session (`~/.claude/projects/<project>/<id>/archived.json` or Claude Desktop metadata) closes the matching Fleet session and stops any managed Rex or tmux terminal. Closing a Codex or Claude session in Fleet (including `fleet session <harness> kill` and `kill-all`) archives the matching thread or transcript mark while keeping history on disk. Closing a Fleet-managed Codex Rex session (killing the Rex session or exiting Codex) also closes the matching Fleet session and archives the Codex thread. Closing the Codex window without archiving or closing only a Rex window leaves managed sessions running.
+Archiving or deleting a thread in Codex/ChatGPT or archiving a Claude session (`~/.claude/projects/<project>/<id>/archived.json` or Claude Desktop metadata) closes the matching Fleet session and stops any managed Rex terminal. Closing a Codex or Claude session in Fleet (including `fleet session <harness> kill` and `kill-all`) archives the matching thread or transcript mark while keeping history on disk. Closing a Fleet-managed Codex Rex session (killing the Rex session or exiting Codex) also closes the matching Fleet session and archives the Codex thread (persisting pending archives to `sessions.json` and replaying them on the next `codex app-server` handshake if offline). Closing the Codex window without archiving or closing only a Rex window leaves managed sessions running.
 
 To archive a Codex chat from Fleet, the node needs a thread UUID and access to the local Codex app server. If the archive request fails, Fleet logs a warning and still closes the terminal. An offline node cannot archive a Codex thread.
 
@@ -61,15 +61,15 @@ The lighthouse stores a canonical communication style guide at `_agent/STYLE.md`
 
 - **Prerequisite check & setup:**
   ```bash
-  fleet session setup --check    # inspect tmux, rex, CLIs, tmux extended-keys, and hooks
-  fleet session setup            # install missing tmux via brew and configure hooks
+  fleet session setup --check    # inspect rex, CLIs, and hooks
+  fleet session setup            # configure hooks and verify Rex prerequisite
   ```
-- **Interactive sessions (`agy` defaults to the Antigravity desktop app so sessions sync to desktop & phone, with `--rex` / `--tmux` optional; `claude` and `codex` default to Rex with a split terminal pane in the same directory, or `--tmux`):**
+- **Interactive sessions (`agy` defaults to the Antigravity desktop app so sessions sync to desktop & phone, with `--rex` optional; `claude` and `codex` run in Rex with a split terminal pane in the same directory):**
   ```bash
   fleet session agy start my-task ~/workspace/repo       # Antigravity app (syncs to desktop & phone)
   fleet session agy start --rex my-task ~/workspace/repo # Rex CLI session (optional)
   fleet session claude start my-task ~/workspace/repo
-  fleet session codex start --tmux my-task ~/workspace/repo
+  fleet session codex start my-task ~/workspace/repo
   fleet session claude attach my-task
   fleet session claude list
   fleet session claude resume my-task ~/workspace/repo <SESSION_UUID>
@@ -79,12 +79,12 @@ The lighthouse stores a canonical communication style guide at `_agent/STYLE.md`
   ```
 - **Task-seeded sessions (`start-task`):** Reads a multiline prompt from stdin and launches safely:
   - `claude`: `--permission-mode manual --remote-control <NAME>` (manual tool approvals)
-  - `agy`: submits a native conversation to the Antigravity app by default (or `--sandbox --mode plan --remote-control --prompt-interactive <PROMPT>` with `--rex` / `--tmux`)
+  - `agy`: submits a native conversation to the Antigravity app by default (or `--sandbox --mode plan --remote-control --prompt-interactive <PROMPT>` with `--rex`)
   - `codex`: `-s workspace-write -a on-request` (workspace-write sandbox, on-request approvals) and automatically starts `codex remote-control` (sharing `codex app-server daemon` with the mobile app; disable Remote Control in Codex Desktop Settings if Desktop holds the host's slot)
 
 ### Cutover from shell launchers (`claude-session` / `agy-session`)
 
-`fleet session` preserves the exact tmux session prefixes (`claude-`, `agy-`), Rex labels, and pane metadata options (`@claude_session`, `@agy_session`, `@claude_exit_option`, `@agy_exit_option`, `@agy_managed`) used by the chezmoi scripts.
+`fleet session` preserves the exact Rex session prefixes (`claude-`, `agy-`, `codex-`) and state files used by the chezmoi scripts.
 
 1. Upgrade `fleet` everywhere (`fleet sync` on the lighthouse and target Macs).
 2. Run `fleet session setup` on each Mac to update `~/.gemini/config/hooks.json` (`agy-session` entry) to call `fleet session agy __hook`.

@@ -193,20 +193,19 @@ func applyCodexBindingLocked(ts *trackedSession, b session.CodexManagedBinding) 
 	}
 	changed = setIfChanged(&ts.rexSession, b.RexSession) || changed
 	changed = setIfChanged(&ts.rexBlock, b.RexBlock) || changed
-	changed = setIfChanged(&ts.tmuxPane, b.TmuxPane) || changed
 	return changed
 }
 
 func (d *Daemon) upsertCodexAppThreadLocked(info codexThreadInfo, binding session.CodexManagedBinding, hasBinding bool) (persistSeq uint64, persistData []byte, hasTerminal, needGit bool) {
 	ts, exists := d.sessions[info.id]
 	if !exists {
-		backend := agents.BackendApp
-		if strings.EqualFold(info.source, "cli") {
-			backend = agents.BackendStandalone
+		if !hasBinding && strings.EqualFold(info.source, "cli") {
+			// Session v3 drops unmanaged standalone CLI sessions.
+			return 0, nil, false, false
 		}
 		ts = &trackedSession{
 			harness:        session.HarnessCodex,
-			backend:        backend,
+			backend:        agents.BackendApp,
 			rawID:          info.id,
 			cwd:            info.cwd,
 			repo:           agents.RepoNameFromPath(info.cwd),
@@ -219,7 +218,6 @@ func (d *Daemon) upsertCodexAppThreadLocked(info codexThreadInfo, binding sessio
 			applyCodexBindingLocked(ts, binding)
 		}
 		d.sessions[info.id] = ts
-		d.coalescePIDPlaceholdersLocked(ts, nil, info.transcriptPath)
 		d.enqueueEventLocked(agents.NodeEventPush{
 			Session:   d.toSnapshot(ts),
 			EventKind: agents.EventStateUpdate,
@@ -242,8 +240,7 @@ func (d *Daemon) upsertCodexAppThreadLocked(info codexThreadInfo, binding sessio
 			persistSeq, persistData = d.snapshotPersistLocked()
 		}
 	}
-	hasTerminal = ts.rexSession != "" || ts.rexBlock != "" || ts.tmuxPane != "" ||
-		ts.backend == agents.BackendRex || ts.backend == agents.BackendTmux
+	hasTerminal = ts.rexSession != "" || ts.rexBlock != "" || ts.backend == agents.BackendRex
 	return persistSeq, persistData, hasTerminal, needGit
 }
 

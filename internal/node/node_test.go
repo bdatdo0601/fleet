@@ -172,10 +172,7 @@ func TestDaemonClaudeDynamicProbeAndSpawnBackendValidation(t *testing.T) {
 			deliveredText = text
 			return nil
 		},
-		StartSessionFn: func(o session.StartOpts) (string, error) {
-			if o.UseTmux {
-				return agents.BackendTmux, nil
-			}
+		StartSessionFn: func(_ session.StartOpts) (string, error) {
 			return agents.BackendRex, nil
 		},
 	})
@@ -225,15 +222,15 @@ func TestDaemonClaudeDynamicProbeAndSpawnBackendValidation(t *testing.T) {
 		t.Fatalf("unexpected delivered text: %q", deliveredText)
 	}
 
-	// Spawn with explicit tmux backend succeeds; claude:app fails fast with capability_unsupported.
+	// Spawn with rex backend succeeds; claude:app fails fast with capability_unsupported.
 	spRes, spCapErr, spErr := d.execSpawn(t.Context(), agents.NodeSpawnParams{
 		Harness:  "claude",
-		Backend:  agents.BackendTmux,
+		Backend:  agents.BackendRex,
 		Name:     "worker-1",
 		RepoPath: t.TempDir(),
 	})
-	if spErr != nil || spCapErr != nil || spRes.Backend != agents.BackendTmux {
-		t.Fatalf("expected tmux spawn, got res=%+v capErr=%v err=%v", spRes, spCapErr, spErr)
+	if spErr != nil || spCapErr != nil || spRes.Backend != agents.BackendRex {
+		t.Fatalf("expected rex spawn, got res=%+v capErr=%v err=%v", spRes, spCapErr, spErr)
 	}
 	_, spCapErr, _ = d.execSpawn(t.Context(), agents.NodeSpawnParams{
 		Harness:  "claude",
@@ -323,7 +320,16 @@ func TestDaemonFiltersAndPurgesAgySubagentSessions(t *testing.T) {
 
 	ctx := t.Context()
 	go func() { _ = d.Run(ctx) }()
-	time.Sleep(50 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		d.mu.Lock()
+		connected := d.outGen > 0
+		d.mu.Unlock()
+		if connected {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	// 1. Subagent flag already true on first hook -> ProcessHook drops it before tracking/sending.
 	mu.Lock()
@@ -354,8 +360,15 @@ func TestDaemonFiltersAndPurgesAgySubagentSessions(t *testing.T) {
 		CWD:     t.TempDir(),
 		State:   "working",
 	})
-	time.Sleep(50 * time.Millisecond)
-	allBefore, _ := hub.ListSessions("", "", "", "", true)
+	var allBefore []agents.Session
+	waitBefore := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitBefore) {
+		allBefore, _ = hub.ListSessions("", "", "", "", true)
+		if len(allBefore) == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 	if len(allBefore) != 1 || allBefore[0].FullRawID != "sub-late" {
 		t.Fatalf("expected sub-late seeded before flag flips, got %+v", allBefore)
 	}
@@ -364,9 +377,15 @@ func TestDaemonFiltersAndPurgesAgySubagentSessions(t *testing.T) {
 	isSub = true
 	mu.Unlock()
 	d.Reconcile(t.Context())
-	time.Sleep(50 * time.Millisecond)
-
-	allAfter, _ := hub.ListSessions("", "", "", "", true)
+	var allAfter []agents.Session
+	waitAfter := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitAfter) {
+		allAfter, _ = hub.ListSessions("", "", "", "", true)
+		if len(allAfter) == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 	if len(allAfter) != 0 {
 		t.Fatalf("expected sub-late purged completely from Hub on Reconcile, got %+v", allAfter)
 	}
@@ -1370,7 +1389,7 @@ func TestDaemonCoalescesPIDFallbackAndUUIDHooks(t *testing.T) {
 		return d
 	}
 
-	// 1. pid-<pid> arriving AFTER real UUID coalesces into UUID without creating a duplicate session.
+	// 1. pid-<pid> hooks are dropped in Session v3 (no placeholder session created).
 	d := newDaemon("s1")
 	d.ProcessHook(t.Context(), HookEnvelope{
 		Harness: "codex", Backend: agents.BackendRex, Event: "SessionStart",
@@ -1387,10 +1406,10 @@ func TestDaemonCoalescesPIDFallbackAndUUIDHooks(t *testing.T) {
 	_, hasPID := d.sessions["pid-42471"]
 	d.mu.Unlock()
 	if count != 1 || !hasUUID || hasPID {
-		t.Fatalf("expected pid-42471 to coalesce into UUID session, count=%d hasUUID=%v hasPID=%v", count, hasUUID, hasPID)
+		t.Fatalf("expected pid-42471 hook to be dropped, count=%d hasUUID=%v hasPID=%v", count, hasUUID, hasPID)
 	}
 
-	// 2. Real UUID arriving AFTER pid-<pid> adopts metadata and closes the pid-<pid> row with coalesced_pid_session.
+	// 2. pid-<pid> arriving before real UUID is dropped; real UUID starts cleanly.
 	d2 := newDaemon("s2")
 	d2.ProcessHook(t.Context(), HookEnvelope{
 		Harness: "codex", Backend: agents.BackendRex, Event: "UserPromptSubmit",
@@ -1398,47 +1417,16 @@ func TestDaemonCoalescesPIDFallbackAndUUIDHooks(t *testing.T) {
 	})
 	d2.ProcessHook(t.Context(), HookEnvelope{
 		Harness: "codex", Backend: agents.BackendRex, Event: "SessionStart",
-		RawID: uuid, PID: &pid, CWD: "/tmp/repo", Transcript: tp, State: "working",
+		RawID: uuid, PID: &pid, CWD: "/tmp/repo", Transcript: tp, Name: "slack-codex-2", State: "working",
 	})
 
 	d2.mu.Lock()
 	count2 := len(d2.sessions)
 	ts2 := d2.sessions[uuid]
-	outbox := append([]agents.NodeFrame(nil), d2.out...)
+	_, hasPID2 := d2.sessions["pid-42471"]
 	d2.mu.Unlock()
-	if count2 != 1 || ts2 == nil || ts2.name != "slack-codex-2" {
-		t.Fatalf("expected UUID to adopt pid-42471 name, count=%d ts=%+v", count2, ts2)
-	}
-	sawCoalescedClose := false
-	for _, fr := range outbox {
-		if fr.Event != nil && fr.Event.Session.RawID == "pid-42471" && fr.Event.Session.State == "closed" && fr.Event.Session.CloseReason == "coalesced_pid_session" {
-			sawCoalescedClose = true
-		}
-	}
-	if !sawCoalescedClose {
-		t.Fatal("expected coalesced_pid_session close event for pid-42471")
-	}
-
-	// 3. Reconcile cleans up pre-existing persisted pid-* duplicate alongside UUID.
-	d3 := newDaemon("s3")
-	d3.mu.Lock()
-	d3.sessions[uuid] = &trackedSession{
-		harness: "codex", backend: agents.BackendRex, rawID: uuid, pid: &pid,
-		cwd: "/tmp/repo", transcriptPath: tp, state: "working", artifacts: map[string]agents.ArtifactInfo{},
-	}
-	d3.sessions["pid-42471"] = &trackedSession{
-		harness: "codex", backend: agents.BackendRex, rawID: "pid-42471", pid: &pid,
-		cwd: "/tmp/repo", transcriptPath: tp, name: "adopted-name", explicitName: true, state: "working", artifacts: map[string]agents.ArtifactInfo{},
-	}
-	d3.mu.Unlock()
-	d3.Reconcile(t.Context())
-
-	d3.mu.Lock()
-	count3 := len(d3.sessions)
-	ts3 := d3.sessions[uuid]
-	d3.mu.Unlock()
-	if count3 != 1 || ts3 == nil || ts3.name != "adopted-name" {
-		t.Fatalf("expected Reconcile to coalesce pid-42471 into UUID, count=%d ts=%+v", count3, ts3)
+	if count2 != 1 || ts2 == nil || hasPID2 || ts2.name != "slack-codex-2" {
+		t.Fatalf("expected only UUID session tracked, count=%d hasPID=%v ts=%+v", count2, hasPID2, ts2)
 	}
 }
 

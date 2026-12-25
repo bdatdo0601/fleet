@@ -13,14 +13,6 @@ func hasActiveFleetSession(ctx context.Context, tgt providerTarget, pathEnv stri
 	if tgt.backend == "app" {
 		return hasActiveAgyAppSessions()
 	}
-	if tgt.backend == "tmux" {
-		for _, h := range []string{HarnessClaude, HarnessAgy, HarnessCodex} {
-			if spec, err := GetSpec(h); err == nil && hasActiveTmuxSessionForHarness(ctx, spec, pathEnv) {
-				return true
-			}
-		}
-		return false
-	}
 	if tgt.backend == "rex" {
 		for _, h := range []string{HarnessClaude, HarnessAgy, HarnessCodex} {
 			if spec, err := GetSpec(h); err == nil && hasActiveRexSessionForHarness(ctx, spec, pathEnv) {
@@ -33,77 +25,7 @@ func hasActiveFleetSession(ctx context.Context, tgt providerTarget, pathEnv stri
 	if err != nil {
 		return false
 	}
-	return hasActiveTmuxSessionForHarness(ctx, spec, pathEnv) || hasActiveRexSessionForHarness(ctx, spec, pathEnv)
-}
-
-func hasActiveTmuxSessionForHarness(ctx context.Context, spec Spec, pathEnv string) bool {
-	if _, err := lookPathWithEnv("tmux", pathEnv); err != nil {
-		return false
-	}
-	out, err := runCmdCaptureWithEnv(ctx, pathEnv, "tmux", "list-sessions", "-F", "#{session_name}")
-	if err != nil {
-		return false
-	}
-	for ln := range strings.SplitSeq(out, "\n") {
-		sess := strings.TrimSpace(ln)
-		if sess == "" || !strings.HasPrefix(sess, spec.Prefix) {
-			continue
-		}
-		if tmuxSessionHasActivePane(ctx, spec, sess, pathEnv) {
-			return true
-		}
-	}
-	return false
-}
-
-func tmuxSessionHasActivePane(ctx context.Context, spec Spec, sess, pathEnv string) bool {
-	out, err := runCmdCaptureWithEnv(ctx, pathEnv, "tmux", "list-panes", "-s", "-t", "="+sess, "-F", "#{pane_id}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}")
-	if err != nil {
-		return false
-	}
-	for ln := range strings.SplitSeq(out, "\n") {
-		parts := strings.Split(ln, "\t")
-		if len(parts) < 3 || parts[1] == "1" {
-			continue
-		}
-		paneID, panePID := parts[0], parts[2]
-		if len(parts) >= 4 && spec.MatchesProcess(parts[3]) {
-			return true
-		}
-		if paneOpt, optErr := runCmdCaptureWithEnv(ctx, pathEnv, "tmux", "show-options", "-pqv", "-t", paneID, spec.PaneOption); optErr == nil && strings.TrimSpace(paneOpt) != "" {
-			return true
-		}
-		if mgrOpt, optErr := runCmdCaptureWithEnv(ctx, pathEnv, "tmux", "show-options", "-pqv", "-t", paneID, spec.ManagedOption); optErr == nil && strings.TrimSpace(mgrOpt) == "1" {
-			return true
-		}
-		if processOrDirectChildMatches(ctx, spec, panePID, pathEnv) {
-			return true
-		}
-	}
-	return false
-}
-
-func processOrDirectChildMatches(ctx context.Context, spec Spec, pidStr, pathEnv string) bool {
-	if strings.TrimSpace(pidStr) == "" {
-		return false
-	}
-	if cmdLine, err := runCmdCaptureWithEnv(ctx, pathEnv, "ps", "-o", "command=", "-p", pidStr); err == nil && spec.MatchesProcess(cmdLine) {
-		return true
-	}
-	children, err := runCmdCaptureWithEnv(ctx, pathEnv, "pgrep", "-P", pidStr)
-	if err != nil {
-		return false
-	}
-	for child := range strings.SplitSeq(children, "\n") {
-		childPID := strings.TrimSpace(child)
-		if childPID == "" {
-			continue
-		}
-		if cmdLine, err := runCmdCaptureWithEnv(ctx, pathEnv, "ps", "-o", "command=", "-p", childPID); err == nil && spec.MatchesProcess(cmdLine) {
-			return true
-		}
-	}
-	return false
+	return hasActiveRexSessionForHarness(ctx, spec, pathEnv)
 }
 
 func hasActiveRexSessionForHarness(ctx context.Context, spec Spec, pathEnv string) bool {

@@ -44,7 +44,6 @@ type SpawnAgentRequest struct {
 	Model      string             `json:"model"`
 	RepoPath   string             `json:"repo_path"`
 	Prompt     string             `json:"prompt"`
-	UseTmux    bool               `json:"use_tmux"`
 	Role       string             `json:"role,omitempty"`
 	Meta       map[string]string  `json:"meta"`
 	Links      []events.EventLink `json:"links,omitempty"`
@@ -76,11 +75,12 @@ type FollowUpResult struct {
 
 // RespondPendingRequest configures Fleet.RespondPendingSession.
 type RespondPendingRequest struct {
-	ActionID    string `json:"action_id,omitempty"`
-	Decision    string `json:"decision"`
-	Answer      string `json:"answer,omitempty"`
-	OptionIndex int    `json:"option_index,omitempty"`
-	From        string `json:"from,omitempty"`
+	ActionID       string `json:"action_id,omitempty"`
+	Decision       string `json:"decision"`
+	Answer         string `json:"answer,omitempty"`
+	OptionIndex    int    `json:"option_index,omitempty"`
+	From           string `json:"from,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 // RespondPendingResult reports a capability-checked remote approval/question response over WS.
@@ -327,11 +327,7 @@ func (f *Fleet) validateSpawnParams(req SpawnAgentRequest) (validatedSpawnParams
 	if !ok {
 		return validatedSpawnParams{}, newFleetErr(fmt.Sprintf("unknown harness %q (expected claude, agy, or codex)", harnessInput), http.StatusBadRequest)
 	}
-	rawBackend := req.Backend
-	if rawBackend == "" && req.UseTmux {
-		rawBackend = agents.BackendTmux
-	}
-	backend, err := agents.NormalizeBackend(rawBackend)
+	backend, err := agents.NormalizeBackend(req.Backend)
 	if err != nil {
 		return validatedSpawnParams{}, err
 	}

@@ -46,9 +46,6 @@ func (d *Daemon) scheduleCodexPermissionDebounce(ctx context.Context, normHarnes
 	}
 	ts, _ := d.ensureHookTrackedSessionLocked(normHarness, rawID, env)
 	metaChanged := applyHookMetadataLocked(ts, env)
-	if !strings.HasPrefix(rawID, "pid-") && d.coalescePIDPlaceholdersLocked(ts, env.PID, env.Transcript) {
-		metaChanged = true
-	}
 	if ts.state == "" {
 		ts.state = "working"
 		metaChanged = true
@@ -172,9 +169,6 @@ func (d *Daemon) beginHookUpdateWithDebounce(normHarness, rawID string, env Hook
 	prevState := ts.state
 	redundantIdle := exists && prevState == "idle" && state == "idle" && env.Event == "Notification"
 	metaChanged := applyHookMetadataLocked(ts, env)
-	if !strings.HasPrefix(rawID, "pid-") && d.coalescePIDPlaceholdersLocked(ts, env.PID, env.Transcript) {
-		metaChanged = true
-	}
 	candidateState := cmp.Or(state, prevState)
 	if isIntermediateWorkingHook(env, exists, prevState, candidateState) {
 		ts.pendingTurnCompleteAt = time.Time{}

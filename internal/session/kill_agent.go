@@ -2,7 +2,6 @@ package session
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -121,33 +120,6 @@ func killRexByRawID(spec Spec, rawID string, stdout io.Writer) bool {
 	return false
 }
 
-func killTmuxByRawID(spec Spec, rawID string, stdout io.Writer) bool {
-	pathEnv := AugmentedPath(os.Getenv("PATH"), os.Getenv("HOME"))
-	if _, err := lookPathWithEnv("tmux", pathEnv); err != nil {
-		return false
-	}
-	for _, sess := range tmuxListSessions() {
-		if !strings.HasPrefix(sess, spec.Prefix) {
-			continue
-		}
-		panes, pErr := tmuxListPanes("=" + sess)
-		if pErr != nil {
-			continue
-		}
-		for _, p := range panes {
-			st, ok := parseTrackedState(tmuxShowPaneOption(p.ID, spec.PaneOption))
-			if !ok || st.ID != rawID {
-				continue
-			}
-			if _, kErr := tmuxCmd("kill-session", "-t", "="+sess); kErr == nil {
-				_, _ = fmt.Fprintf(stdout, "Killed %s\n", strings.TrimPrefix(sess, spec.Prefix))
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func killManagedByRawID(spec Spec, rawID string, stdout io.Writer) bool {
 	if rawID == "" {
 		return false
@@ -156,10 +128,7 @@ func killManagedByRawID(spec Spec, rawID string, stdout io.Writer) bool {
 	if spec.Name == HarnessAgy && killAgyAppByRawID(rawID, stdout) {
 		return true
 	}
-	if killRexByRawID(spec, rawID, stdout) {
-		return true
-	}
-	return killTmuxByRawID(spec, rawID, stdout)
+	return killRexByRawID(spec, rawID, stdout)
 }
 
 // KillAgent terminates a single agent session by managed name, raw conversation/session ID, or verified PID.
@@ -205,7 +174,7 @@ func KillAllAgents(harness string, targets []KillTarget, stdout, stderr io.Write
 	}
 
 	for _, h := range harnesses {
-		if err := KillAll(h, stdout, stderr); err != nil && !errors.Is(err, ErrTmuxRequired) {
+		if err := KillAll(h, stdout, stderr); err != nil {
 			_, _ = fmt.Fprintf(stderr, "kill-all %s: %v\n", h, err)
 		}
 	}

@@ -54,7 +54,7 @@ func (c *codexDriver) Capabilities(ts *trackedSession) agents.EffectiveCapabilit
 		caps.RemoteApprove = agents.CapabilityStatus{
 			OK:     false,
 			Code:   agents.ErrCodeCapabilityUnavailable,
-			Reason: "codex thread not loaded in app-server and no Rex/tmux terminal handle available",
+			Reason: "codex thread not loaded in app-server and no Rex terminal handle available",
 		}
 	}
 	return caps
@@ -96,12 +96,13 @@ func (c *codexDriver) RespondPending(ctx context.Context, ts *trackedSession, p 
 		return c.daemon.sendPTYDecision(ctx, ts, tgt, p)
 	}
 	return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
-		Code:       agents.ErrCodeCapabilityUnavailable,
-		Provider:   "codex",
-		Backend:    ts.backend,
-		Device:     c.daemon.device,
-		SessionID:  p.SessionID,
-		Capability: "remote_approve",
-		Reason:     fmt.Sprintf("codex thread %s has no active app-server request or Rex/tmux terminal handle", p.FullRawID),
+		Code:          agents.ErrCodeCapabilityUnavailable,
+		Provider:      "codex",
+		Backend:       ts.backend,
+		Device:        c.daemon.device,
+		SessionID:     p.SessionID,
+		Capability:    "remote_approve",
+		Reason:        fmt.Sprintf("codex thread %s has no active app-server request or Rex terminal handle", p.FullRawID),
+		FallbackLinks: c.daemon.buildFallbackLinks(ts),
 	}
 }

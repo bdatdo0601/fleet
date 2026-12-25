@@ -294,7 +294,7 @@
         <Field label="Default Permission Policy">
           {#snippet children(controlId)}
             <select id={controlId} bind:value={defaultPolicy}>
-              <option value="auto">Auto (bypass for tmux, default otherwise)</option>
+              <option value="auto">Auto (provider default)</option>
               <option value="bypass">Bypass</option>
               <option value="safe">Safe (manual / plan)</option>
             </select>

@@ -101,10 +101,11 @@ const (
 )
 
 var (
-	Groups      = []string{"workstation", "mobile-admin", "mobile-watch", "admin", "managed"}
-	Profiles    = []string{"personal", "work"}
-	Harnesses   = []string{"claude", "codex", "antigravity"}
-	NamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+	Groups             = []string{"workstation", "mobile-admin", "mobile-watch", "admin", "managed"}
+	Profiles           = []string{"personal", "work"}
+	Harnesses          = []string{"claude", "codex", "antigravity"}
+	HarnessSlugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+	NamePattern        = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 )
 
 // ReserveRexPrefix reports whether name collides with the reserved rex- subdomain namespace.
@@ -416,9 +417,9 @@ func LauncherPath() string {
 	return DefaultBrewSymlink
 }
 
-// ValidHarness reports whether name is a supported agent harness.
+// ValidHarness reports whether name is a valid canonical agent harness slug.
 func ValidHarness(name string) bool {
-	return slices.Contains(Harnesses, name)
+	return HarnessSlugPattern.MatchString(name)
 }
 
 // ValidGroup reports whether group is a supported device group.

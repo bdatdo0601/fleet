@@ -65,33 +65,29 @@ func (h *Hub) AddSessionNote(target, author, body string) (SessionNote, error) {
 	if len(text) > 32*1024 {
 		return SessionNote{}, newAgentErr("note too large (max 32 KB)", 413)
 	}
-	note, triggers, onWatch, err := h.addSessionNoteTx(target, author, text)
+	note, err := h.addSessionNoteTx(target, author, text)
 	if err != nil {
 		return SessionNote{}, err
 	}
-	if onWatch != nil {
-		for _, trig := range triggers {
-			onWatch(trig.Watch, trig.Event)
-		}
-	}
+	h.drainDispatcher()
 	return note, nil
 }
 
-func (h *Hub) addSessionNoteTx(target, author, text string) (SessionNote, []watchTrigger, func(Watch, StateTransition), error) {
+func (h *Hub) addSessionNoteTx(target, author, text string) (SessionNote, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if err := h.checkOpenLocked(); err != nil {
-		return SessionNote{}, nil, nil, err
+		return SessionNote{}, err
 	}
 	row, err := h.resolveSessionRowLocked(target)
 	if err != nil {
-		return SessionNote{}, nil, nil, err
+		return SessionNote{}, err
 	}
 	nowISO := registry.NowISO()
 	cleanAuthor := cmp.Or(strings.TrimSpace(author), "fleet")
 	tx, err := h.db.Begin()
 	if err != nil {
-		return SessionNote{}, nil, nil, err
+		return SessionNote{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.Exec(
@@ -99,7 +95,7 @@ func (h *Hub) addSessionNoteTx(target, author, text string) (SessionNote, []watc
 		row.sessionID, cleanAuthor, text, nowISO,
 	)
 	if err != nil {
-		return SessionNote{}, nil, nil, err
+		return SessionNote{}, err
 	}
 	id, _ := res.LastInsertId()
 	noteEventID, err := h.appendEventLocked(tx, row.sessionID, EventNoteUpdate, cleanAuthor+": "+TruncateRunes(text, 200), map[string]any{
@@ -107,7 +103,7 @@ func (h *Hub) addSessionNoteTx(target, author, text string) (SessionNote, []watc
 		"author":  cleanAuthor,
 	}, nowISO)
 	if err != nil {
-		return SessionNote{}, nil, nil, err
+		return SessionNote{}, err
 	}
 	var triggers []watchTrigger
 	var noteTr *StateTransition
@@ -134,15 +130,15 @@ func (h *Hub) addSessionNoteTx(target, author, text string) (SessionNote, []watc
 		}
 		triggers, err = h.dispatchWatchesLocked(tx, tr, nowISO)
 		if err != nil {
-			return SessionNote{}, nil, nil, err
+			return SessionNote{}, err
 		}
 		noteTr = &tr
 	}
 	if err := tx.Commit(); err != nil {
-		return SessionNote{}, nil, nil, err
+		return SessionNote{}, err
 	}
-	if noteTr != nil {
-		h.broadcastTransitionLocked(*noteTr)
+	if noteTr != nil || len(triggers) > 0 {
+		h.enqueueDispatchLocked(dispatchItem{noteTr: noteTr, triggers: triggers})
 	}
 	return SessionNote{
 		ID:        id,
@@ -150,7 +146,7 @@ func (h *Hub) addSessionNoteTx(target, author, text string) (SessionNote, []watc
 		Author:    cleanAuthor,
 		Body:      text,
 		CreatedAt: nowISO,
-	}, triggers, h.onWatchTriggered, nil
+	}, nil
 }
 
 // RecordSessionHandoff persists a handoff note and ACP event on target session and resolves/binds any matching assistant watch.

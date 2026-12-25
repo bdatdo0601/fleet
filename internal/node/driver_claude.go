@@ -13,27 +13,7 @@ type claudeDriver struct {
 
 func (c *claudeDriver) Name() string { return "claude" }
 
-func (c *claudeDriver) standaloneDisabled(ts *trackedSession, sessionID, capability string) *agents.CapabilityError {
-	return &agents.CapabilityError{
-		Code:         agents.ErrCodeCapabilityUnsupported,
-		Provider:     "claude",
-		Backend:      ts.backend,
-		Device:       c.daemon.device,
-		SessionID:    sessionID,
-		Capability:   capability,
-		SessionState: ts.state,
-		Reason:       "standalone Claude sessions without Rex or tmux are not supported",
-	}
-}
-
 func (c *claudeDriver) Capabilities(ts *trackedSession) agents.EffectiveCapabilities {
-	if ts.backend == agents.BackendStandalone {
-		return agents.ComputeEffectiveCapabilities(
-			agents.ProfileFor("claude", agents.BackendStandalone),
-			false,
-			"standalone Claude sessions without Rex or tmux are not supported",
-		)
-	}
 	prof := agents.ProfileFor("claude", ts.backend)
 	udsOK := ts.claudeSocket != "" && c.daemon.socketLive(ts.claudeSocket)
 	tgt, ptyOK := resolvePTYTarget(ts)
@@ -65,7 +45,7 @@ func (c *claudeDriver) Capabilities(ts *trackedSession) agents.EffectiveCapabili
 			OK:     false,
 			Code:   agents.ErrCodeCapabilityUnavailable,
 			Via:    "claude_uds",
-			Reason: "Claude UDS messaging socket is not active and no Rex/tmux terminal handle was detected",
+			Reason: "Claude UDS messaging socket is not active and no Rex terminal handle was detected",
 		}
 		caps.QueueWhileBusy = caps.FollowUpIdle
 	}
@@ -83,16 +63,13 @@ func (c *claudeDriver) Capabilities(ts *trackedSession) agents.EffectiveCapabili
 		caps.RemoteApprove = agents.CapabilityStatus{
 			OK:     false,
 			Code:   agents.ErrCodeCapabilityUnavailable,
-			Reason: "no Rex/tmux terminal handle available for Claude remote approval",
+			Reason: "no Rex terminal handle available for Claude remote approval",
 		}
 	}
 	return caps
 }
 
 func (c *claudeDriver) FollowUp(ctx context.Context, ts *trackedSession, p agents.NodeFollowUpParams, text string) (agents.NodeFollowUpResult, *agents.CapabilityError) {
-	if ts.backend == agents.BackendStandalone || p.Backend == agents.BackendStandalone {
-		return agents.NodeFollowUpResult{}, c.standaloneDisabled(ts, p.SessionID, "follow_up")
-	}
 	if p.Mode == agents.FollowUpSteer {
 		return agents.NodeFollowUpResult{}, &agents.CapabilityError{
 			Code:                  agents.ErrCodeCapabilityUnsupported,
@@ -103,6 +80,7 @@ func (c *claudeDriver) FollowUp(ctx context.Context, ts *trackedSession, p agent
 			Capability:            "steer_mid_turn",
 			Reason:                "claude does not support mid-turn steering",
 			SupportedAlternatives: []string{"mode:wake_idle", "mode:queue_next"},
+			FallbackLinks:         c.daemon.buildFallbackLinks(ts),
 		}
 	}
 
@@ -113,42 +91,23 @@ func (c *claudeDriver) FollowUp(ctx context.Context, ts *trackedSession, p agent
 	if p.Mode != agents.FollowUpQueueNext && (ts.state == "idle" || ts.state == "") {
 		if tgt, ok := resolvePTYTarget(ts); ok && ts.rawID != "" && ts.state == "idle" {
 			if err := c.daemon.sendPTYTextAndEnter(ctx, tgt, text); err != nil {
-				return agents.NodeFollowUpResult{}, c.daemon.followUpUnavailable("claude", p, err.Error(), "fleet_session_note")
+				unavailable := c.daemon.followUpUnavailable("claude", p, err.Error(), "fleet_session_note")
+				unavailable.FallbackLinks = c.daemon.buildFallbackLinks(ts)
+				return agents.NodeFollowUpResult{}, unavailable
 			}
 			return agents.NodeFollowUpResult{Accepted: true, Via: tgt.via(), Mode: p.Mode}, nil
 		}
 	}
+	capErr.FallbackLinks = c.daemon.buildFallbackLinks(ts)
 	return agents.NodeFollowUpResult{}, capErr
 }
 
 func (c *claudeDriver) RespondPending(ctx context.Context, ts *trackedSession, p agents.NodeRespondPendingParams) (agents.NodeRespondPendingResult, *agents.CapabilityError) {
-	if ts.backend == agents.BackendStandalone || p.Backend == agents.BackendStandalone {
-		return agents.NodeRespondPendingResult{}, c.standaloneDisabled(ts, p.SessionID, "remote_approve")
-	}
-	if ts.backend == agents.BackendApp {
-		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
-			Code:                  agents.ErrCodeCapabilityUnsupported,
-			Provider:              "claude",
-			Backend:               ts.backend,
-			Device:                c.daemon.device,
-			SessionID:             p.SessionID,
-			Capability:            "remote_approve",
-			SessionState:          ts.state,
-			Reason:                "Claude app does not expose a terminal PTY; approve in Claude app",
-			SupportedAlternatives: []string{"respond_in_claude_app"},
-		}
-	}
-	tgt, ok := resolvePTYTarget(ts)
-	if !ok {
-		return agents.NodeRespondPendingResult{}, &agents.CapabilityError{
-			Code:       agents.ErrCodeCapabilityUnavailable,
-			Provider:   "claude",
-			Backend:    ts.backend,
-			Device:     c.daemon.device,
-			SessionID:  p.SessionID,
-			Capability: "remote_approve",
-			Reason:     "no Rex or tmux terminal handle available for Claude remote approval",
-		}
-	}
-	return c.daemon.sendPTYDecision(ctx, ts, tgt, p)
+	return c.daemon.respondPendingRexOnly(
+		ctx, ts, p,
+		"claude",
+		"Claude app does not expose a terminal PTY; approve in Claude app",
+		"respond_in_claude_app",
+		"no Rex terminal handle available for Claude remote approval",
+	)
 }

@@ -220,24 +220,21 @@ func isClaudeAppSession() bool {
 	return false
 }
 
-func detectHookBackend(harness string) (backend, rexSession, rexBlock, tmuxPane string) {
+func detectHookBackend(harness string) (backend, rexSession, rexBlock string) {
 	rexSession = strings.TrimSpace(os.Getenv("REX_SESSION"))
 	rexBlock = strings.TrimSpace(os.Getenv("REX_BLOCK"))
-	tmuxPane = strings.TrimSpace(os.Getenv("TMUX_PANE"))
 	target := strings.ToLower(strings.TrimSpace(cmp.Or(os.Getenv("FLEET_SESSION_TARGET"), os.Getenv("AGY_SESSION_TARGET"))))
 	switch {
 	case target == "rex" || rexBlock != "" || rexSession != "":
 		backend = agents.BackendRex
-	case target == "tmux" || tmuxPane != "":
-		backend = agents.BackendTmux
 	case harness == "antigravity":
 		backend = agents.BackendApp
 	case harness == "claude" && isClaudeAppSession():
 		backend = agents.BackendApp
 	default:
-		backend = agents.BackendStandalone
+		backend = ""
 	}
-	return backend, rexSession, rexBlock, tmuxPane
+	return backend, rexSession, rexBlock
 }
 
 type hookInput struct {
@@ -553,19 +550,19 @@ func hookAgyLSEnv(harness string) (string, string) {
 	return strings.TrimSpace(os.Getenv("ANTIGRAVITY_LS_ADDRESS")), strings.TrimSpace(os.Getenv("ANTIGRAVITY_CSRF_TOKEN"))
 }
 
-func resolveCodexDaemonHook(harness, event, rawID, cwd, transcriptPath string, pidVal int, pidPtr *int) (int, *int, session.CodexManagedBinding, bool) {
+func resolveCodexDaemonHook(harness, event, rawID, cwd, transcriptPath string, pidVal int, pidPtr *int) (int, *int, session.CodexManagedBinding, bool, bool) {
 	if harness != "codex" || !session.IsCodexAppServerPID(pidVal) {
-		return pidVal, pidPtr, session.CodexManagedBinding{}, false
+		return pidVal, pidPtr, session.CodexManagedBinding{}, false, false
 	}
 	if isSubagentLifecycleEvent(harness, event) {
-		return 0, nil, session.CodexManagedBinding{}, false
+		return 0, nil, session.CodexManagedBinding{}, false, true
 	}
 	binding, ok := session.ResolveCodexHookContext(rawID, cwd, transcriptPath)
 	if ok && binding.PID > 0 {
 		resolvedPID := binding.PID
-		return resolvedPID, &resolvedPID, binding, true
+		return resolvedPID, &resolvedPID, binding, true, true
 	}
-	return 0, nil, binding, ok
+	return 0, nil, binding, ok, true
 }
 
 // RunHook processes a single lifecycle hook payload from stdin, forwards it to local `fleet node`, and writes harness JSON to stdout.
@@ -582,23 +579,27 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 	in, event, rawID, cwd, transcriptPath := parseHookInput(harness, stdin)
 	pidVal, pidPtr := resolveHookPID(harness)
 	subagentLifecycle := isSubagentLifecycleEvent(harness, event)
-	pidVal, pidPtr, codexBinding, hasCodexBinding := resolveCodexDaemonHook(harness, event, rawID, cwd, transcriptPath, pidVal, pidPtr)
+	pidVal, pidPtr, codexBinding, hasCodexBinding, isCodexAppServer := resolveCodexDaemonHook(harness, event, rawID, cwd, transcriptPath, pidVal, pidPtr)
 	suppressed := session.IsNestedSessionChild(harness, rawID, pidVal)
 	if !subagentLifecycle {
 		suppressed = suppressed || isSuppressedHookSession(harness, rawID, pidVal, &in)
 	}
-	if suppressed {
+	sessName, backend, rexSess, rexBlk, lastAssistantMsg := resolveHookSessionMeta(
+		harness, event, rawID, &in, codexBinding, hasCodexBinding, isCodexAppServer,
+	)
+	if suppressed || backend == "" || rawID == "" || strings.HasPrefix(rawID, "pid-") {
 		output := formatHookOutput(harness, event, "", "", "", "", "")
 		b, _ := json.Marshal(output)
 		_, _ = stdout.Write(append(b, '\n'))
 		return 0, nil
 	}
-	if !hasCodexBinding && os.Getenv("FLEET_SESSION_TARGET") != "" && rawID != "" && rawID != "agy" && !strings.HasPrefix(rawID, "pid-") {
+	if !hasCodexBinding && os.Getenv("FLEET_SESSION_TARGET") != "" && rawID != "agy" {
 		session.RecordHookStateWithPID(harness, rawID, cwd, transcriptPath, pidVal)
 	}
 	if subagentLifecycle {
 		_ = pushToLocalNode("", node.HookEnvelope{
 			Harness:      harness,
+			Backend:      backend,
 			Event:        event,
 			RawID:        rawID,
 			PID:          pidPtr,
@@ -617,9 +618,6 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 		return 0, nil
 	}
 
-	sessName, backend, rexSess, rexBlk, tmuxPane, lastAssistantMsg := resolveHookSessionMeta(
-		harness, event, rawID, &in, codexBinding, hasCodexBinding,
-	)
 	title, _ := ReadSessionTitle(harness, rawID, transcriptPath, "", "")
 	agyLSAddr, agyCSRFToken := hookAgyLSEnv(harness)
 	hookResp := pushToLocalNode("", node.HookEnvelope{
@@ -641,7 +639,6 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 		AgyCSRFToken:         agyCSRFToken,
 		RexSession:           rexSess,
 		RexBlock:             rexBlk,
-		TmuxPane:             tmuxPane,
 		ToolError:            toolErr,
 		LastAssistantMessage: lastAssistantMsg,
 		FullyIdle:            in.FullyIdle,
@@ -654,7 +651,7 @@ func RunHook(harness string, stdin io.Reader, stdout io.Writer, apiURL string) (
 	return emitFormattedHookOutput(stdout, harness, event, devName, rawID, cwd, sessName, apiURL, hookResp)
 }
 
-func resolveHookSessionMeta(harness, event, rawID string, in *hookInput, codexBinding session.CodexManagedBinding, hasCodexBinding bool) (sessName, backend, rexSess, rexBlk, tmuxPane, lastAssistantMsg string) {
+func resolveHookSessionMeta(harness, event, rawID string, in *hookInput, codexBinding session.CodexManagedBinding, hasCodexBinding, isCodexAppServer bool) (sessName, backend, rexSess, rexBlk, lastAssistantMsg string) {
 	sessName = EnvSessionName(harness)
 	if hasCodexBinding && codexBinding.Name != "" {
 		sessName = cmp.Or(sessName, codexBinding.Name)
@@ -671,14 +668,15 @@ func resolveHookSessionMeta(harness, event, rawID string, in *hookInput, codexBi
 			lastAssistantMsg = "Turn stopped with error: " + agents.TruncateRunes(errDetail, 1000)
 		}
 	}
-	backend, rexSess, rexBlk, tmuxPane = detectHookBackend(harness)
+	backend, rexSess, rexBlk = detectHookBackend(harness)
 	if hasCodexBinding {
 		backend = cmp.Or(codexBinding.Backend, backend)
 		rexSess = cmp.Or(codexBinding.RexSession, rexSess)
 		rexBlk = cmp.Or(codexBinding.RexBlock, rexBlk)
-		tmuxPane = cmp.Or(codexBinding.TmuxPane, tmuxPane)
+	} else if harness == "codex" && isCodexAppServer && backend == "" {
+		backend = agents.BackendApp
 	}
-	return sessName, backend, rexSess, rexBlk, tmuxPane, lastAssistantMsg
+	return sessName, backend, rexSess, rexBlk, lastAssistantMsg
 }
 
 func emitFormattedHookOutput(stdout io.Writer, harness, event, devName, rawID, cwd, sessName, apiURL string, hookResp node.HookResponse) (int, error) {

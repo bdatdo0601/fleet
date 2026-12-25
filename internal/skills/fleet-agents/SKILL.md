@@ -2,13 +2,13 @@
 name: fleet-agents
 description: >-
   Coordinate across AI agent sessions on the Fleet Nebula mesh: inspect node
-  provider capabilities (`claude`, `codex`, `antigravity` across `app`, `rex`,
-  and `tmux` backends), send capability-checked follow-ups, ask questions,
-  read filtered ACP events, indexed artifacts/diffs, and shared session notes,
-  watch lifecycle transitions, and spawn or close sessions across devices.
+  provider capabilities (`claude`, `codex`, `antigravity` across `app` and `rex`
+  backends), send capability-checked follow-ups, ask questions, read filtered
+  ACP events, indexed artifacts/diffs, and shared session notes, watch
+  lifecycle transitions, and spawn or close sessions across devices.
 ---
 
-# Fleet Agents v2
+# Fleet Agents v3
 
 Every Mac runs a single `fleet node` daemon over a persistent WebSocket to the lighthouse (`fleet node install|status|logs`) and serves the slim 7-tool MCP gateway (`fleet_peers`, `fleet_message`, `fleet_watch`, `fleet_spawn`, `fleet_skill`, `fleet_tools_search`, `fleet_tool_call`) over `node.sock` via `fleet mcp bridge`. Pass `--json` to any CLI command for structured output.
 
@@ -33,11 +33,11 @@ Every Mac runs a single `fleet node` daemon over a persistent WebSocket to the l
 ## Follow-ups, Handoff, Asking & Naming
 
 - **Hand off back to the always-on assistant for the next step (especially when spawned/watched by the assistant):**
-  `fleet agents handoff [--session SID] (--message TEXT | --stdin) [--next-step TEXT] [--status ready|done|blocked|needs_input|progress] [--channel CH] [--topic ID] [--json]` (or MCP `fleet_message(action="handoff")`)
+  `fleet agents handoff [--session SID] (--message TEXT | --stdin) [--next-step TEXT] [--status ready|done|blocked|needs_input|progress] [--channel CH] [--topic ID] [--json]` (or MCP `fleet_message(action="handoff")` with optional typed `decisions`, `constraints`, `open_questions`, `artifact_refs`, `outcome`, `idempotency_key`)
   (Routes automatically to the originating assistant channel and topic when watched, or `#general` otherwise.)
 - **Send a capability-checked follow-up prompt via `fleet node` (or target `assistant` / `assistant:<channel>`):**
-  `fleet agents follow-up TARGET (--message TEXT | --stdin) [--mode auto|wake_idle|queue_next|steer] [--from LABEL] [--json]` (or MCP `fleet_message(action="follow_up")`)
-  (Fails fast with structured JSON `capability_unsupported`, `capability_unavailable`, `session_blocked`, `device_offline`, or `session_closed` if the provider/backend cannot deliver in its current state.)
+  `fleet agents follow-up TARGET (--message TEXT | --stdin) [--mode auto|wake_idle|queue_next|steer] [--from LABEL] [--json]` (or MCP `fleet_message(action="follow_up")` with optional `idempotency_key`)
+  (Fails fast with structured JSON `capability_unsupported`, `capability_unavailable`, `session_blocked`, `device_offline`, or `session_closed` plus one-click `fallback_links` if the provider/backend cannot deliver in its current state.)
 - **Ask a session a question and wait for its next TurnDigest reply:**
   `fleet agents ask TARGET (--question TEXT | --stdin) [--timeout 30] [--from LABEL] [--json]` (or MCP `fleet_message(action="ask")`)
 - **Rename a session:**
@@ -57,8 +57,8 @@ Every Mac runs a single `fleet node` daemon over a persistent WebSocket to the l
 ## Spawning & Closing Sessions
 
 - **Spawn a new provider session on any online `fleet node`:**
-  `fleet agents spawn --harness claude|agy|codex [--backend auto|app|rex|tmux] [--name NAME] [--device DEV] [--repo PATH] [--prompt TEXT | --prompt-file PATH | --stdin] [--policy auto|bypass|safe] [--model MODEL] [--strategy ORDER] [--json]` (or MCP `fleet_spawn`)
-  - `--backend`: `auto` picks provider default (`app` for Antigravity, `rex` for Claude/Codex); pass `--backend rex` or `--backend tmux` to force terminal execution.
+  `fleet agents spawn --harness claude|agy|codex [--backend auto|app|rex] [--name NAME] [--device DEV] [--repo PATH] [--prompt TEXT | --prompt-file PATH | --stdin] [--policy auto|bypass|safe] [--model MODEL] [--strategy ORDER] [--json]` (or MCP `fleet_spawn`)
+  - `--backend`: `auto` picks provider default (`app` for Antigravity, `rex` for Claude/Codex); pass `--backend rex` to force Rex terminal execution.
   - `--repo` defaults to the current working directory when omitted on local machine.
   - Offline devices fail fast with `device_offline`.
 - **Close a single session:**

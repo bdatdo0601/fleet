@@ -246,13 +246,6 @@ func defaultProviderTargets(stateDir string) []providerTarget {
 			brewFormulae: []string{"rex"},
 			lockPath:     filepath.Join(stateDir, "rex-upgrade.lock"),
 		},
-		{
-			name:         "tmux",
-			binary:       "tmux",
-			backend:      "tmux",
-			brewFormulae: []string{"tmux"},
-			lockPath:     filepath.Join(stateDir, "tmux-upgrade.lock"),
-		},
 	}
 }
 

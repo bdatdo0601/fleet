@@ -42,7 +42,6 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	testFleetBin = bin
-	tmuxStartVerifyDelay = 15 * time.Millisecond
 	upgradePollInterval = 10 * time.Millisecond
 	upgradeSlowPollInterval = 10 * time.Millisecond
 	code := m.Run()
@@ -51,19 +50,13 @@ func TestMain(m *testing.M) {
 }
 
 type sessionEnv struct {
-	t        *testing.T
-	base     string
-	binDir   string
-	socket   string
-	realTmux string
+	t      *testing.T
+	base   string
+	binDir string
 }
 
 func newSessionEnv(t *testing.T) *sessionEnv {
 	t.Helper()
-	realTmux, err := exec.LookPath("tmux")
-	if err != nil {
-		t.Skip("tmux not installed")
-	}
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -71,12 +64,7 @@ func newSessionEnv(t *testing.T) *sessionEnv {
 	binDir := filepath.Join(base, "bin")
 	_ = os.MkdirAll(binDir, 0o755)
 
-	socket := fmt.Sprintf("fleet-sess-test-%d-%d", os.Getpid(), time.Now().UnixNano())
-	t.Cleanup(func() {
-		_ = exec.Command(realTmux, "-L", socket, "kill-server").Run()
-	})
-
-	// Strip any host PATH directory containing real `rex` so tmux tests never touch host Rex.
+	// Strip any host PATH directory containing real `rex` so tests never touch host Rex.
 	var filteredPath []string
 	for p := range strings.SplitSeq(os.Getenv("PATH"), string(os.PathListSeparator)) {
 		if p == "" {
@@ -97,8 +85,6 @@ func newSessionEnv(t *testing.T) *sessionEnv {
 	t.Setenv("FLEET_SESSION_REX_IDLE_GRACE_MS", "30")
 	t.Setenv("AGY_SESSION_RESUME_GRACE_TENTHS", "1")
 	t.Setenv("AGY_HOOKS_FILE", filepath.Join(base, ".gemini", "config", "hooks.json"))
-	t.Setenv("TMUX", "")
-	t.Setenv("TMUX_PANE", "")
 	t.Setenv("REX_SESSION", "")
 	t.Setenv("REX_BLOCK", "")
 	t.Setenv("FLEET_SESSION_TARGET", "")
@@ -111,20 +97,10 @@ func newSessionEnv(t *testing.T) *sessionEnv {
 	t.Setenv("AGY_SESSION_STATE_FILE", "")
 
 	se := &sessionEnv{
-		t:        t,
-		base:     base,
-		binDir:   binDir,
-		socket:   socket,
-		realTmux: realTmux,
+		t:      t,
+		base:   base,
+		binDir: binDir,
 	}
-	se.writeExec("tmux", fmt.Sprintf(`#!/bin/bash
-case "$1" in
-  attach-session|switch-client)
-    printf '%%s\n' "$@" > %s
-    exit 0 ;;
-esac
-exec %s -L %s -f /dev/null "$@"
-`, shellQuote(filepath.Join(base, "attach")), shellQuote(realTmux), shellQuote(socket)))
 
 	se.installFakeClaude()
 	se.installFakeAgy()
@@ -220,14 +196,6 @@ func (se *sessionEnv) installFakeRex() string {
 	return rexDir
 }
 
-func (se *sessionEnv) waitTmuxReady(harness, name string) {
-	se.t.Helper()
-	cmd := exec.Command(filepath.Join(se.binDir, "tmux"), "wait-for", fmt.Sprintf("ready-%s-%s", harness, name))
-	if out, err := cmd.CombinedOutput(); err != nil {
-		se.t.Fatalf("waitTmuxReady(%s, %s): %v (%s)", harness, name, err, string(out))
-	}
-}
-
 func (se *sessionEnv) waitRexReady(harness, name string, prevPID int) int {
 	se.t.Helper()
 	marker := filepath.Join(se.base, fmt.Sprintf("rex-ready-%s-%s", harness, name))
@@ -267,21 +235,22 @@ func (se *sessionEnv) readRecord(harness, name string) fakeRecord {
 	return rec
 }
 
-func TestClaudeAndAgyAndCodexTmuxLifecycleAndUpgrade(t *testing.T) {
+func TestClaudeAndAgyAndCodexRexLifecycleAndUpgrade(t *testing.T) {
 	se := newSessionEnv(t)
+	_ = se.installFakeRex()
 	specialDir := filepath.Join(se.base, "space ' quote; $(touch INJECTED)")
 	if err := os.MkdirAll(specialDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	// Claude start + list + duplicate rejection + upgrade + kill + kill-all
+	// Claude start + list + duplicate rejection + upgrade + kill-all
 	var out, errBuf bytes.Buffer
 	if _, err := Start(StartOpts{Harness: "claude", Name: "alpha", Directory: specialDir, Stdout: &out, Stderr: &errBuf}); err != nil {
 		t.Fatal(err)
 	}
-	se.waitTmuxReady("claude", "alpha")
+	firstClaudePID := se.waitRexReady("claude", "alpha", 0)
 	rec := se.readRecord("claude", "alpha")
-	if rec.CWD != specialDir || !rec.TTY {
+	if rec.CWD != specialDir {
 		t.Fatalf("unexpected claude record: %+v", rec)
 	}
 	if !slices.Contains(rec.Args, "--permission-mode") || !slices.Contains(rec.Args, "auto") || slices.Contains(rec.Args, "--dangerously-skip-permissions") || !slices.Contains(rec.Args, "--remote-control") {
@@ -292,7 +261,7 @@ func TestClaudeAndAgyAndCodexTmuxLifecycleAndUpgrade(t *testing.T) {
 	}
 
 	out.Reset()
-	if err := List("claude", &out); err != nil || strings.TrimSpace(out.String()) != "alpha" {
+	if err := List("claude", &out); err != nil || strings.TrimSpace(out.String()) != "alpha (rex)" {
 		t.Fatalf("list claude failed: out=%q err=%v", out.String(), err)
 	}
 
@@ -300,17 +269,17 @@ func TestClaudeAndAgyAndCodexTmuxLifecycleAndUpgrade(t *testing.T) {
 	if err := Upgrade("claude", "", &out, &errBuf); err != nil {
 		t.Fatalf("claude upgrade failed: %v (%s)", err, errBuf.String())
 	}
-	se.waitTmuxReady("claude", "alpha")
+	_ = se.waitRexReady("claude", "alpha", firstClaudePID)
 	after := se.readRecord("claude", "alpha")
 	if after.ID != rec.ID || after.PID == rec.PID {
 		t.Fatalf("claude upgrade did not preserve ID with new PID: before=%+v after=%+v", rec, after)
 	}
 
-	// Agy start (explicit --tmux) + Codex start
-	if _, err := Start(StartOpts{Harness: "agy", Name: "beta", Directory: specialDir, UseTmux: true, Stdout: &out, Stderr: &errBuf}); err != nil {
+	// Agy start (explicit --rex) + Codex start
+	if _, err := Start(StartOpts{Harness: "agy", Name: "beta", Directory: specialDir, UseRex: true, Stdout: &out, Stderr: &errBuf}); err != nil {
 		t.Fatal(err)
 	}
-	se.waitTmuxReady("agy", "beta")
+	_ = se.waitRexReady("agy", "beta", 0)
 	agyRec := se.readRecord("agy", "beta")
 	if !slices.Equal(agyRec.Args, []string{"--mode", "accept-edits", "--sandbox", "--settings", agyAutoSettingsJSON, "--remote-control"}) {
 		t.Fatalf("unexpected agy args: %v", agyRec.Args)
@@ -319,7 +288,7 @@ func TestClaudeAndAgyAndCodexTmuxLifecycleAndUpgrade(t *testing.T) {
 	if _, err := Start(StartOpts{Harness: "codex", Name: "gamma", Directory: specialDir, Stdout: &out, Stderr: &errBuf}); err != nil {
 		t.Fatal(err)
 	}
-	se.waitTmuxReady("codex", "gamma")
+	firstCodexPID := se.waitRexReady("codex", "gamma", 0)
 	cdxRec := se.readRecord("codex", "gamma")
 	if !slices.Equal(cdxRec.Args, []string{"--dangerously-bypass-hook-trust", "--approve-for-me"}) {
 		t.Fatalf("unexpected codex args: %v", cdxRec.Args)
@@ -330,7 +299,7 @@ func TestClaudeAndAgyAndCodexTmuxLifecycleAndUpgrade(t *testing.T) {
 	if err := Upgrade("codex", "", &out, &errBuf); err != nil {
 		t.Fatalf("codex upgrade failed: %v", err)
 	}
-	se.waitTmuxReady("codex", "gamma")
+	_ = se.waitRexReady("codex", "gamma", firstCodexPID)
 	cdxAfter := se.readRecord("codex", "gamma")
 	if cdxAfter.ID != cdxRec.ID || len(cdxAfter.Args) == 0 || cdxAfter.Args[0] != "resume" || !slices.Contains(cdxAfter.Args, "--dangerously-bypass-hook-trust") || !slices.Contains(cdxAfter.Args, cdxRec.ID) {
 		t.Fatalf("codex upgrade did not resume exact ID with bypass hook trust: %+v", cdxAfter)
@@ -390,7 +359,7 @@ func assertRexTerminalSplit(t *testing.T, rexDir, wantDir string) {
 	t.Fatalf("expected rex split action in actions.json: %s", string(raw))
 }
 
-func TestStartTaskSafePoliciesAndMultilinePromptsAcrossTmuxAndRex(t *testing.T) {
+func TestStartTaskSafePoliciesAndMultilinePromptsOnRex(t *testing.T) {
 	se := newSessionEnv(t)
 	rexDir := se.installFakeRex()
 
@@ -401,15 +370,15 @@ func TestStartTaskSafePoliciesAndMultilinePromptsAcrossTmuxAndRex(t *testing.T) 
 	prompt := "Line 1 with 'quotes' and \"double\"\nLine 2 $(touch INJECTED) && `backtick`\nLine 3: fix tests"
 	var out, errBuf bytes.Buffer
 
-	// 1. Claude start-task in tmux -> manual approvals, NO --dangerously-skip-permissions, upgrade preserves safe policy
+	// 1. Claude start-task in Rex -> manual approvals, NO --dangerously-skip-permissions, upgrade preserves safe policy
 	backend, err := Start(StartOpts{
-		Harness: "claude", Name: "slack-c1-1", Directory: repo, UseTmux: true,
+		Harness: "claude", Name: "slack-c1-1", Directory: repo, UseRex: true,
 		Policy: PolicySafe, Prompt: prompt, Stdout: &out, Stderr: &errBuf,
 	})
-	if err != nil || backend != "tmux" {
+	if err != nil || backend != "rex" {
 		t.Fatalf("claude start-task failed: backend=%s err=%v", backend, err)
 	}
-	se.waitTmuxReady("claude", "slack-c1-1")
+	firstClaudePID := se.waitRexReady("claude", "slack-c1-1", 0)
 	cRec := se.readRecord("claude", "slack-c1-1")
 	if slices.Contains(cRec.Args, "--dangerously-skip-permissions") {
 		t.Fatalf("claude start-task must NOT use --dangerously-skip-permissions: %v", cRec.Args)
@@ -424,7 +393,7 @@ func TestStartTaskSafePoliciesAndMultilinePromptsAcrossTmuxAndRex(t *testing.T) 
 	if err := Upgrade("claude", "", &out, &errBuf); err != nil {
 		t.Fatalf("claude safe upgrade failed: %v", err)
 	}
-	se.waitTmuxReady("claude", "slack-c1-1")
+	_ = se.waitRexReady("claude", "slack-c1-1", firstClaudePID)
 	cAfter := se.readRecord("claude", "slack-c1-1")
 	if slices.Contains(cAfter.Args, "--dangerously-skip-permissions") || !slices.Contains(cAfter.Args, "manual") {
 		t.Fatalf("claude upgrade escalated policy from safe: %v", cAfter.Args)
@@ -457,14 +426,14 @@ func TestStartTaskSafePoliciesAndMultilinePromptsAcrossTmuxAndRex(t *testing.T) 
 		t.Fatalf("agy Rex upgrade escalated policy from safe: %v", aAfter.Args)
 	}
 
-	// 3. Codex start-task in tmux -> -s workspace-write -a on-request
+	// 3. Codex start-task in Rex -> -s workspace-write -a on-request
 	if _, err := Start(StartOpts{
-		Harness: "codex", Name: "slack-c1-3", Directory: repo, UseTmux: true,
+		Harness: "codex", Name: "slack-c1-3", Directory: repo, UseRex: true,
 		Policy: PolicySafe, Prompt: prompt, Stdout: &out, Stderr: &errBuf,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	se.waitTmuxReady("codex", "slack-c1-3")
+	_ = se.waitRexReady("codex", "slack-c1-3", 0)
 	cdxRec := se.readRecord("codex", "slack-c1-3")
 	if slices.Contains(cdxRec.Args, "--dangerously-bypass-approvals-and-sandbox") {
 		t.Fatalf("codex start-task must NOT bypass approvals: %v", cdxRec.Args)
@@ -480,6 +449,7 @@ func TestStartTaskSafePoliciesAndMultilinePromptsAcrossTmuxAndRex(t *testing.T) 
 
 func TestSessionSetupCheckAndHookPreservation(t *testing.T) {
 	se := newSessionEnv(t)
+	_ = se.installFakeRex()
 	hooksFile := filepath.Join(se.base, ".gemini", "config", "hooks.json")
 	_ = os.MkdirAll(filepath.Dir(hooksFile), 0o755)
 	_ = os.WriteFile(hooksFile, []byte(`{"fleet":{"SessionStart":[{"type":"command","command":"fleet-hook"}]}}`), 0o644)
@@ -488,7 +458,7 @@ func TestSessionSetupCheckAndHookPreservation(t *testing.T) {
 	if err := Setup(SetupOpts{CheckOnly: true, Stdout: &out, Stderr: &errBuf}); err != nil {
 		t.Fatalf("setup --check failed: %v\n%s", err, out.String())
 	}
-	if !strings.Contains(out.String(), "tmux") || !strings.Contains(out.String(), "claude") {
+	if !strings.Contains(out.String(), "rex") || !strings.Contains(out.String(), "claude") {
 		t.Fatalf("unexpected setup check output:\n%s", out.String())
 	}
 	if strings.Contains(out.String(), "lazygit") {
@@ -603,13 +573,9 @@ func TestAgyDefaultAppBackendLifecycle(t *testing.T) {
 	_ = db.Close()
 
 	var out, errBuf bytes.Buffer
-	// 8. Before any live hub exists, Start fails with clear error mentioning --rex / --tmux.
-	if _, err := Start(StartOpts{Harness: "agy", Name: "nohub", Directory: repo, Stdout: &out, Stderr: &errBuf}); err == nil || !strings.Contains(err.Error(), "--rex / --tmux") {
-		t.Fatalf("expected missing hub error mentioning --rex / --tmux, got %v", err)
-	}
-	// 9. --rex and --tmux together are rejected.
-	if _, err := Start(StartOpts{Harness: "agy", Name: "badflags", Directory: repo, UseRex: true, UseTmux: true, Stdout: &out, Stderr: &errBuf}); err == nil || !strings.Contains(err.Error(), "cannot be combined") {
-		t.Fatalf("expected --rex/--tmux conflict error, got %v", err)
+	// 8. Before any live hub exists, Start fails with clear error mentioning --rex.
+	if _, err := Start(StartOpts{Harness: "agy", Name: "nohub", Directory: repo, Stdout: &out, Stderr: &errBuf}); err == nil || !strings.Contains(err.Error(), "--rex") {
+		t.Fatalf("expected missing hub error mentioning --rex, got %v", err)
 	}
 
 	// Start mock Antigravity hub.
@@ -2029,16 +1995,8 @@ while True:
 	if !ok || st.ID != rec.ID || st.PID != strconv.Itoa(rec.PID) {
 		t.Fatalf("expected Rex state synced with TUI PID %d and ID %s, got ok=%v st=%+v", rec.PID, rec.ID, ok, st)
 	}
-	// Codex archive notifications carry only the thread ID. A same-named
-	// tmux session must survive when the thread belongs to Rex.
-	if _, err := tmuxCmd("new-session", "-d", "-s", "codex-remote-rex", "sleep 60"); err != nil {
-		t.Fatal(err)
-	}
 	if err := KillAgent(KillTarget{Harness: HarnessCodex, FullRawID: rec.ID}, &out, &errBuf); err != nil {
 		t.Fatal(err)
-	}
-	if !tmuxHasSession("=codex-remote-rex") {
-		t.Fatal("archive killed a same-named tmux session")
 	}
 	if _, statErr := os.Stat(codexBindingPath("remote-rex")); !os.IsNotExist(statErr) {
 		t.Fatalf("expected binding cleaned up on archive, got err=%v", statErr)

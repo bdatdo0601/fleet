@@ -162,7 +162,7 @@ func (d *Daemon) hasSession(rawID string) bool {
 
 func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agents.NodeSpawnResult, *agents.CapabilityError, error) {
 	reqBack := cmp.Or(p.Backend, d.opts.DefaultBackend, agents.BackendAuto)
-	resolvedBack, capErr := agents.ResolveSpawnBackend(d.device, p.Harness, reqBack, d.probeProviders())
+	resolvedBack, capErr := agents.ResolveSpawnBackend(d.device, p.Harness, reqBack, d.probeProviders(ctx))
 	if capErr != nil {
 		return agents.NodeSpawnResult{}, capErr, nil
 	}
@@ -183,7 +183,6 @@ func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agent
 		Name:      p.Name,
 		Directory: dir,
 		UseRex:    resolvedBack == agents.BackendRex,
-		UseTmux:   resolvedBack == agents.BackendTmux,
 		Model:     p.Model,
 		Policy:    pol,
 		Prompt:    p.Prompt,
@@ -239,7 +238,6 @@ func (d *Daemon) execSpawn(ctx context.Context, p agents.NodeSpawnParams) (agent
 				}
 				ts.rexSession = codexBinding.RexSession
 				ts.rexBlock = codexBinding.RexBlock
-				ts.tmuxPane = codexBinding.TmuxPane
 			}
 			d.sessions[rawID] = ts
 			snap := d.toSnapshot(ts)
@@ -346,7 +344,7 @@ func (d *Daemon) execClose(ctx context.Context, p agents.NodeCloseParams) error 
 	var ids []string
 	if sessHarness == session.HarnessCodex && !p.DuplicateSpawn {
 		ids = []string{p.FullRawID}
-		if (p.FullRawID == "" || strings.HasPrefix(p.FullRawID, "pid-")) && session.ValidateName(p.Name) == nil {
+		if p.FullRawID == "" && session.ValidateName(p.Name) == nil {
 			if b, ok := session.LookupCodexBindingByName(p.Name); ok && p.PID != nil && *p.PID == b.PID {
 				ids = []string{b.RawID}
 			}
@@ -365,7 +363,7 @@ func (d *Daemon) execClose(ctx context.Context, p agents.NodeCloseParams) error 
 	})
 	d.removeTrackedByTarget(p.FullRawID, p.Name)
 	if err == nil {
-		d.codexAS.archiveThreads(ctx, ids, d.opts.Stderr)
+		d.archiveCodexThreadsSync(ctx, ids)
 		d.archiveClaudeTargets(claudeTargets)
 	}
 	return err
@@ -445,7 +443,7 @@ func (d *Daemon) execCloseAll(ctx context.Context, p agents.NodeCloseAllParams) 
 	d.mu.Unlock()
 	d.writePersistedSessions(seq, data)
 	if err == nil {
-		d.codexAS.archiveThreads(ctx, ids, d.opts.Stderr)
+		d.archiveCodexThreadsSync(ctx, ids)
 		d.archiveClaudeTargets(claudeTargets)
 	}
 	return err
