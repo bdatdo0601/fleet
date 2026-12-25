@@ -27,13 +27,11 @@
 
 See also: [Command Reference](commands.md) · [Security & FAQ](security-and-faq.md)
 
-## Setup (3 Modular Layers)
+## Setup (Layer 1 — Fleet Core)
 
-Fleet separates setup into three independent layers so you can stop at Core or add Assistant and Plugins later. Check readiness anytime with `fleet setup status`.
+This guide covers **Layer 1 (Fleet Core)**: Nebula mesh, ingress (`direct` or `lightsail`), `fleet serve`, `fleet node`, Event Stream, Tool Plane, Memory, and opt-in HTTPS/split-DNS (`--tls-domain`), Passkey SSO (`--with-auth`), and Observability (`--with-observability`). Check readiness anytime with `fleet setup status`.
 
-- **Layer 1 — Fleet Core:** Nebula mesh, ingress (`direct` or `lightsail`), `fleet serve`, `fleet node`, Event Stream, Tool Plane, and Memory — plus opt-in HTTPS/split-DNS (`--tls-domain`), Passkey SSO (`--with-auth`), and Observability (`--with-observability`).
-- **Layer 2 — Fleet Assistant (optional):** `fleet setup assistant` provisions the isolated `fleet-assistant` OS user, vault ACLs, LLM provider, and runs `doctor`.
-- **Layer 3 — Fleet Plugins (optional):** `fleet setup plugin <ref>` installs, configures secrets, and doctors optional Manifest v2 plugins (such as `slacker` or custom repos).
+Once Core is running, see [Assistant & Plugins](assistant-and-plugins.md) to optionally add **Layer 2 (Fleet Assistant)** or **Layer 3 (Fleet Plugins)**.
 
 ### 1. Prerequisites (lighthouse)
 

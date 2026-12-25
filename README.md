@@ -4,11 +4,12 @@ A self-hosted personal control plane and [Nebula](https://github.com/slackhq/neb
 
 ## What Fleet gives you
 
-- **Native sessions, zero wrapper lock-in:** Monitor, steer, and spawn Claude, Codex, and Antigravity sessions from your phone, embedded Web PWA, or Slack, then attach back into the native CLI or desktop app at your desk.
+- **Private Nebula mesh & flexible ingress:** Connect your Macs and phone over a self-hosted [Nebula](https://github.com/slackhq/nebula) mesh using direct UDP 443 port-forwarding (with optional Route 53 DDNS) or an AWS Lightsail WireGuard proxy.
+- **Native sessions, zero wrapper lock-in:** Monitor, steer, and spawn Claude, Codex, and Antigravity sessions from your phone or embedded Web PWA, then attach back into the native CLI or desktop app at your desk.
 - **Cross-session agent mesh:** Sessions discover, inspect, message, watch, and hand off work across providers and Macs via `fleet node` (`Codex` can talk to `Claude` or `Antigravity` natively).
-- **Always-on chief-of-staff assistant:** An OS-isolated macOS user (`fleet-assistant`) runs continuously with macOS Seatbelt Code Mode sandboxing, Markdown vault skills, durable turns, and human approval gates.
-- **Shared context & memory:** Preferences and repo conventions (`fleet memory`) sync across every Mac and harness with automatic `SessionStart` injection and optional async curation.
-- **Self-hosted plugins on a private mesh:** Extensible plugins (`slacker`, `pocket-id`, and custom plugins) run on an always-on home Mac as a single Go binary (`CGO_ENABLED=0`) with dual Ed25519 + ML-DSA-87 signed OTA updates.
+- **Tool Plane, Event Stream & Shared Memory:** Preferences and repo conventions (`fleet memory`) sync across every Mac and harness with automatic `SessionStart` injection, backed by `events.db` and standalone Cedar-gated Skill Packs (`internal/toolplane`).
+- **Core HTTPS, Passkey SSO & Observability:** Opt into Let's Encrypt mesh HTTPS/split-DNS (`--tls-domain`), Passkey OIDC (`--with-auth`), and VictoriaMetrics/VictoriaLogs (`--with-observability`) right inside Layer 1 setup.
+- **Single binary & signed OTA:** Runs on an always-on home Mac or Linux host as a single Go binary (`CGO_ENABLED=0`) with optional dual Ed25519 + ML-DSA-87 signed OTA updates.
 
 ## Architecture
 
@@ -18,21 +19,14 @@ A self-hosted personal control plane and [Nebula](https://github.com/slackhq/neb
                              UDP 443 / Nebula mesh
                        (or optional Lightsail WireGuard proxy)
                                          ▼
-  home Mac lighthouse (10.213.0.1)
-  ├── fleet serve :7443 / :443   Embedded Svelte 5 PWA + mesh control plane
-  ├── ~/.fleet/                  fleet.db (PKI/devices), agents.db, memory.db
-  ├── fleet-assistant            OS-isolated chief-of-staff + Seatbelt Code Mode
-  ├── plugins                    Built-in slacker, pocket-id, and custom plugins
+  home Mac / Linux lighthouse (10.213.0.1)
+  ├── fleet serve :7443 / :443   Embedded Svelte 5 PWA, Tool Plane, and mesh control plane
+  ├── ~/.fleet/                  fleet.db (PKI/devices), agents.db, events.db, memory.db
+  ├── optional core modules      HTTPS/split-DNS (tls), Passkey SSO (pocket-id), Observability
   └── signed OTA mirror          Ed25519 + ML-DSA-87 verified releases (`fleet sync`)
 ```
 
-## Quick Start
-
-Fleet onboarding is modular across three independent layers:
-
-1. **Layer 1 — Fleet Core:** Nebula mesh, ingress (`direct` or `lightsail`), `fleet serve`, `fleet node`, Event Stream, Tool Plane, and Memory — plus opt-in HTTPS/split-DNS, Passkey SSO (`pocket-id` + `auth`), and Observability (`VictoriaMetrics`/`VictoriaLogs`).
-2. **Layer 2 — Fleet Assistant (optional):** OS-isolated `fleet-assistant` daemon for Chat, Digest, Briefing, Triage, and Actions.
-3. **Layer 3 — Fleet Plugins (optional):** Manifest v2 domain plugins (such as `slacker` or your own custom plugins).
+## Quick Start (Layer 1 — Fleet Core)
 
 **Requirements:** An always-on macOS or Linux lighthouse, plus either direct UDP 443 port-forwarding (with optional Route 53 DDNS) or an AWS Lightsail UDP proxy (`--ingress lightsail`). Homebrew and `gh` are only needed on macOS if you use `awscli` or host a private OTA release repo.
 
@@ -40,7 +34,7 @@ Fleet onboarding is modular across three independent layers:
    ```bash
    curl -fsSL https://raw.githubusercontent.com/bdatdo0601/fleet/main/install.sh | sh
    ```
-2. **Layer 1 — Set up Fleet Core** on the lighthouse:
+2. **Set up Fleet Core** on the lighthouse:
    ```bash
    fleet setup core --host lighthouse.example.com --ingress lightsail --aws-region us-east-1
    # Optional Core modules (run now or anytime later):
@@ -56,23 +50,24 @@ Fleet onboarding is modular across three independent layers:
    fleet approve-mobile phone --generate-key # creates phone.nebula.yml -> AirDrop -> Add Site -> From file
    ```
    *(Prefer keeping the private key on your phone? Use `--template` and `--qr`; see [Phones and tablets](docs/setup.md#phones-and-tablets).)*
-4. **Layer 2 & Layer 3 (optional):**
-   ```bash
-   fleet setup assistant                  # Layer 2: isolated assistant user, vault, LLM provider, doctor
-   fleet setup plugin slacker             # Layer 3: install, configure secrets, and doctor a plugin
-   fleet setup status                     # inspect readiness across all 3 layers
-   ```
-5. **Open the control plane** at `http://10.213.0.1:7443/` (or `https://fleet.example.com/` when TLS is enabled). Core-only deployments land on `#overview` and hide unconfigured assistant views until Layer 2 is active.
+4. **Open the control plane** at `http://10.213.0.1:7443/` (or `https://fleet.example.com/` when TLS is enabled) and check `fleet setup status`. Core-only deployments land on `#overview` and keep unconfigured optional layers hidden.
 
 See [Setup & Operations](docs/setup.md) for full prerequisites, OTA release signing, Lightsail proxy, Route 53 DDNS, and phone setup.
+
+## Optional Layers (Layers 2 & 3)
+
+Once Layer 1 Core is running, you can add optional layers separately. Full setup instructions and architecture live in [Assistant & Plugins](docs/assistant-and-plugins.md):
+
+- **Layer 2 — Fleet Assistant:** OS-isolated `fleet-assistant` daemon for digest, triage, briefing, chat, actions, and Seatbelt Code Mode.
+- **Layer 3 — Fleet Plugins:** Manifest v2 domain plugins (such as `slacker` and custom plugins) that attach to the Core Event Stream, Tool Plane, and Edge proxy.
 
 ## Documentation
 
 | Guide | Covers |
 |---|---|
-| [Setup & Operations](docs/setup.md) | Prerequisites, signed OTA releases, Lightsail proxy, Route 53 DDNS, joining Macs & phones, HTTPS/PWA, and day-to-day ops |
+| [Setup & Operations](docs/setup.md) | Layer 1 Core setup: prerequisites, signed OTA releases, Lightsail proxy, Route 53 DDNS, TLS/Auth/Observability, joining Macs & phones, and day-to-day ops |
 | [Agents, Sessions & Memory](docs/agents-and-sessions.md) | `fleet node` MCP gateway, cross-provider session mesh, `fleet session`, shared browser, `fleet memory`, and `fleet style` |
-| [Assistant & Plugins](docs/assistant-and-plugins.md) | Always-on `fleet-assistant` OS user space, Seatbelt Code Mode, Event Trust, and built-in plugins (`slacker`, `pocket-id`) |
+| [Assistant & Plugins](docs/assistant-and-plugins.md) | Optional Layer 2 (Assistant) and Layer 3 (Plugins) setup, architecture, OS user-space isolation, Seatbelt Code Mode, Event Trust, and built-in `slacker` plugin |
 | [Command Reference](docs/commands.md) | Full CLI command table and embedded Web UI overview |
 | [Security & FAQ](docs/security-and-faq.md) | Security model, groups & firewall access matrix, operational hardening checklist, and FAQ |
 
