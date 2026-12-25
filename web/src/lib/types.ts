@@ -2,10 +2,11 @@ import type { HITLScorecard } from './chat/permissions';
 import type { WidgetActionState } from './chat/widgetActionState';
 import type { JsonObject, JsonValue } from './decode';
 import type { ExternalLink } from './externalLinks';
+import type { OverviewLayersSummary } from './layers';
 import type { OverviewMemorySummary, OverviewReflectorSummary } from './memoryV2';
 import type { EventDecision, FleetEvent } from './triageTypes';
 
-export type { OverviewMemorySummary, OverviewReflectorSummary };
+export type { OverviewLayersSummary, OverviewMemorySummary, OverviewReflectorSummary };
 
 export type BadgeVariant = 'neutral' | 'info' | 'ok' | 'warn' | 'danger';
 
@@ -39,6 +40,7 @@ export interface OverviewAgentsSummary {
 
 export interface OverviewAssistantSummary {
   enabled?: boolean;
+  configured?: boolean;
   pending_approvals?: number;
   needs_user_topics?: number;
   attention_count?: number;
@@ -100,6 +102,7 @@ export interface OverviewData {
   memory?: OverviewMemorySummary;
   reflector?: OverviewReflectorSummary;
   assistant?: OverviewAssistantSummary;
+  layers?: OverviewLayersSummary;
   usage?: HarnessUsageItem[];
 }
 

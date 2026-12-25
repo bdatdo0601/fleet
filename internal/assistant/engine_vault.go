@@ -43,7 +43,7 @@ func (e *Engine) ResolveVault(name string) (*Vault, VaultTarget, error) {
 			AutoWriteDirs: append([]string(nil), cfg.AutoWriteDirs...),
 		}, nil
 	}
-	return nil, VaultTarget{}, newErr(fmt.Sprintf("unknown vault %q (personal vaults are managed via plugins such as big-boi)", name), http.StatusNotFound)
+	return nil, VaultTarget{}, newErr(fmt.Sprintf("unknown vault %q (personal vaults are managed via domain plugins)", name), http.StatusNotFound)
 }
 
 // SearchVaults searches Markdown notes in the primary agent vault ("all", "agent", or empty).

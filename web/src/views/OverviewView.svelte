@@ -1,5 +1,6 @@
 <script lang="ts">
   import Badge from "../components/Badge.svelte";
+  import OverviewLayersSection from "../components/OverviewLayersSection.svelte";
   import Section from "../components/Section.svelte";
   import UsageCard from "../components/UsageCard.svelte";
   import Card from "../components/ui/Card.svelte";
@@ -345,6 +346,10 @@
       {/if}
     </Card>
   {/snippet}
+
+  {#if appStore.isAdmin && ov.layers}
+    <OverviewLayersSection layers={ov.layers} />
+  {/if}
 
   <Section title="Live Activity">
     {#snippet actions()}

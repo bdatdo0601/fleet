@@ -14,6 +14,7 @@
 
 <script lang="ts">
   import { onMount } from "svelte";
+  import LayerSetupCard from "./components/LayerSetupCard.svelte";
   import MobileHeader from "./components/MobileHeader.svelte";
   import ModalHost from "./components/ModalHost.svelte";
   import NavDrawer from "./components/NavDrawer.svelte";
@@ -23,6 +24,7 @@
   import EmptyState from "./components/ui/EmptyState.svelte";
   import { AUTH_REQUIRED_EVENT } from "./lib/api";
   import { getStringProp, readErrorMessage, readJsonObject } from "./lib/decode";
+  import { isAssistantAvailable } from "./lib/layers";
   import { appStore } from "./lib/stores/app.svelte";
   import { isChunkLoadError } from "./lib/stores/appUpdates";
 
@@ -53,6 +55,8 @@
         ? appStore.route
         : "overview",
   );
+
+  const assistantReady = $derived(!appStore.overview || isAssistantAvailable(appStore.overview));
 
   const ActiveAdminView = $derived(
     activeAdminRoute ? (loadedAdminViews[activeAdminRoute] ?? null) : null,
@@ -85,7 +89,7 @@
     viewLoadError = "";
 
     if (isChat) {
-      if (loadedChatView) {
+      if (!assistantReady || loadedChatView) {
         return;
       }
 
@@ -294,7 +298,20 @@
         {/snippet}
       </AlertBanner>
     {:else if appStore.route === "chat"}
-      {#if loadedChatView}
+      {#if appStore.overview && !assistantReady}
+        <LayerSetupCard
+          badge="Layer 2 · Assistant"
+          title="Fleet Assistant is not configured"
+          description="Layer 1 Core is active. Run the assistant setup command on your lighthouse to enable Chat, Digest, Briefing, Triage, and Actions."
+          command="fleet setup assistant"
+          steps={[
+            "Provisions the isolated fleet-assistant OS user and sockets.",
+            "Configures your vault path and LLM provider API key.",
+            "Reloads the control plane automatically once ready.",
+          ]}
+          onNavigateOverview={() => appStore.navigate("#overview")}
+        />
+      {:else if loadedChatView}
         {@const ChatView = loadedChatView}
         <ChatView ctx={navCtx} sub={appStore.subRoute} />
       {:else}

@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/events"
 )
 
 const (
@@ -56,7 +58,7 @@ func wikiToolSpecs() []ToolSpec {
 			"title":         strProp("Note or capture title"),
 			"content":       strProp("Note or capture body content"),
 			"kind":          strProp("Optional kind hint (note | signal | reference)"),
-			"source":        strProp("Optional event/origin source (e.g. bigboi.imessage.message, fleet.session)"),
+			"source":        strProp("Optional event/origin source (e.g. imessage.message, fleet.session)"),
 			"tags":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			"target_wiki":   strProp("Optional explicit wiki ID override"),
 			"trust_profile": strProp("Caller trust profile filter: personal (default) | work"),
@@ -153,8 +155,8 @@ func (e *Engine) classifyWikiRoute(
 }
 
 func classifyWikiBySourcePrefix(source string, byID map[string]FederatedWiki) (WikiRouteResult, bool) {
-	src := strings.ToLower(strings.TrimSpace(source))
-	if hasAnySourcePrefix(src, "bigboi.imessage.", "bigboi.signal.", "bigboi.gmessages.", "bigboi.doordash.", "bigboi.gsuite.") {
+	src := events.CanonicalEventType(source)
+	if hasAnySourcePrefix(src, "imessage.", "signal.", "gmessages.", "doordash.", "gsuite.") {
 		if wk, ok := byID["personal"]; ok {
 			return WikiRouteResult{
 				TargetWiki:     wk.ID,

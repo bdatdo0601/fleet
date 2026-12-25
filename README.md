@@ -28,15 +28,23 @@ A self-hosted personal control plane and [Nebula](https://github.com/slackhq/neb
 
 ## Quick Start
 
+Fleet onboarding is modular across three independent layers:
+
+1. **Layer 1 — Fleet Core:** Nebula mesh, ingress (`direct` or `lightsail`), `fleet serve`, `fleet node`, Event Stream, Tool Plane, and Memory — plus opt-in HTTPS/split-DNS, Passkey SSO (`pocket-id` + `auth`), and Observability (`VictoriaMetrics`/`VictoriaLogs`).
+2. **Layer 2 — Fleet Assistant (optional):** OS-isolated `fleet-assistant` daemon for Chat, Digest, Briefing, Triage, and Actions.
+3. **Layer 3 — Fleet Plugins (optional):** Manifest v2 domain plugins (such as `slacker` or your own custom plugins).
+
 **Requirements:** An always-on macOS or Linux lighthouse, plus either direct UDP 443 port-forwarding (with optional Route 53 DDNS) or an AWS Lightsail UDP proxy (`--ingress lightsail`). Homebrew and `gh` are only needed on macOS if you use `awscli` or host a private OTA release repo.
 
 1. **Install `fleet`** on the lighthouse and target Macs (downloads the SHA-256-verified binary from public GitHub Releases with OTA disabled by default; see [Setup & Operations](docs/setup.md#2-install) for private signed OTA repos or building from source):
    ```bash
    curl -fsSL https://raw.githubusercontent.com/bdatdo0601/fleet/main/install.sh | sh
    ```
-2. **Initialize the lighthouse** (creates the CA, registry, and services):
+2. **Layer 1 — Set up Fleet Core** on the lighthouse:
    ```bash
-   fleet init --host lighthouse.example.com --ingress lightsail --aws-region us-east-1
+   fleet setup core --host lighthouse.example.com --ingress lightsail --aws-region us-east-1
+   # Optional Core modules (run now or anytime later):
+   # fleet setup core --tls-domain fleet.example.com --with-auth --with-observability
    ```
 3. **Join your devices:**
    ```bash
@@ -48,7 +56,13 @@ A self-hosted personal control plane and [Nebula](https://github.com/slackhq/neb
    fleet approve-mobile phone --generate-key # creates phone.nebula.yml -> AirDrop -> Add Site -> From file
    ```
    *(Prefer keeping the private key on your phone? Use `--template` and `--qr`; see [Phones and tablets](docs/setup.md#phones-and-tablets).)*
-4. **Open the control plane** at `http://10.213.0.1:7443/`, or run `fleet tls setup --domain fleet.example.com` for mesh HTTPS and PWA install on macOS and iOS.
+4. **Layer 2 & Layer 3 (optional):**
+   ```bash
+   fleet setup assistant                  # Layer 2: isolated assistant user, vault, LLM provider, doctor
+   fleet setup plugin slacker             # Layer 3: install, configure secrets, and doctor a plugin
+   fleet setup status                     # inspect readiness across all 3 layers
+   ```
+5. **Open the control plane** at `http://10.213.0.1:7443/` (or `https://fleet.example.com/` when TLS is enabled). Core-only deployments land on `#overview` and hide unconfigured assistant views until Layer 2 is active.
 
 See [Setup & Operations](docs/setup.md) for full prerequisites, OTA release signing, Lightsail proxy, Route 53 DDNS, and phone setup.
 

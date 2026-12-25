@@ -13,7 +13,11 @@ Fleet runs an always-on chief-of-staff assistant inside an isolated macOS user s
 
 On the lighthouse, the always-on assistant runs in its own unprivileged macOS user space (`fleet-assistant`, state in `~fleet-assistant/.fleet-assistant/`) separate from the owner's `fleet serve` daemon:
 
-- **Provision & onboard on the lighthouse:**
+- **Provision & onboard on the lighthouse (recommended):**
+  ```sh
+  fleet setup assistant --vault ~/Documents/Vault --api-key-op-ref 'op://FleetAgent/OpenRouter/api_key'
+  ```
+- **Or run the granular user-space commands:**
   ```sh
   fleet assistant user create --vault ~/Documents/Vault            # creates fleet-assistant user, Python venv, LaunchDaemon, and vault ACL (any Markdown folder works, including an Obsidian vault)
   fleet assistant user status [--json]                             # inspect OS user, shared sockets, tokens, venv, and ACL grants
@@ -30,6 +34,8 @@ On the lighthouse, the always-on assistant runs in its own unprivileged macOS us
 Slack Socket Mode listening, reaction-triggered session dispatch, `@bot` delegation, and Slack MCP tools run through the built-in `slacker` plugin (`internal/slackerplugin/`, installed via `fleet plugin install slacker`), supervised on the lighthouse and exposed over the mesh at `https://slacker.<mesh-domain>` and in Web UI `#plugins`.
 
 ### Setup
+
+For a single guided flow (install, secret setup, and doctor), run `fleet setup plugin slacker --profile personal`. Or run each step manually:
 
 1. **Install the built-in plugin and print the Slack App Manifest:**
    ```bash

@@ -9,8 +9,10 @@
     { value: '30000', label: 'Auto: 30s' },
   ];
 
-  export function getVisibleNavItems(isAdmin: boolean) {
-    return NAV_ITEMS.filter((item) => !item.adminOnly || isAdmin);
+  export function getVisibleNavItems(isAdmin: boolean, assistantAvailable = true) {
+    return NAV_ITEMS.filter(
+      (item) => (!item.adminOnly || isAdmin) && (item.id !== 'chat' || assistantAvailable)
+    );
   }
 
   export function formatCallerText(caller: CallerInfo | null) {

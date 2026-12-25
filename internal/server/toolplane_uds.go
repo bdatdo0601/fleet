@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -244,8 +243,12 @@ func (u *ToolPlaneUDSServer) Start(ctx context.Context) error {
 	if u.socketPath == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(u.socketPath), 0o755); err != nil {
+	ok, err := ensureAssistantSocketDir(u.socketPath, 0o755, "toolplane.sock", os.Stderr)
+	if err != nil {
 		return err
+	}
+	if !ok {
+		return nil
 	}
 	_ = os.Remove(u.socketPath)
 	ln, err := net.Listen("unix", u.socketPath)

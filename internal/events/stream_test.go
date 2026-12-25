@@ -277,3 +277,44 @@ func TestCompiledPluginStreamExcludePrivateVisibility(t *testing.T) {
 		t.Fatal("expected allow_private=true rule to allow visibility=private event")
 	}
 }
+
+func TestCanonicalEventTypeAndGenericPluginNamespaces(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"bigboi.github.pr.merged", "github.pr.merged"},
+		{"acme.github.release.published", "github.release.published"},
+		{"acme.imessage.message", "imessage.message"},
+		{"myplugin.signal.received", "signal.received"},
+		{"myplugin.vault.wiki.handoff", "vault.wiki.handoff"},
+		{"myplugin.interest.article", "interest.article"},
+		{"myplugin.gsuite.email.received", "gsuite.email.received"},
+		{"myplugin.portfolio.updated", "portfolio.updated"},
+		{"myplugin.post.published", "post.published"},
+		{"github.pr.merged", "github.pr.merged"},
+		{"agent.session.started", "agent.session.started"},
+		{"custom.unrecognized.event", "custom.unrecognized.event"},
+	}
+	for _, tc := range cases {
+		if got := CanonicalEventType(tc.in); got != tc.want {
+			t.Fatalf("CanonicalEventType(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if kind := NormalizeEventKind("", "acme.imessage.message", nil); kind != EventKindConversation {
+		t.Fatalf("NormalizeEventKind(acme.imessage.message) = %q, want %q", kind, EventKindConversation)
+	}
+	if src := formatStreamEventSource("plugin:my-plugin", ""); src != "My Plugin" {
+		t.Fatalf("formatStreamEventSource(plugin:my-plugin) = %q, want %q", src, "My Plugin")
+	}
+	if src := formatStreamEventSource("plugin:big-boi", ""); src != "Big Boi" {
+		t.Fatalf("formatStreamEventSource(plugin:big-boi) = %q, want %q", src, "Big Boi")
+	}
+	if pub := defaultStreamPublicKind("acme.post.published"); pub != "blog.published" {
+		t.Fatalf("defaultStreamPublicKind(acme.post.published) = %q, want blog.published", pub)
+	}
+	if lbl := streamTypeDisplayLabel("acme.thought.posted"); lbl != "Note" {
+		t.Fatalf("streamTypeDisplayLabel(acme.thought.posted) = %q, want Note", lbl)
+	}
+}

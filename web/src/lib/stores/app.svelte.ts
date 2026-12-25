@@ -9,6 +9,7 @@ import {
   syncWebPresence,
 } from '../api';
 import { getNumberProp, type JsonObject, readErrorMessage } from '../decode';
+import { isAssistantAvailable } from '../layers';
 import { reconcileValue } from '../reconcile';
 import type { CallerInfo, ModalOptions, OverviewData } from '../types';
 import {
@@ -395,7 +396,8 @@ class AppStore {
     this.routeSignal = this.routeAbortController.signal;
     this.runRouteCleanups();
 
-    const { section, sub, deniedAdmin } = resolveRouteTransition(this.isAdmin);
+    const assistantReady = !this.overview || isAssistantAvailable(this.overview);
+    const { section, sub, deniedAdmin } = resolveRouteTransition(this.isAdmin, assistantReady);
 
     if (deniedAdmin) {
       this.toast('Admin device required for that view', 'warn');
@@ -424,7 +426,14 @@ class AppStore {
     this.applyOverviewSnapshot(ov);
     this.updateAlertsState();
     this.syncOverviewBadgeCount();
-    this.ensureAssistantSSE();
+
+    if (isAssistantAvailable(ov)) {
+      this.ensureAssistantSSE();
+    } else {
+      this.assistantSseClient?.disconnect();
+      this.assistantSseClient = null;
+      this.sseStatus = 'disconnected';
+    }
 
     if (isRouteTransitionNeeded(hadOverview, prevAdmin, this.isAdmin, this.route, this.subRoute)) {
       this.applyHashRoute();

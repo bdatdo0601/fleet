@@ -27,7 +27,13 @@
 
 See also: [Command Reference](commands.md) · [Security & FAQ](security-and-faq.md)
 
-## Setup
+## Setup (3 Modular Layers)
+
+Fleet separates setup into three independent layers so you can stop at Core or add Assistant and Plugins later. Check readiness anytime with `fleet setup status`.
+
+- **Layer 1 — Fleet Core:** Nebula mesh, ingress (`direct` or `lightsail`), `fleet serve`, `fleet node`, Event Stream, Tool Plane, and Memory — plus opt-in HTTPS/split-DNS (`--tls-domain`), Passkey SSO (`--with-auth`), and Observability (`--with-observability`).
+- **Layer 2 — Fleet Assistant (optional):** `fleet setup assistant` provisions the isolated `fleet-assistant` OS user, vault ACLs, LLM provider, and runs `doctor`.
+- **Layer 3 — Fleet Plugins (optional):** `fleet setup plugin <ref>` installs, configures secrets, and doctors optional Manifest v2 plugins (such as `slacker` or custom repos).
 
 ### 1. Prerequisites (lighthouse)
 
@@ -175,7 +181,14 @@ invoke your local `aws` CLI to manage the CloudFormation stack and optional Rout
    - `fleet proxy deploy` and `fleet proxy destroy` accept `--profile <name>` (or use your default AWS CLI profile / environment variables).
 5. **No runtime AWS credentials required:** Once deployed, the LaunchDaemon (`fleet proxy run`) needs **zero AWS credentials**—it keeps only WireGuard keys and the proxy endpoint in `~/.fleet/proxy.json` (`0600`). You can let an SSO session expire after `deploy`, or even deploy from another machine via `fleet proxy template` and import the endpoint/keys with `fleet proxy configure`.
 
-### 4. Create the fleet
+### 4. Create the fleet (Layer 1 — Fleet Core)
+
+Recommended modular entrypoint (idempotent; also accepts `--tls-domain`, `--with-auth`, and `--with-observability`):
+```bash
+fleet setup core --host lighthouse.example.com --ingress lightsail --aws-region us-east-1
+```
+
+Or run the lower-level `fleet init` directly:
 
 Option A (direct router port-forward + optional Route 53 DDNS):
 ```bash

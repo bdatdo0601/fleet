@@ -108,7 +108,7 @@ function normalizeRssGroupFields(
 
   if (
     category.toLowerCase() !== 'rss' &&
-    !gLow.startsWith('bigboi.interest.') &&
+    !/^[^.]+\.interest\./.test(gLow) &&
     !gLow.startsWith('interest:') &&
     !subjectLower.startsWith('interest:')
   ) {
@@ -131,7 +131,13 @@ function hasCanonicalBackendGroup(category: string, groupKey: string, groupLabel
 
   const kLow = groupKey.toLowerCase();
 
-  if (kLow.startsWith('bigboi.') || kLow.startsWith('interest:') || kLow.startsWith('conv:')) {
+  if (
+    /^[a-z0-9_-]+\.(interest|vault|github|imessage|signal|gmessages|gsuite|doordash)\./.test(
+      kLow
+    ) ||
+    kLow.startsWith('interest:') ||
+    kLow.startsWith('conv:')
+  ) {
     return false;
   }
 

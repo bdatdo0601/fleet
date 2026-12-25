@@ -221,7 +221,7 @@ func printInboxDeploySuccess(cio *IO, stackName, dom, reg, ingestToken string, o
 	cio.printf("  Queue URL: %s\n", qURL)
 	cio.printf("  Queue ARN: %s\n", qARN)
 	cio.printf("\nWebhook URLs (keep the secret token path private):\n")
-	cio.printf("  GitHub:  %s/github (forwarded to plugin push_sources such as big-boi)\n", base)
+	cio.printf("  GitHub:  %s/github (forwarded to plugin push_sources)\n", base)
 	cio.printf("  Slack:   %s/slack\n", base)
 	cio.printf("  Generic: %s/generic\n", base)
 	cio.printf("  Plugins: %s/<source> (e.g. %s/gsuite for manifest push_sources)\n", base, base)

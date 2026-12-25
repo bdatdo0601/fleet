@@ -5,16 +5,18 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/bdatdo0601/fleet/internal/events"
 )
 
 const metaKeyDigestLastSlot = "events_digest_last_slot"
 
 func normalizeGitHubEventType(raw string) string {
-	clean := strings.ToLower(strings.TrimSpace(raw))
-	if strings.HasPrefix(clean, "bigboi.github.") {
-		return strings.TrimPrefix(clean, "bigboi.")
+	clean := events.CanonicalEventType(raw)
+	if strings.HasPrefix(clean, "github.") {
+		return clean
 	}
-	return clean
+	return strings.ToLower(strings.TrimSpace(raw))
 }
 
 func muteSubjectMatches(subj, ruleSubj string) bool {

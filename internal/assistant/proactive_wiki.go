@@ -66,7 +66,7 @@ func (e *Engine) buildTurnWikiBlock(ctx context.Context, userText string) string
 		return ""
 	}
 
-	const header = "[Relevant Wiki — ground answers in compiled knowledge; use `vault_read` or `bigboi_vault_read` for full pages]"
+	const header = "[Relevant Wiki — ground answers in compiled knowledge; use `vault_read` or the plugin's vault read tool for full pages]"
 	var b strings.Builder
 	b.WriteString(header)
 	seen := make(map[string]struct{}, len(hits))

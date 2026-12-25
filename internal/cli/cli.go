@@ -19,6 +19,7 @@ func usageText() string {
 
 Commands:
   init            (lighthouse, once) create CA + registry, start services
+  setup           modular 3-layer onboarding (status|core|assistant|plugin)
   join            (new Mac) request to join, then paste the approval
   approve         (admin) approve a pasted join request
   approve-mobile  (admin) issue a Mobile Nebula config or QR/cert for a phone/tablet
@@ -78,6 +79,7 @@ func dispatchCommand(cmd string, rest []string, cio *IO) (bool, error) {
 	}
 	handlers := map[string]func([]string, *IO) error{
 		"init":               cmdInit,
+		"setup":              cmdSetup,
 		"join":               cmdJoin,
 		"approve":            cmdApprove,
 		"approve-mobile":     cmdApproveMobile,

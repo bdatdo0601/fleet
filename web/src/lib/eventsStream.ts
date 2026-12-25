@@ -22,7 +22,7 @@ export const EVENT_SEVERITY_CHIPS: { id: EventSeverityFilter; label: string }[] 
 export const EVENT_TYPE_PREFIX_OPTIONS = [
   { value: '', label: 'All domains' },
   { value: 'agent.', label: 'Agent (agent.*)' },
-  { value: 'github.', label: 'GitHub (bigboi.github.*)' },
+  { value: 'github.', label: 'GitHub (*.github.*)' },
   { value: 'slack.', label: 'Slack (slack.*)' },
   { value: 'infra.', label: 'Infra (infra.*)' },
   { value: 'memory.', label: 'Memory (memory.*)' },
@@ -283,7 +283,7 @@ function matchesEventTypePrefix(rawType: string, prefix: string) {
   const evType = rawType.toLowerCase();
 
   if (prefix === 'github.') {
-    return evType.startsWith('github.') || evType.startsWith('bigboi.github.');
+    return evType.startsWith('github.') || /^[^.]+\.github\./.test(evType);
   }
 
   return evType.startsWith(prefix);
