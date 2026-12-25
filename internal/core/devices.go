@@ -84,13 +84,20 @@ func (f *Fleet) buildApproveResult(opts ApproveOpts, dev *registry.Device, ip, c
 			payload["dns_domain"] = dnsDomain
 		}
 		if priv, pub, kErr := auth.LoadIdentityKey(f.Root); kErr == nil {
+			cfgStr := ""
+			if res.Config != nil {
+				cfgStr = *res.Config
+			}
+			cfgHash := auth.ConfigSHA256(cfgStr)
 			payload["hub_pub"] = auth.EncodePublicKeyBase64(pub)
+			payload["config_sha256"] = cfgHash
 			if sig, sErr := auth.SignJoinEnvelope(priv, auth.JoinEnvelope{
-				Name:      res.Name,
-				IP:        res.IP,
-				API:       res.API,
-				DNSDomain: dnsDomain,
-				CAID:      res.CAID,
+				Name:         res.Name,
+				IP:           res.IP,
+				API:          res.API,
+				DNSDomain:    dnsDomain,
+				CAID:         res.CAID,
+				ConfigSHA256: cfgHash,
 			}); sErr == nil {
 				payload["sig"] = sig
 			}

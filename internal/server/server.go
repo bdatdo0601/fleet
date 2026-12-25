@@ -743,11 +743,10 @@ func Serve(port int, host string) error {
 
 	pluginStoreMgr := newPluginStoreManager(fleet)
 	defer pluginStoreMgr.CloseAll()
-
 	rexHub := NewRexHub(fleet)
+	defer rexHub.Close()
 	srv := NewServer(fleet, addr, false, watchdog, tlsMgr, bridge, &wg, pluginStoreMgr, rexHub, tp)
 	_, _ = fmt.Fprintf(os.Stderr, "fleet serve listening on %s\n", addr)
-
 	startMachineSampler(serveCtx, &wg, fleet, bridge)
 	startPluginAutoUpdater(serveCtx, &wg, fleet)
 	startCertExpiryAlerts(serveCtx, &wg, fleet)

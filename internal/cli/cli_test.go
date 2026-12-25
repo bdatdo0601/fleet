@@ -16,6 +16,7 @@ import (
 
 	"github.com/bdatdo0601/fleet/internal/agents"
 	"github.com/bdatdo0601/fleet/internal/assistant"
+	"github.com/bdatdo0601/fleet/internal/auth"
 	"github.com/bdatdo0601/fleet/internal/client"
 	"github.com/bdatdo0601/fleet/internal/codes"
 	"github.com/bdatdo0601/fleet/internal/core"
@@ -603,5 +604,39 @@ func TestCLIAssistantApprovalsAndTrustEvent(t *testing.T) {
 	pol, err := assistant.LoadOwnerPolicy(f.Root)
 	if err != nil || len(pol.EventTrust) != 1 || pol.EventTrust[0].Actor != "U_CLI" || pol.EventTrust[0].Trust != "trusted" {
 		t.Fatalf("expected CLI trust-event to update assistant-policy.json, got %+v err=%v", pol.EventTrust, err)
+	}
+}
+
+func TestVerifyJoinAPIURLConfigDigestAndHubKeyPin(t *testing.T) {
+	priv, pub, err := auth.EnsureIdentityKey(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubPubB64 := auth.EncodePublicKeyBase64(pub)
+	hubID := codes.ShortID(hubPubB64)
+	cfg := "pki:\n  ca: /etc/nebula/ca.crt\n"
+	cfgHash := auth.ConfigSHA256(cfg)
+	sig, err := auth.SignJoinEnvelope(priv, auth.JoinEnvelope{
+		Name:         "laptop",
+		IP:           "10.213.0.10",
+		API:          "https://fleet.example.com",
+		DNSDomain:    "fleet.example.com",
+		CAID:         "ca-1234",
+		ConfigSHA256: cfgHash,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dom, gotID, err := verifyJoinAPIURL("laptop", "10.213.0.10", "https://fleet.example.com", "fleet.example.com", "ca-1234", cfg, cfgHash, hubPubB64, sig, hubID)
+	if err != nil || dom != "fleet.example.com" || gotID != hubID {
+		t.Fatalf("expected valid pinned join, got dom=%q id=%q err=%v", dom, gotID, err)
+	}
+	// Wrong hub key id pin must fail closed.
+	if _, _, err := verifyJoinAPIURL("laptop", "10.213.0.10", "https://fleet.example.com", "fleet.example.com", "ca-1234", cfg, cfgHash, hubPubB64, sig, "dead-beef"); err == nil {
+		t.Fatal("expected mismatched --hub-key-id to fail")
+	}
+	// Tampered Nebula config must fail digest verification.
+	if _, _, err := verifyJoinAPIURL("laptop", "10.213.0.10", "https://fleet.example.com", "fleet.example.com", "ca-1234", cfg+"\nextra: true\n", cfgHash, hubPubB64, sig, hubID); err == nil {
+		t.Fatal("expected tampered Nebula config to fail digest verification")
 	}
 }

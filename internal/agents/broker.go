@@ -18,6 +18,8 @@ type NodeConn interface {
 	Close() error
 }
 
+const nodeAsyncQueueCap = 64
+
 type connectedNode struct {
 	device    string
 	conn      NodeConn
@@ -25,6 +27,67 @@ type connectedNode struct {
 	hello     NodeHello
 	connected time.Time
 	writeMu   sync.Mutex
+	asyncCh   chan NodeFrame
+	stopCh    chan struct{}
+	stopOnce  sync.Once
+}
+
+func newConnectedNode(device string, conn NodeConn, epoch uint64, hello NodeHello) *connectedNode {
+	n := &connectedNode{
+		device:    device,
+		conn:      conn,
+		epoch:     epoch,
+		hello:     hello,
+		connected: time.Now().UTC(),
+		asyncCh:   make(chan NodeFrame, nodeAsyncQueueCap),
+		stopCh:    make(chan struct{}),
+	}
+	go n.drainAsync()
+	return n
+}
+
+func (n *connectedNode) stopAsync() {
+	n.stopOnce.Do(func() { close(n.stopCh) })
+}
+
+func (n *connectedNode) drainAsync() {
+	for {
+		select {
+		case <-n.stopCh:
+			return
+		case frame := <-n.asyncCh:
+			if err := n.writeFrame(frame); err != nil {
+				// Stop draining on write error; the reader/ping loop handles disconnect cleanup.
+				continue
+			}
+		}
+	}
+}
+
+func (n *connectedNode) enqueueAsync(frame NodeFrame) {
+	select {
+	case <-n.stopCh:
+		return
+	case n.asyncCh <- frame:
+		return
+	default:
+	}
+	// Queue full: drop one oldest queued frame (e.g., stale peers_delta) and retry; if still full, disconnect slow consumer.
+	select {
+	case <-n.asyncCh:
+	default:
+	}
+	select {
+	case <-n.stopCh:
+		return
+	case n.asyncCh <- frame:
+		return
+	default:
+		n.stopAsync()
+		if n.conn != nil {
+			_ = n.conn.Close()
+		}
+	}
 }
 
 func (n *connectedNode) writeFrame(frame NodeFrame) error {
@@ -99,14 +162,9 @@ func (b *NodeBroker) Register(device string, conn NodeConn, hello NodeHello) uin
 	b.nextEpoch++
 	epoch := b.nextEpoch
 	old := b.nodes[device]
-	b.nodes[device] = &connectedNode{
-		device:    device,
-		conn:      conn,
-		epoch:     epoch,
-		hello:     hello,
-		connected: time.Now().UTC(),
-	}
+	b.nodes[device] = newConnectedNode(device, conn, epoch, hello)
 	if old != nil && old.conn != conn {
+		old.stopAsync()
 		b.failPendingForConnLocked(old.conn)
 	}
 	b.mu.Unlock()
@@ -138,6 +196,7 @@ func (b *NodeBroker) Unregister(device string, conn NodeConn) bool {
 		return false
 	}
 	delete(b.nodes, device)
+	cur.stopAsync()
 	b.failPendingForConnLocked(conn)
 	return true
 }
@@ -149,6 +208,7 @@ func (b *NodeBroker) Disconnect(device string) bool {
 	cur := b.nodes[device]
 	if cur != nil {
 		delete(b.nodes, device)
+		cur.stopAsync()
 		b.failPendingForConnLocked(cur.conn)
 	}
 	b.mu.Unlock()
@@ -244,7 +304,7 @@ func (b *NodeBroker) BroadcastFrameForDevice(build func(device string) NodeFrame
 	}
 	b.mu.Unlock()
 	for _, n := range nodes {
-		_ = n.writeFrame(build(n.device))
+		n.enqueueAsync(build(n.device))
 	}
 }
 

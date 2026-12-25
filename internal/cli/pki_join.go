@@ -49,23 +49,28 @@ func writePendingJoinRequest(name string, cio *IO) (string, string, string, erro
 	return keyPath, pubPath, pubkey, nil
 }
 
-func finishJoin(cio *IO, keyPath, pubPath, pubkey string) error {
+func finishJoin(cio *IO, keyPath, pubPath, pubkey string, expectedHubKeyID ...string) error {
+	hubPin := ""
+	if len(expectedHubKeyID) > 0 {
+		hubPin = expectedHubKeyID[0]
+	}
 	pasted, err := cio.paste("Paste the FLEET JOIN RESPONSE block:", "END "+codes.Response)
 	if err != nil {
 		return err
 	}
 	var resp struct {
-		Name      string `json:"name"`
-		IP        string `json:"ip"`
-		Kind      string `json:"kind"`
-		CA        string `json:"ca"`
-		Cert      string `json:"cert"`
-		Config    string `json:"config"`
-		API       string `json:"api"`
-		CAID      string `json:"ca_id"`
-		DNSDomain string `json:"dns_domain"`
-		HubPub    string `json:"hub_pub"`
-		Sig       string `json:"sig"`
+		Name         string `json:"name"`
+		IP           string `json:"ip"`
+		Kind         string `json:"kind"`
+		CA           string `json:"ca"`
+		Cert         string `json:"cert"`
+		Config       string `json:"config"`
+		ConfigSHA256 string `json:"config_sha256"`
+		API          string `json:"api"`
+		CAID         string `json:"ca_id"`
+		DNSDomain    string `json:"dns_domain"`
+		HubPub       string `json:"hub_pub"`
+		Sig          string `json:"sig"`
 	}
 	if err := codes.Decode(codes.Response, pasted, &resp); err != nil {
 		return err
@@ -89,7 +94,7 @@ func finishJoin(cio *IO, keyPath, pubPath, pubkey string) error {
 	}
 	// The response is pasted through an untrusted channel. Root `fleet sync` later talks to this URL,
 	// so a forged block must not be able to point this Mac at an attacker-controlled API.
-	dnsDomain, err := verifyJoinAPIURL(resp.Name, resp.IP, resp.API, resp.DNSDomain, resp.CAID, resp.HubPub, resp.Sig)
+	dnsDomain, hubKeyID, err := verifyJoinAPIURL(resp.Name, resp.IP, resp.API, resp.DNSDomain, resp.CAID, resp.Config, resp.ConfigSHA256, resp.HubPub, resp.Sig, hubPin)
 	if err != nil {
 		return err
 	}
@@ -104,7 +109,11 @@ func finishJoin(cio *IO, keyPath, pubPath, pubkey string) error {
 	if strings.TrimSpace(resp.CAID) != caID {
 		return fmt.Errorf("CA id mismatch in join response (got %q, want %s)", resp.CAID, caID)
 	}
-	cio.info(fmt.Sprintf("approved as %s (%s), CA id %s", resp.Name, resp.IP, caID))
+	if hubKeyID != "" {
+		cio.info(fmt.Sprintf("approved as %s (%s), CA id %s, hub key id %s", resp.Name, resp.IP, caID, hubKeyID))
+	} else {
+		cio.info(fmt.Sprintf("approved as %s (%s), CA id %s", resp.Name, resp.IP, caID))
+	}
 
 	keyBytes, err := os.ReadFile(keyPath)
 	if err != nil {
@@ -136,39 +145,52 @@ func finishJoin(cio *IO, keyPath, pubPath, pubkey string) error {
 	return nil
 }
 
-func verifyJoinAPIURL(name, ip, api, rawDomain, caID, hubPubB64, sig string) (string, error) {
+func verifyJoinAPIURL(name, ip, api, rawDomain, caID, cfg, cfgSHA256, hubPubB64, sig, expectedHubKeyID string) (string, string, error) {
 	dnsDomain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawDomain), "."))
 	if api == paths.MeshAPIURL() {
-		return dnsDomain, nil
+		if strings.TrimSpace(cfgSHA256) != "" && !strings.EqualFold(strings.TrimSpace(cfgSHA256), auth.ConfigSHA256(cfg)) {
+			return "", "", errors.New("join response nebula config digest mismatch")
+		}
+		return dnsDomain, "", nil
 	}
 	if dnsDomain != "" && strings.TrimSpace(hubPubB64) != "" && strings.TrimSpace(sig) != "" && api == "https://"+dnsDomain {
 		hubPub, err := auth.DecodePublicKeyBase64(hubPubB64)
 		if err != nil {
-			return "", fmt.Errorf("invalid hub_pub in join response: %w", err)
+			return "", "", fmt.Errorf("invalid hub_pub in join response: %w", err)
+		}
+		hubKeyID := codes.ShortID(strings.TrimSpace(hubPubB64))
+		if want := strings.TrimSpace(expectedHubKeyID); want != "" && !strings.EqualFold(hubKeyID, want) {
+			return "", "", fmt.Errorf("hub key id mismatch in join response (got %s, want %s)", hubKeyID, want)
+		}
+		wantCfgHash := strings.ToLower(strings.TrimSpace(cfgSHA256))
+		if wantCfgHash != "" && wantCfgHash != auth.ConfigSHA256(cfg) {
+			return "", "", errors.New("join response nebula config digest mismatch")
 		}
 		if err := auth.VerifyJoinEnvelope(hubPub, auth.JoinEnvelope{
-			Name:      name,
-			IP:        ip,
-			API:       api,
-			DNSDomain: rawDomain,
-			CAID:      caID,
+			Name:         name,
+			IP:           ip,
+			API:          api,
+			DNSDomain:    rawDomain,
+			CAID:         caID,
+			ConfigSHA256: wantCfgHash,
 		}, sig); err != nil {
-			return "", fmt.Errorf("join response signature verification failed: %w", err)
+			return "", "", fmt.Errorf("join response signature verification failed: %w", err)
 		}
-		return dnsDomain, nil
+		return dnsDomain, hubKeyID, nil
 	}
-	return "", fmt.Errorf("that response names API %q; a fleet join response must use %s or a signed https://<dns_domain> (the block may have been tampered with)", api, paths.MeshAPIURL())
+	return "", "", fmt.Errorf("that response names API %q; a fleet join response must use %s or a signed https://<dns_domain> (the block may have been tampered with)", api, paths.MeshAPIURL())
 }
 
 func cmdJoin(args []string, cio *IO) error {
 	fs := flag.NewFlagSet("join", flag.ContinueOnError)
 	force := fs.Bool("force", false, "re-join even if already joined")
+	hubKeyID := fs.String("hub-key-id", "", "expected short hub key id from `fleet approve` to pin signed HTTPS join responses")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return fmt.Errorf("usage: fleet join NAME [--force]")
+		return fmt.Errorf("usage: fleet join NAME [--force] [--hub-key-id ID]")
 	}
 	name := pos[0]
 	if !paths.NamePattern.MatchString(name) {
@@ -190,7 +212,7 @@ func cmdJoin(args []string, cio *IO) error {
 	if err != nil {
 		return err
 	}
-	return finishJoin(cio, keyPath, pubPath, pubkey)
+	return finishJoin(cio, keyPath, pubPath, pubkey, *hubKeyID)
 }
 
 func validateJoinNebulaConfig(etc, ca, cert, key, config string) error {
@@ -276,20 +298,38 @@ func cmdApprove(args []string, cio *IO) error {
 	}, &resp); err != nil {
 		return err
 	}
-	block, err := codes.Encode(codes.Response, map[string]any{
-		"name":   resp.Name,
-		"ip":     resp.IP,
-		"kind":   resp.Kind,
-		"ca":     resp.CA,
-		"cert":   resp.Cert,
-		"config": resp.Config,
-		"api":    resp.API,
-		"ca_id":  resp.CAID,
-	})
-	if err != nil {
-		return err
+	block := strings.TrimSpace(resp.ResponseBlock)
+	if block == "" {
+		cfgStr := ""
+		if resp.Config != nil {
+			cfgStr = *resp.Config
+		}
+		var encErr error
+		block, encErr = codes.Encode(codes.Response, map[string]any{
+			"name":          resp.Name,
+			"ip":            resp.IP,
+			"kind":          resp.Kind,
+			"ca":            resp.CA,
+			"cert":          resp.Cert,
+			"config":        resp.Config,
+			"config_sha256": auth.ConfigSHA256(cfgStr),
+			"api":           resp.API,
+			"ca_id":         resp.CAID,
+		})
+		if encErr != nil {
+			return encErr
+		}
 	}
+	var decodedMeta struct {
+		HubPub string `json:"hub_pub"`
+	}
+	_ = codes.Decode(codes.Response, block, &decodedMeta)
 	cio.printf("\n%s\n\n", block)
-	cio.info(fmt.Sprintf("%s -> %s. Paste the block above into the waiting `fleet join`.", name, resp.IP))
+	if hubPub := strings.TrimSpace(decodedMeta.HubPub); hubPub != "" {
+		hubID := codes.ShortID(hubPub)
+		cio.info(fmt.Sprintf("%s -> %s (CA id %s, hub key id %s). Paste the block above into `fleet join --hub-key-id %s`.", name, resp.IP, resp.CAID, hubID, hubID))
+	} else {
+		cio.info(fmt.Sprintf("%s -> %s. Paste the block above into the waiting `fleet join`.", name, resp.IP))
+	}
 	return nil
 }

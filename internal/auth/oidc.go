@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"crypto/ecdh"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -206,6 +207,9 @@ func (c *OIDCClient) Discover(ctx context.Context, issuer string) (DiscoveryDoc,
 	}
 	if doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" || doc.JWKSURI == "" {
 		return DiscoveryDoc{}, errors.New("incomplete OIDC discovery document")
+	}
+	if docIss := strings.TrimRight(strings.TrimSpace(doc.Issuer), "/"); docIss != "" && docIss != iss {
+		return DiscoveryDoc{}, fmt.Errorf("OIDC discovery issuer mismatch: got %q, want %q", docIss, iss)
 	}
 	c.mu.Lock()
 	c.discByIss[iss] = cachedDiscovery{doc: doc, fetchedAt: c.now()}
@@ -453,9 +457,15 @@ func verifyOIDCSig(alg string, pub crypto.PublicKey, signingInput, sig []byte) b
 		var h hash.Hash
 		var keyBytes int
 		if alg == "ES256" {
+			if ek.Curve != elliptic.P256() {
+				return false
+			}
 			h = sha256.New()
 			keyBytes = 32
 		} else {
+			if ek.Curve != elliptic.P384() {
+				return false
+			}
 			h = sha512.New384()
 			keyBytes = 48
 		}

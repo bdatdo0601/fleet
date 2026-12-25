@@ -1552,3 +1552,67 @@ func TestLoopbackEdgeFetchesSnapshotAndDoesNotMintMachineJWT(t *testing.T) {
 		t.Fatalf("expected no X-Fleet-Identity JWT minted for unauthenticated loopback caller, got %q", gotIdentityHeader)
 	}
 }
+
+func TestPluginWebSocketCSWSHBlockedAndStatusHonorsRevocationEpoch(t *testing.T) {
+	route := pluginRoute{
+		pluginName:     "slacker",
+		frameAncestors: []string{"https://fleet.example.com"},
+	}
+	snap := DNSSnapshot{Domain: "fleet.example.com", RevocationEpoch: 5}
+
+	// Cross-subdomain GET WebSocket upgrade must be rejected (prevents same-site CSWSH).
+	evilWS := httptest.NewRequest(http.MethodGet, "https://slacker.fleet.example.com/ws", nil)
+	evilWS.Host = "slacker.fleet.example.com"
+	evilWS.Header.Set("Upgrade", "websocket")
+	evilWS.Header.Set("Connection", "Upgrade")
+	evilWS.Header.Set("Origin", "https://other.fleet.example.com")
+	evilWS.Header.Set("Sec-Fetch-Site", "same-site")
+	if checkPluginBrowserCSRF(evilWS, snap, route) {
+		t.Fatal("expected cross-subdomain WebSocket upgrade to be blocked")
+	}
+
+	// Missing Origin on WebSocket upgrade must also be rejected.
+	noOriginWS := httptest.NewRequest(http.MethodGet, "https://slacker.fleet.example.com/ws", nil)
+	noOriginWS.Host = "slacker.fleet.example.com"
+	noOriginWS.Header.Set("Upgrade", "websocket")
+	if checkPluginBrowserCSRF(noOriginWS, snap, route) {
+		t.Fatal("expected WebSocket upgrade without Origin to be blocked")
+	}
+
+	// Same-origin WebSocket upgrade passes.
+	okWS := httptest.NewRequest(http.MethodGet, "https://slacker.fleet.example.com/ws", nil)
+	okWS.Host = "slacker.fleet.example.com"
+	okWS.Header.Set("Upgrade", "websocket")
+	okWS.Header.Set("Origin", "https://slacker.fleet.example.com")
+	okWS.Header.Set("Sec-Fetch-Site", "same-origin")
+	if !checkPluginBrowserCSRF(okWS, snap, route) {
+		t.Fatal("expected same-origin WebSocket upgrade to be allowed")
+	}
+
+	// /_fleet/auth/status must reject sessions from an older revocation epoch.
+	stateDir := t.TempDir()
+	sessKey, err := auth.EnsureSessionKey(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	staleCookie, err := auth.SealSession(sessKey, auth.SessionData{
+		Sub:              "u1",
+		DeviceName:       "laptop",
+		RevocationEpoch:  2,
+		SessionExpiresAt: now.Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusReq := httptest.NewRequest(http.MethodGet, "https://fleet.example.com/_fleet/auth/status", nil)
+	statusReq.AddCookie(&http.Cookie{Name: auth.CookieNameParent, Value: staleCookie})
+	statusRec := httptest.NewRecorder()
+	handleEdgeAuthStatus(statusRec, statusReq, edgeAuthState{
+		cfg:        auth.Config{Enabled: true},
+		sessionKey: sessKey,
+	}, snap, "laptop", "", false)
+	if !strings.Contains(statusRec.Body.String(), `"authenticated":false`) {
+		t.Fatalf("expected revoked-epoch session to report authenticated:false, got %s", statusRec.Body.String())
+	}
+}

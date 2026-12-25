@@ -514,11 +514,25 @@ func updateBuiltinPlugin(ctx context.Context, stateDir string, inst InstalledPlu
 	case ObservabilityPluginName:
 		return updateBuiltinObservability(ctx, stateDir, inst, fetcher)
 	case PocketIDPluginName:
+		return updateBuiltinPocketID(ctx, stateDir, inst, fetcher)
 	default:
 		return UpdateResult{Name: inst.Manifest.Name, Plugin: inst}, nil
 	}
+}
+
+func updateBuiltinPocketID(ctx context.Context, stateDir string, inst InstalledPlugin, fetcher *ReleaseFetcher) (UpdateResult, error) {
 	prevState, _ := LoadReleaseState(inst.Dir)
 	res := UpdateResult{Name: inst.Manifest.Name, OldTag: prevState.Tag, Plugin: inst}
+	store, tErr := fetcher.effectiveTrustStore(stateDir)
+	if tErr != nil {
+		res.Err = tErr
+		return res, tErr
+	}
+	pol, hasPol := fetcher.trustPolicy(PocketIDGitHubRepo, store)
+	if shouldSkipUnsignedAutoUpdate(fetcher, pol, hasPol) {
+		res.SkippedReason = UnsignedAutoUpdateSkipReason
+		return res, nil
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	assetName := pocketIDAssetName("", "")
 

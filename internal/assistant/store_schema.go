@@ -9,7 +9,31 @@ import (
 )
 
 var currentSchemaStamp = func() string {
-	sum := sha256.Sum256([]byte(assistantSchema + "\n" + runsSchema + "\nidx_assistant_messages_external_v1\n"))
+	parts := []string{
+		assistantSchema,
+		runsSchema,
+		triageAndBriefingSchema,
+		v4TopicTablesSchema,
+		memoryV5Schema,
+		eventDecisionsSchema,
+		metaKeySchemaV3TriageSplit,
+		metaKeyClearBuiltinTriageRules,
+		metaKeySchemaV5BriefingTracks,
+		metaKeySchemaV6StreamProfiles,
+		metaKeySchemaV7RemoveNoiseAndSanitizeCards,
+		metaKeySchemaV8TriageWorkflowCutover,
+		metaKeySchemaV9BriefingGenerativeRework,
+		metaKeyCleanHarnessTopicModels,
+		metaKeySchemaV4TopicRearch,
+		metaKeyConsolidateWorkChannel,
+		"idx_assistant_messages_external_v1",
+		"outbox_v1",
+		"vault_chunks_trigger_v1",
+		"code_session_data_v1",
+		"goals_v1",
+		"discovery_v1",
+	}
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\n---\n")))
 	return hex.EncodeToString(sum[:8])
 }()
 

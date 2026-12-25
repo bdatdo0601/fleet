@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -236,5 +237,31 @@ func TestReleaseTrustPolicyVerificationAndAutoUpdateSkip(t *testing.T) {
 	nilStoreFetcher := &ReleaseFetcher{Client: srv.Client(), APIBase: srv.URL, AllowHTTP: true}
 	if _, _, err := InstallFromRelease(ctx, diskTrustDir, "github:acme/trusted", nilStoreFetcher); err == nil || !strings.Contains(err.Error(), "signature") {
 		t.Fatalf("expected disk plugin-trust.json to reject untrusted release, got %v", err)
+	}
+}
+
+func TestBuiltinPluginsSkipUnsignedAutoUpdate(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	emptyTrust := PluginTrustStore{}
+	fetcher := &ReleaseFetcher{TrustStore: &emptyTrust, AutoUpdate: true}
+
+	for _, name := range []string{PocketIDPluginName, ObservabilityPluginName} {
+		pDir := filepath.Join(stateDir, "plugins", name)
+		if err := os.MkdirAll(pDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mf := Manifest{Name: name, Version: "v1.0.0", Source: "builtin:" + name}
+		raw, _ := json.Marshal(mf)
+		if err := os.WriteFile(filepath.Join(pDir, manifestFileName), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res, err := UpdatePlugin(ctx, stateDir, name, fetcher)
+		if err != nil {
+			t.Fatalf("UpdatePlugin(%s) unexpected error: %v", name, err)
+		}
+		if res.Updated || res.SkippedReason != UnsignedAutoUpdateSkipReason {
+			t.Fatalf("expected %s unsigned auto-update skipped, got %+v", name, res)
+		}
 	}
 }

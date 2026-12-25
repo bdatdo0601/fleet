@@ -771,7 +771,6 @@ jobs:
           go-version-file: go.mod
           cache: false
       - name: Install test dependencies
-        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           set -euo pipefail
           TOOL_BIN="${RUNNER_TEMP}/fleet-ci-tools/bin"
@@ -781,8 +780,7 @@ jobs:
             https://github.com/slackhq/nebula/releases/download/v1.12.0/nebula-linux-amd64.tar.gz
           echo "44bf6ae565cf7e5391ca49e8c5f9e3b825755c385eacf79a1f0d28a0b7d3fe51  /tmp/nebula.tar.gz" | sha256sum -c -
           tar -xzf /tmp/nebula.tar.gz -C "$TOOL_BIN" nebula nebula-cert
-      - name: Run Go tests for tagged release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Run Go tests
         run: |
           set -euo pipefail
           go test -race -count=1 -timeout 600s ./...
