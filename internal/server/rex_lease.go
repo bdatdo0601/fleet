@@ -256,11 +256,24 @@ func (h *RexHub) Close() {
 	for _, a := range h.leases {
 		active = append(active, a)
 	}
+	vncAgents := make([]*vncAgentConn, 0, len(h.vncAgents))
+	for _, ag := range h.vncAgents {
+		vncAgents = append(vncAgents, ag)
+	}
 	clear(h.leases)
 	clear(h.byTarget)
+	clear(h.presets)
+	clear(h.failedAuth)
+	clear(h.revokedRecent)
+	clear(h.vncAgents)
 	h.mu.Unlock()
 	for _, a := range active {
 		a.closeAll()
+	}
+	for _, ag := range vncAgents {
+		if ag.ws != nil {
+			_ = ag.ws.Close()
+		}
 	}
 }
 
@@ -449,9 +462,11 @@ func (h *RexHub) registerLease(l registry.RexLease, expiresAt time.Time, idleTim
 
 	delay := max(time.Until(expiresAt), 0)
 	a.mu.Lock()
-	a.timer = time.AfterFunc(delay, func() {
-		h.revokeLease(l.ID, "expired", "rex.lease_expired")
-	})
+	if !a.closed {
+		a.timer = time.AfterFunc(delay, func() {
+			h.revokeLease(l.ID, "expired", "rex.lease_expired")
+		})
+	}
 	a.mu.Unlock()
 }
 
@@ -847,10 +862,18 @@ func handleRexAuthPresetCreate(fleet *core.Fleet, hub *RexHub) func(http.Respons
 			urlReady: make(chan struct{}),
 		}
 		hub.mu.Lock()
+		for k, existing := range hub.presets {
+			if now.After(existing.expires) {
+				delete(hub.presets, k)
+			}
+		}
 		hub.presets[id] = p
 		hub.mu.Unlock()
 
 		if fleet.Broker == nil {
+			hub.mu.Lock()
+			delete(hub.presets, id)
+			hub.mu.Unlock()
 			return &core.FleetError{Msg: "node broker unavailable", Status: http.StatusServiceUnavailable}
 		}
 		if err := fleet.Broker.SendFrame(target.Name, agents.NodeFrame{
@@ -862,6 +885,9 @@ func handleRexAuthPresetCreate(fleet *core.Fleet, hub *RexHub) func(http.Respons
 				ExpiresAt: exp.Unix(),
 			},
 		}); err != nil {
+			hub.mu.Lock()
+			delete(hub.presets, id)
+			hub.mu.Unlock()
 			return &core.FleetError{Msg: "target node offline: " + err.Error(), Status: http.StatusServiceUnavailable}
 		}
 
@@ -908,6 +934,11 @@ func handleRexAuthPresetCode(fleet *core.Fleet, hub *RexHub) func(http.ResponseW
 			return &core.FleetError{Msg: "code is required", Status: http.StatusBadRequest}
 		}
 		hub.mu.Lock()
+		for k, existing := range hub.presets {
+			if now.After(existing.expires) {
+				delete(hub.presets, k)
+			}
+		}
 		p := hub.presets[id]
 		hub.mu.Unlock()
 		if p == nil || now.After(p.expires) {

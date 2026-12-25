@@ -250,6 +250,10 @@ func (l *edgeAuthLoader) executeRefresh(ctx context.Context, st edgeAuthState, s
 			log.Printf("edge auth: refreshed ID token verification failed for sub=%s device=%s: %v", sess.Sub, sess.DeviceName, vErr)
 			return sess, false, false
 		}
+		if idClaims.Subject != sess.Sub {
+			log.Printf("edge auth: refreshed ID token subject mismatch got=%s want=%s device=%s", idClaims.Subject, sess.Sub, sess.DeviceName)
+			return sess, false, false
+		}
 		sess.Email = cmp.Or(idClaims.Email, sess.Email)
 		if len(idClaims.Groups) > 0 {
 			sess.Groups = idClaims.Groups

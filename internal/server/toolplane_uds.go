@@ -254,15 +254,7 @@ func (u *ToolPlaneUDSServer) Start(ctx context.Context) error {
 	}
 	_ = os.Chmod(u.socketPath, 0o660)
 	u.srv = &http.Server{Handler: u.Handler(), ReadHeaderTimeout: 10 * time.Second}
-	go func() {
-		<-ctx.Done()
-		sCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer cancel()
-		_ = u.srv.Shutdown(sCtx)
-		_ = os.Remove(u.socketPath)
-	}()
-	if err := u.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
+	err = serveHTTPWithGracefulShutdown(ctx, ln, u.srv, 3*time.Second)
+	_ = os.Remove(u.socketPath)
+	return err
 }

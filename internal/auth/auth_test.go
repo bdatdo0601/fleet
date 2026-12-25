@@ -130,13 +130,13 @@ func TestSessionSealAndDeviceRevocationBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !ValidateSessionForDevice(got, "laptop", "cert-1", now) {
+	if !ValidateSessionForDeviceAtEpoch(got, "laptop", "cert-1", 0, now) {
 		t.Fatal("expected valid session for matching device and cert")
 	}
-	if ValidateSessionForDevice(got, "office", "cert-1", now) {
+	if ValidateSessionForDeviceAtEpoch(got, "office", "cert-1", 0, now) {
 		t.Fatal("expected session rejected for mismatched device")
 	}
-	if ValidateSessionForDevice(got, "laptop", "cert-2", now) {
+	if ValidateSessionForDeviceAtEpoch(got, "laptop", "cert-2", 0, now) {
 		t.Fatal("expected session rejected when device cert changed after re-approval")
 	}
 	if !ValidateSessionForDeviceAtEpoch(got, "laptop", "cert-1", 4, now) {

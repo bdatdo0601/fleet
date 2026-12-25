@@ -2,7 +2,9 @@ package auth
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,11 +13,18 @@ import (
 
 // JoinEnvelope holds the authenticated metadata fields inside a FLEET JOIN RESPONSE block.
 type JoinEnvelope struct {
-	Name      string `json:"name"`
-	IP        string `json:"ip"`
-	API       string `json:"api"`
-	DNSDomain string `json:"dns_domain,omitempty"`
-	CAID      string `json:"ca_id"`
+	Name         string `json:"name"`
+	IP           string `json:"ip"`
+	API          string `json:"api"`
+	DNSDomain    string `json:"dns_domain,omitempty"`
+	CAID         string `json:"ca_id"`
+	ConfigSHA256 string `json:"config_sha256,omitempty"`
+}
+
+// ConfigSHA256 returns the lowercase hex SHA-256 digest of a Nebula YAML config.
+func ConfigSHA256(cfg string) string {
+	sum := sha256.Sum256([]byte(cfg))
+	return hex.EncodeToString(sum[:])
 }
 
 func canonicalJoinEnvelope(env JoinEnvelope) ([]byte, error) {
@@ -24,6 +33,7 @@ func canonicalJoinEnvelope(env JoinEnvelope) ([]byte, error) {
 	env.API = strings.TrimSpace(env.API)
 	env.DNSDomain = strings.ToLower(strings.TrimSpace(env.DNSDomain))
 	env.CAID = strings.TrimSpace(env.CAID)
+	env.ConfigSHA256 = strings.ToLower(strings.TrimSpace(env.ConfigSHA256))
 	payload, err := json.Marshal(env)
 	if err != nil {
 		return nil, err

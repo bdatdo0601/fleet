@@ -355,8 +355,18 @@ func sameOriginOrAllowedAncestor(origin string, host string, _ DNSSnapshot, rout
 	return slices.Contains(route.frameAncestors, norm)
 }
 
+func isWebSocketUpgradeRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
+		return true
+	}
+	return strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
+}
+
 func checkPluginBrowserCSRF(r *http.Request, snap DNSSnapshot, route pluginRoute) bool {
-	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions) && !isWebSocketUpgradeRequest(r) {
 		return true
 	}
 	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
@@ -367,7 +377,7 @@ func checkPluginBrowserCSRF(r *http.Request, snap DNSSnapshot, route pluginRoute
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 		return sameOriginOrAllowedAncestor(origin, r.Host, snap, route)
 	}
-	return true
+	return !isWebSocketUpgradeRequest(r)
 }
 
 func hasAnyRequiredGroup(userGroups, required []string) bool {
@@ -443,7 +453,7 @@ func handleEdgeAuthStatus(w http.ResponseWriter, r *http.Request, st edgeAuthSta
 		"revocation_epoch": snap.RevocationEpoch,
 	}
 	if st.cfg.Enabled && len(st.sessionKey) == 32 {
-		if sess, ok := auth.ReadSessionCookie(r, st.sessionKey, !hostScoped); ok && auth.ValidateSessionForDevice(sess, devName, certID, time.Now().UTC()) {
+		if sess, ok := auth.ReadSessionCookie(r, st.sessionKey, !hostScoped); ok && auth.ValidateSessionForDeviceAtEpoch(sess, devName, certID, snap.RevocationEpoch, time.Now().UTC()) {
 			resp["authenticated"] = true
 			resp["sub"] = sess.Sub
 			resp["email"] = sess.Email

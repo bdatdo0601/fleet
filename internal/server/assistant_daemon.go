@@ -599,18 +599,28 @@ func ServeAssistant(ctx context.Context, opts AssistantDaemonOpts) error {
 		Handler:           NewAssistantDaemonHandler(eng, opts.Quiet, tok), //nolint:contextcheck // HTTP handlers derive request contexts from incoming *http.Request
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	go func() {
-		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutCtx)
-	}()
-
 	if !opts.Quiet {
 		log.Printf("fleet assistant listening on unix://%s (state=%s)", opts.SocketPath, opts.StateRoot)
 	}
-	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	return serveHTTPWithGracefulShutdown(ctx, ln, srv, 5*time.Second)
+}
+
+func serveHTTPWithGracefulShutdown(ctx context.Context, ln net.Listener, srv *http.Server, shutTimeout time.Duration) error {
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutTimeout)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		return <-errCh
+	case err := <-errCh:
 		return err
 	}
-	return nil
 }

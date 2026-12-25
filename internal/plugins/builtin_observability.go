@@ -265,6 +265,17 @@ func stageObservabilityFromPayload(
 func updateBuiltinObservability(ctx context.Context, stateDir string, inst InstalledPlugin, fetcher *ReleaseFetcher) (UpdateResult, error) {
 	prevState, _ := LoadReleaseState(inst.Dir)
 	res := UpdateResult{Name: inst.Manifest.Name, OldTag: prevState.Tag, Plugin: inst}
+	store, tErr := fetcher.effectiveTrustStore(stateDir)
+	if tErr != nil {
+		res.Err = tErr
+		return res, tErr
+	}
+	polVM, hasVM := fetcher.trustPolicy(VictoriaMetricsGitHubRepo, store)
+	polVL, hasVL := fetcher.trustPolicy(VictoriaLogsGitHubRepo, store)
+	if shouldSkipUnsignedAutoUpdate(fetcher, polVM, hasVM) || shouldSkipUnsignedAutoUpdate(fetcher, polVL, hasVL) {
+		res.SkippedReason = UnsignedAutoUpdateSkipReason
+		return res, nil
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	var (
