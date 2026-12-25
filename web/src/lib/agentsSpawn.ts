@@ -51,22 +51,41 @@ export interface SpawnPayload {
   role?: string;
 }
 
+export interface SpawnDirectoryItem {
+  value: string;
+  name?: string;
+  repo?: string;
+  path?: string;
+  label: string;
+  detail: string;
+  matchesTarget?: boolean;
+  devices?: string[];
+}
+
+export interface FormattedDirectoryItem {
+  title: string;
+  repoTag: string;
+  subtitle: string;
+  deviceLabel: string;
+  deviceTitle: string;
+}
+
 export const SPAWN_HARNESS_OPTIONS = [
-  { value: 'claude', shortLabel: 'Claude', modalLabel: 'claude' },
-  { value: 'agy', shortLabel: 'Agy', modalLabel: 'agy (antigravity)' },
-  { value: 'codex', shortLabel: 'Codex', modalLabel: 'codex' },
+  { value: 'claude', shortLabel: 'Claude', hint: 'CLI', modalLabel: 'Claude' },
+  { value: 'agy', shortLabel: 'Agy', hint: 'App', modalLabel: 'Agy (Antigravity)' },
+  { value: 'codex', shortLabel: 'Codex', hint: 'CLI', modalLabel: 'Codex' },
 ] as const;
 
 export const SPAWN_BACKEND_OPTIONS = [
   {
     value: 'auto',
     compactLabel: 'Auto (provider default)',
-    modalLabel: 'Auto (provider default: app for agy, rex for CLI)',
+    modalLabel: 'Auto (provider default)',
   },
   {
     value: 'rex',
     compactLabel: 'Rex',
-    modalLabel: 'Rex (interactive terminal / remote control)',
+    modalLabel: 'Rex (terminal)',
   },
   {
     value: 'app',
@@ -193,4 +212,86 @@ export async function submitSpawnSession(values: SpawnFormValues) {
   );
 
   return res;
+}
+
+export function shortenDisplayPath(raw: string) {
+  const trimmed = raw.trim();
+
+  if (!trimmed) {
+    return '';
+  }
+
+  return trimmed.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~');
+}
+
+function lastPathSegment(raw: string) {
+  const cleaned = raw.trim().replace(/\/+$/, '');
+
+  if (!cleaned || cleaned === '~' || cleaned === '/') {
+    return cleaned;
+  }
+
+  const idx = cleaned.lastIndexOf('/');
+
+  return idx >= 0 ? cleaned.slice(idx + 1) : cleaned;
+}
+
+export function formatDirectorySuggestion(item: SpawnDirectoryItem) {
+  const baseSegment = lastPathSegment(item.value);
+  const title = item.name || baseSegment || item.repo || item.label || item.value;
+  const repoTag = item.repo && item.repo !== title ? item.repo : '';
+  const shortenedPath = item.path ? shortenDisplayPath(item.path) : '';
+  const displayValue = shortenDisplayPath(item.value);
+
+  const subtitle =
+    displayValue && displayValue !== title
+      ? displayValue
+      : shortenedPath && shortenedPath !== title
+        ? shortenedPath
+        : '';
+
+  const devs = item.devices || [];
+
+  const deviceLabel =
+    devs.length === 0 ? '' : devs.length === 1 ? devs[0] : `${devs[0]} +${devs.length - 1}`;
+
+  return {
+    title,
+    repoTag,
+    subtitle,
+    deviceLabel,
+    deviceTitle: devs.join(', '),
+  } satisfies FormattedDirectoryItem;
+}
+
+export function filterDirectorySuggestions(
+  suggestions: readonly SpawnDirectoryItem[],
+  query: string
+) {
+  const needle = query.trim().toLowerCase();
+
+  if (!needle) {
+    return [...suggestions];
+  }
+
+  const matches: SpawnDirectoryItem[] = [];
+
+  for (const item of suggestions) {
+    const haystack = [
+      item.value,
+      item.name || '',
+      item.repo || '',
+      item.path || '',
+      item.label,
+      ...(item.devices || []),
+    ]
+      .join(' ')
+      .toLowerCase();
+
+    if (haystack.includes(needle)) {
+      matches.push(item);
+    }
+  }
+
+  return matches;
 }

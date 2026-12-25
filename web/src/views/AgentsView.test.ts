@@ -387,9 +387,8 @@ describe('AgentsView integration', () => {
       target_device: 'macbook',
     });
 
-    await fireEvent.change(within(spawnDialog).getByLabelText('Provider / Harness'), {
-      target: { value: 'codex' },
-    });
+    const providerGroup = within(spawnDialog).getByRole('group', { name: 'Provider / Harness' });
+    await fireEvent.click(within(providerGroup).getByRole('button', { name: /Codex/i }));
     await fireEvent.change(within(spawnDialog).getByLabelText('Backend'), {
       target: { value: 'rex' },
     });
