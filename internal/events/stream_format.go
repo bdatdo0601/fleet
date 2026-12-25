@@ -7,21 +7,21 @@ import (
 )
 
 func defaultStreamPublicKind(evType string) string {
-	lower := canonicalGitHubStreamType(evType)
+	lower := CanonicalEventType(evType)
 	switch lower {
 	case "github.pr.merged":
 		return "github.pr.merged"
 	case "github.release", "github.release.published":
 		return "github.release.published"
-	case "bigboi.post.published", "blog.published":
+	case "post.published", "blog.published":
 		return "blog.published"
-	case "bigboi.thought.posted", "bigboi.bluesky.posted", "bigboi.x.posted", "thought.posted", "bluesky.post", "x.post":
+	case "thought.posted", "bluesky.posted", "x.posted", "bluesky.post", "x.post":
 		return "thought.posted"
-	case "bigboi.doc.published", "doc.updated":
+	case "doc.published", "doc.updated":
 		return "doc.updated"
-	case "bigboi.portfolio.updated", "portfolio.updated":
+	case "portfolio.updated":
 		return "portfolio.updated"
-	case "bigboi.reference.published", "reference.published":
+	case "reference.published":
 		return "reference.published"
 	default:
 		return cmp.Or(lower, "external.event")
@@ -30,7 +30,7 @@ func defaultStreamPublicKind(evType string) string {
 
 func streamTypeDisplayLabel(kind string) string {
 	raw := strings.TrimSpace(kind)
-	lower := canonicalGitHubStreamType(raw)
+	lower := CanonicalEventType(raw)
 	switch lower {
 	case "github.pr.merged":
 		return "Shipped"
@@ -38,15 +38,15 @@ func streamTypeDisplayLabel(kind string) string {
 		return "Release"
 	case "github.push":
 		return "Code Update"
-	case "thought.posted", "bluesky.post", "x.post", "bigboi.thought.posted", "bigboi.bluesky.posted", "bigboi.x.posted":
+	case "thought.posted", "bluesky.posted", "x.posted", "bluesky.post", "x.post":
 		return "Note"
-	case "blog.published", "bigboi.post.published":
+	case "blog.published", "post.published":
 		return "Blog Post"
-	case "doc.updated", "bigboi.doc.published":
+	case "doc.updated", "doc.published":
 		return "Docs"
-	case "portfolio.updated", "bigboi.portfolio.updated":
+	case "portfolio.updated":
 		return "Portfolio"
-	case "reference.published", "bigboi.reference.published":
+	case "reference.published":
 		return "Bookmark"
 	case "":
 		return "Update"
@@ -86,19 +86,22 @@ func formatStreamEventSource(rawSource, rawRepo string) string {
 		return "X"
 	case "github", "github:webhook", "github:notifications":
 		return "GitHub"
-	case "plugin:big-boi":
-		return "Big Boi"
-	case "rss":
-		return "RSS"
 	case "fleet":
 		return "Fleet"
 	default:
+		if rest, ok := strings.CutPrefix(strings.ToLower(candidate), "plugin:"); ok && strings.TrimSpace(rest) != "" {
+			parts := strings.FieldsFunc(rest, func(r rune) bool { return r == '-' || r == '_' })
+			for i, part := range parts {
+				parts[i] = capitalizeStreamWord(part)
+			}
+			return strings.Join(parts, " ")
+		}
 		return candidate
 	}
 }
 
 func formatStreamTitleAndSummary(ev Event, env StreamEventEnv, displaySource string) (string, string) {
-	effType := canonicalGitHubStreamType(env.Type)
+	effType := CanonicalEventType(env.Type)
 	rawTitle := collapseStreamWhitespace(ev.Title)
 	rawSummary := strings.TrimSpace(ev.Summary)
 
@@ -132,7 +135,7 @@ func formatStreamTitleAndSummary(ev Event, env StreamEventEnv, displaySource str
 		}
 		return title, cleanStreamSummary(rawSummary, title)
 
-	case effType == "bluesky.post" || effType == "x.post" || effType == "thought.posted" || effType == "bigboi.thought.posted" || effType == "bigboi.bluesky.posted" || effType == "bigboi.x.posted":
+	case effType == "bluesky.post" || effType == "x.post" || effType == "thought.posted" || effType == "bluesky.posted" || effType == "x.posted":
 		cleanTitle := collapseStreamWhitespace(rawTitle)
 		cleanSum := cleanStreamSummary(rawSummary, "")
 		full := cleanTitle

@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"os/user"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -597,8 +596,12 @@ func (s *AssistantRPCServer) Start(ctx context.Context) error {
 	if strings.TrimSpace(s.opts.SocketPath) == "" {
 		return fmt.Errorf("fleet-rpc socket path is required")
 	}
-	if err := os.MkdirAll(filepath.Dir(s.opts.SocketPath), 0o770); err != nil {
+	ok, err := ensureAssistantSocketDir(s.opts.SocketPath, 0o770, "fleet-rpc.sock", os.Stderr)
+	if err != nil {
 		return err
+	}
+	if !ok {
+		return nil
 	}
 	_ = os.Remove(s.opts.SocketPath)
 	ln, err := net.Listen("unix", s.opts.SocketPath)

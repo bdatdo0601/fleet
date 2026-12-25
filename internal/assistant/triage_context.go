@@ -580,8 +580,11 @@ func (s *Store) ListRecentBriefingUserFeedback(limit int) ([]string, error) {
 }
 
 func isPerItemTracePrefix(lowerGK string) bool {
+	canon := events.CanonicalEventType(lowerGK)
+	if strings.HasPrefix(canon, "interest.") {
+		return true
+	}
 	for _, p := range []string{
-		"bigboi.interest.",
 		"interest:",
 		"rss:",
 		"email:",
@@ -722,7 +725,7 @@ func nonGenericGroupLabel(raw string) string {
 
 func sectionBucketForLegacyTraceGroup(lowerGK, cat string) string {
 	switch {
-	case cat == "rss" || strings.HasPrefix(lowerGK, "bigboi.interest.") || strings.HasPrefix(lowerGK, "interest:") || strings.HasPrefix(lowerGK, "rss:"):
+	case cat == "rss" || strings.HasPrefix(events.CanonicalEventType(lowerGK), "interest.") || strings.Contains(lowerGK, ".interest.") || strings.HasPrefix(lowerGK, "interest:") || strings.HasPrefix(lowerGK, "rss:"):
 		return "rss"
 	case strings.HasPrefix(lowerGK, "email:") || cat == "mail":
 		return "mail"

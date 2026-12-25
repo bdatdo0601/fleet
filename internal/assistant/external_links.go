@@ -31,15 +31,18 @@ func isBuiltInSlackerStreamEvent(ev events.Event) bool {
 }
 
 func isVerifiedGSuiteEmailEvent(ev events.Event) bool {
-	if !strings.EqualFold(strings.TrimSpace(ev.Type), "bigboi.gsuite.email.received") {
+	canon := events.CanonicalEventType(ev.Type)
+	if canon != "gsuite.email.received" && canon != "gmail.email.received" {
 		return false
 	}
 	src := strings.ToLower(strings.TrimSpace(ev.Source))
-	if src == "gsuite" || src == "plugin:big-boi" {
+	if src == "gsuite" || strings.HasPrefix(src, "plugin:") {
 		return true
 	}
-	if ev.Payload != nil && strings.EqualFold(strings.TrimSpace(strVal(ev.Payload["pull_plugin"])), "big-boi") {
-		return true
+	if ev.Payload != nil {
+		if strings.TrimSpace(strVal(ev.Payload["pull_plugin"])) != "" || strings.TrimSpace(strVal(ev.Payload["origin_plugin"])) != "" {
+			return true
+		}
 	}
 	return false
 }

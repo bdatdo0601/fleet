@@ -571,4 +571,77 @@ describe('App shell routing and admin console integration', () => {
     const digestsTab = within(triageTabs).getByRole('tab', { name: /Digests/ });
     expect(digestsTab.getAttribute('aria-selected')).toBe('true');
   });
+
+  it('defaults Core-only admin to overview, hides chat nav, and renders Layer 2 setup cards', async () => {
+    window.location.hash = '';
+
+    const coreOnlyOverview = {
+      ...buildOverviewPayload(true),
+      assistant: { enabled: false, configured: false },
+      layers: {
+        core: {
+          ready: true,
+          tls: false,
+          auth: false,
+          auth_plugin_installed: false,
+          observability: false,
+          toolplane: true,
+          events: true,
+          memory: true,
+        },
+        assistant: {
+          installed: false,
+          running: false,
+          enabled: false,
+          configured: false,
+        },
+        plugins: {
+          installed: 0,
+          names: [],
+        },
+      },
+    };
+
+    let chatChannelsHit = 0;
+
+    testServer.use(
+      http.get('/v1/overview', () => HttpResponse.json(coreOnlyOverview)),
+      http.get('/v1/assistant/channels', () => {
+        chatChannelsHit += 1;
+
+        return HttpResponse.json({ channels: [] });
+      })
+    );
+
+    render(App);
+
+    await screen.findByRole('heading', { name: /Fleet Overview/i }, { timeout: 5000 });
+    await screen.findByText('Fleet Layers');
+    expect(screen.getByText('1. Core')).toBeTruthy();
+    expect(screen.getByText('2. Assistant')).toBeTruthy();
+    expect(screen.getByText('3. Plugins')).toBeTruthy();
+
+    const mainNav = screen.getByRole('navigation', { name: 'Primary' });
+    expect(within(mainNav).queryByRole('link', { name: /^Chat$/i })).toBeNull();
+
+    window.location.hash = '#chat';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    await screen.findByText('Fleet Assistant is not configured');
+    expect(screen.getByText('fleet setup assistant')).toBeTruthy();
+    expect(chatChannelsHit).toBe(0);
+
+    window.location.hash = '#agent';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    const agentTabs = await screen.findByRole('tablist', { name: 'Agent workspace sections' });
+    expect(
+      within(agentTabs)
+        .getByRole('tab', { name: /^Tools$/i })
+        .getAttribute('aria-selected')
+    ).toBe('true');
+    expect(within(agentTabs).queryByRole('tab', { name: /^Triage$/i })).toBeNull();
+
+    window.location.hash = '#agent/triage';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    await screen.findByText('Event Triage requires Layer 2');
+  });
 });

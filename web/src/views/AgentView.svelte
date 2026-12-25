@@ -1,5 +1,7 @@
 <script lang="ts">
+  import LayerSetupCard from "../components/LayerSetupCard.svelte";
   import SubTabs from "../components/ui/SubTabs.svelte";
+  import { isAssistantAvailable } from "../lib/layers";
   import { appStore } from "../lib/stores/app.svelte";
   import type { NavContext } from "../lib/types";
   import ActionsView from "./ActionsView.svelte";
@@ -16,38 +18,24 @@
   let { ctx, subRoute = "" }: Props = $props();
 
   const activeSub = $derived((subRoute || appStore.subRoute || "").trim());
+  const assistantReady = $derived(!appStore.overview || isAssistantAvailable(appStore.overview));
+
+  const ADMIN_SECTIONS = ["skills", "tools", "actions", "triage"] as const;
+
+  function parseAdminSubRoute(raw: string) {
+    for (const section of ADMIN_SECTIONS) {
+      if (raw === section || raw.startsWith(`${section}/`)) {
+        return {
+          section,
+          childSub: raw.slice(section.length).replace(/^\//, ""),
+        };
+      }
+    }
+
+    return null;
+  }
 
   const parsed = $derived.by(() => {
-    const isAdmin = appStore.isAdmin;
-
-    if (isAdmin && (activeSub === "skills" || activeSub.startsWith("skills/"))) {
-      return {
-        section: "skills" as const,
-        childSub: activeSub.slice("skills".length).replace(/^\//, ""),
-      };
-    }
-
-    if (isAdmin && (activeSub === "tools" || activeSub.startsWith("tools/"))) {
-      return {
-        section: "tools" as const,
-        childSub: activeSub.slice("tools".length).replace(/^\//, ""),
-      };
-    }
-
-    if (isAdmin && (activeSub === "actions" || activeSub.startsWith("actions/"))) {
-      return {
-        section: "actions" as const,
-        childSub: activeSub.slice("actions".length).replace(/^\//, ""),
-      };
-    }
-
-    if (isAdmin && (activeSub === "triage" || activeSub.startsWith("triage/"))) {
-      return {
-        section: "triage" as const,
-        childSub: activeSub.slice("triage".length).replace(/^\//, ""),
-      };
-    }
-
     if (activeSub === "memory" || activeSub.startsWith("memory/")) {
       return {
         section: "memory" as const,
@@ -55,28 +43,40 @@
       };
     }
 
-    if (isAdmin) {
+    if (!appStore.isAdmin) {
       return {
-        section: "skills" as const,
+        section: "memory" as const,
         childSub: "",
       };
     }
 
-    return {
-      section: "memory" as const,
-      childSub: "",
-    };
+    const matched = parseAdminSubRoute(activeSub);
+
+    if (matched) {
+      return matched;
+    }
+
+    return assistantReady
+      ? { section: "skills" as const, childSub: "" }
+      : { section: "tools" as const, childSub: "" };
   });
 
   const contradictionCount = $derived(Number(appStore.overview?.memory?.contradiction_count ?? 0));
 
-  const workspaceTabs = $derived([
-    { id: "skills" as const, label: "Skills" },
-    { id: "tools" as const, label: "Tools" },
-    { id: "actions" as const, label: "Actions" },
-    { id: "triage" as const, label: "Triage" },
-    { id: "memory" as const, label: "Memory", count: contradictionCount > 0 ? contradictionCount : null },
-  ]);
+  const workspaceTabs = $derived(
+    assistantReady
+      ? [
+          { id: "skills" as const, label: "Skills" },
+          { id: "tools" as const, label: "Tools" },
+          { id: "actions" as const, label: "Actions" },
+          { id: "triage" as const, label: "Triage" },
+          { id: "memory" as const, label: "Memory", count: contradictionCount > 0 ? contradictionCount : null },
+        ]
+      : [
+          { id: "tools" as const, label: "Tools" },
+          { id: "memory" as const, label: "Memory", count: contradictionCount > 0 ? contradictionCount : null },
+        ]
+  );
 
   function doNavigate(hash: string) {
     if (ctx?.navigate) {
@@ -111,13 +111,43 @@
 {/if}
 
 {#if parsed.section === "skills" && appStore.isAdmin}
-  <SkillsView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/skills" />
+  {#if assistantReady}
+    <SkillsView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/skills" />
+  {:else}
+    <LayerSetupCard
+      badge="Layer 2 · Assistant"
+      title="Assistant Skills require Layer 2"
+      description="Enable the Fleet Assistant layer on your lighthouse to manage assistant vault skills and roles."
+      command="fleet setup assistant"
+      onNavigateOverview={() => doNavigate("#overview")}
+    />
+  {/if}
 {:else if parsed.section === "tools" && appStore.isAdmin}
   <ToolsView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/tools" />
 {:else if parsed.section === "actions" && appStore.isAdmin}
-  <ActionsView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/actions" />
+  {#if assistantReady}
+    <ActionsView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/actions" />
+  {:else}
+    <LayerSetupCard
+      badge="Layer 2 · Assistant"
+      title="Composer Actions require Layer 2"
+      description="Enable the Fleet Assistant layer on your lighthouse to configure chat actions and extraction pipelines."
+      command="fleet setup assistant"
+      onNavigateOverview={() => doNavigate("#overview")}
+    />
+  {/if}
 {:else if parsed.section === "triage" && appStore.isAdmin}
-  <TriageView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/triage" />
+  {#if assistantReady}
+    <TriageView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/triage" />
+  {:else}
+    <LayerSetupCard
+      badge="Layer 2 · Assistant"
+      title="Event Triage requires Layer 2"
+      description="Enable the Fleet Assistant layer on your lighthouse to run digesting, briefings, and event triage."
+      command="fleet setup assistant"
+      onNavigateOverview={() => doNavigate("#overview")}
+    />
+  {/if}
 {:else}
   <MemoryView {ctx} subRoute={parsed.childSub} embedded={true} hashPrefix="#agent/memory" />
 {/if}

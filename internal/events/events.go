@@ -557,12 +557,54 @@ func (b *Bus) ObservedEventCategories(limit int) ([]ObservedEventCategory, error
 	return out, rows.Err()
 }
 
-func canonicalGitHubStreamType(evType string) string {
+// CanonicalEventType strips a single leading plugin namespace prefix (e.g.
+// "myplugin.github.pr.merged" -> "github.pr.merged") when the remainder starts
+// with a known canonical domain or event name.
+func CanonicalEventType(evType string) string {
 	lower := strings.ToLower(strings.TrimSpace(evType))
-	if strings.HasPrefix(lower, "bigboi.github.") {
-		return strings.TrimPrefix(lower, "bigboi.")
+	ns, rest, ok := strings.Cut(lower, ".")
+	if !ok || ns == "" || rest == "" || isCoreEventNamespace(ns) {
+		return lower
+	}
+	if isCanonicalPluginDomain(rest) {
+		return rest
 	}
 	return lower
+}
+
+func isCoreEventNamespace(ns string) bool {
+	switch ns {
+	case "agent", "github", "slack", "slacker", "infra", "mcp", "usage",
+		"memory", "hitl", "topic", "schedule", "conversation", "vault",
+		"rss", "email", "gmail", "calendar", "gcal", "external", "fleet",
+		"blog", "thought", "doc", "portfolio", "reference", "bluesky", "x":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCanonicalPluginDomain(rest string) bool {
+	for _, pref := range []string{
+		"github.",
+		"imessage.", "signal.", "gmessages.",
+		"vault.", "interest.", "gsuite.", "doordash.",
+	} {
+		if strings.HasPrefix(rest, pref) {
+			return true
+		}
+	}
+	switch rest {
+	case "post.published", "thought.posted", "bluesky.posted", "x.posted",
+		"doc.published", "portfolio.updated", "reference.published":
+		return true
+	default:
+		return false
+	}
+}
+
+func canonicalGitHubStreamType(evType string) string {
+	return CanonicalEventType(evType)
 }
 
 // GetWebhookCursor returns the persisted last dispatched event ID for pluginName.

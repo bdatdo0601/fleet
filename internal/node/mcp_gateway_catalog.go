@@ -166,7 +166,7 @@ var GatewayTools = []MCPToolDef{
 		InputSchema: mcpToolInputSchema{
 			Type: "object",
 			Properties: map[string]mcpToolSchemaProp{
-				"ids":        {Type: "array", Items: map[string]string{"type": "string"}, Description: "Tool IDs (e.g. [\"fleet-slack.read_messages\", \"bigboi-vault.search\"])."},
+				"ids":        {Type: "array", Items: map[string]string{"type": "string"}, Description: "Tool IDs (e.g. [\"fleet-slack.read_messages\", \"plugin-vault.search\"])."},
 				"session_id": {Type: "string", Description: "Optional caller session_id."},
 				"grant":      {Type: "string", Description: "Optional named Session Grant."},
 			},
@@ -179,7 +179,7 @@ var GatewayTools = []MCPToolDef{
 		InputSchema: mcpToolInputSchema{
 			Type: "object",
 			Properties: map[string]mcpToolSchemaProp{
-				"tool":       {Type: "string", Description: "Full tool ID (e.g. fleet_memory_search, fleet-slack.read_messages, bigboi-vault.search, mcp__slacker__read_messages)."},
+				"tool":       {Type: "string", Description: "Full tool ID (e.g. fleet_memory_search, fleet-slack.read_messages, plugin-vault.search, mcp__slacker__read_messages)."},
 				"arguments":  {Type: "object", Description: "JSON arguments matching the tool's input_schema."},
 				"session_id": {Type: "string", Description: "Optional caller session_id for repo-scoped calls."},
 				"grant":      {Type: "string", Description: "Optional named Session Grant."},

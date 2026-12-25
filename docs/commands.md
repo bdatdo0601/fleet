@@ -7,6 +7,7 @@
 | Where | Command | What it does |
 |---|---|---|
 | Lighthouse, once | `fleet init --host H [--name NAME] [--ingress direct\|lightsail] [--route53-zone Z] [--lan-ip IP]` | Creates the CA, the registry and the lighthouse's cert, and starts nebula, the API, sync and (optionally) DNS updates or Lightsail UDP proxy |
+| Lighthouse / Admin | `fleet setup [status\|core\|assistant\|plugin] [options]` | Guided, idempotent 3-layer onboarding across Core (mesh + optional TLS, Auth, Observability), Assistant, and Plugins |
 | Lighthouse | `fleet ddns setup\|status\|policy` | Keeps the public DNS name pointed at home (Route 53) |
 | Lighthouse | `fleet proxy template\|deploy\|redeploy\|configure\|install\|uninstall\|status\|destroy` | Runs an outbound WireGuard tunnel to a DDoS-hardened AWS Lightsail (or custom VPS) UDP proxy with zero router port-forwarding |
 | Lighthouse / Admin | `fleet tls setup\|status\|renew\|policy\|disable` | Issues Let's Encrypt cert (Route 53 DNS-01), runs mesh HTTPS (`:443`) + private split-DNS (`:53`) |

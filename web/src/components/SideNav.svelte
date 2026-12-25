@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isAssistantAvailable } from '../lib/layers';
   import { appStore } from '../lib/stores/app.svelte';
   import HardReloadButton from './HardReloadButton.svelte';
   import NavControls, {
@@ -44,7 +45,8 @@
   let controlsEl = $state<HTMLDivElement | null>(null);
   let toggleEl = $state<HTMLButtonElement | null>(null);
 
-  const visibleItems = $derived(getVisibleNavItems(appStore.isAdmin));
+  const assistantReady = $derived(!appStore.overview || isAssistantAvailable(appStore.overview));
+  const visibleItems = $derived(getVisibleNavItems(appStore.isAdmin, assistantReady));
   const callerText = $derived(formatCallerText(appStore.caller));
   const themeLabel = $derived(formatThemeLabel(appStore.themeMode));
 

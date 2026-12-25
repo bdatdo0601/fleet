@@ -512,13 +512,14 @@ func deriveEventTraceKey(ev events.Event) string {
 			return k
 		}
 	}
-	if evType == "bigboi.vault.wiki.handoff" || evType == "vault.wiki.handoff" {
+	canonType := events.CanonicalEventType(evType)
+	if canonType == "vault.wiki.handoff" {
 		if subj := strings.ToLower(strings.TrimSpace(ev.Subject)); subj != "" {
 			prefix := vaultTrailingIDRE.ReplaceAllString(subj, "")
 			return truncateText("vault:wiki_handoff:"+prefix, 200)
 		}
 	}
-	if strings.HasPrefix(evType, "bigboi.vault.inbox.") || strings.HasPrefix(evType, "vault.inbox.") {
+	if strings.HasPrefix(canonType, "vault.inbox.") {
 		if subj := strings.ToLower(strings.TrimSpace(ev.Subject)); subj != "" {
 			return truncateText("vault:inbox:"+subj, 200)
 		}
@@ -586,7 +587,7 @@ func inferDigestCategoryFromEvent(evType, current string, ev events.Event) strin
 		return "mail"
 	case strings.Contains(evType, "calendar") || strings.HasPrefix(evType, "gcal."):
 		return "calendar"
-	case strings.HasPrefix(evType, "bigboi.vault.") || strings.HasPrefix(evType, "vault."):
+	case strings.HasPrefix(events.CanonicalEventType(evType), "vault."):
 		return "vault"
 	case strings.HasPrefix(evType, "rss.") || strings.Contains(evType, "interest.") ||
 		strings.HasPrefix(strings.ToLower(strings.TrimSpace(ev.Subject)), "interest:") ||

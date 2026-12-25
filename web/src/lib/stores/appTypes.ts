@@ -504,9 +504,9 @@ export function createConfirmModalEntry(
   return { descriptor, promise };
 }
 
-export function resolveRouteTransition(isAdmin: boolean) {
+export function resolveRouteTransition(isAdmin: boolean, assistantAvailable = true) {
   const parsed = parseHash();
-  const rawSection = parsed.section || (isAdmin ? 'chat' : 'overview');
+  const rawSection = parsed.section || (isAdmin && assistantAvailable ? 'chat' : 'overview');
   const norm = normalizeRoute(rawSection, parsed.sub);
   let section = norm.section;
   let sub = norm.sub;

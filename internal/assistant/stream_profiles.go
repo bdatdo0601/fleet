@@ -50,14 +50,14 @@ func BuiltinStreamProfiles() []events.StreamProfile {
 			ID: "rss", Category: "rss", Label: "Reading & RSS",
 			Archetype: events.ArchetypeRollingDigest, GroupKey: "rss", GroupLabel: "Reading & RSS",
 			TrackKind: "rss", TrackBadge: "RSS", RollingKeyTemplate: "rss:{date}", FYITTLHours: 24,
-			MatchTypePrefixes: []string{"rss.", "bigboi.interest.", "interest."}, MatchSubjPrefixes: []string{"interest:", "rss:"},
+			MatchTypePrefixes: []string{"rss.", "interest."}, MatchSubjPrefixes: []string{"interest:", "rss:"},
 			SkipJevCorrelation: true, Source: "builtin",
 		},
 		{
 			ID: "vault", Category: "vault", Label: "Vault",
 			Archetype: events.ArchetypeRollingDigest, GroupKey: "vault", GroupLabel: "Vault",
 			TrackKind: "vault", TrackBadge: "Vault", RollingKeyTemplate: "vault:{date}", FYITTLHours: 24,
-			MatchTypePrefixes: []string{"vault.", "bigboi.vault."}, MatchSubjPrefixes: []string{"vault:"},
+			MatchTypePrefixes: []string{"vault."}, MatchSubjPrefixes: []string{"vault:"},
 			SkipJevCorrelation: true, Source: "builtin",
 		},
 		{
@@ -157,10 +157,11 @@ func MatchStreamProfileForEvent(ev events.Event, profiles []events.StreamProfile
 		return MatchStreamProfileByCategory(ev.TriageHints.Category, profiles)
 	}
 	evType := strings.ToLower(strings.TrimSpace(ev.Type))
+	canonType := events.CanonicalEventType(evType)
 	subj := strings.ToLower(strings.TrimSpace(ev.Subject))
 	for _, p := range profiles {
 		for _, pref := range p.MatchTypePrefixes {
-			if strings.HasPrefix(evType, pref) {
+			if strings.HasPrefix(evType, pref) || strings.HasPrefix(canonType, pref) {
 				return p
 			}
 		}

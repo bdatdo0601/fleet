@@ -407,7 +407,7 @@ func (e *Engine) buildVaultsPromptSection() string {
 	var b strings.Builder
 	b.WriteString("\n## Assistant Vault\n")
 	fmt.Fprintf(&b, "- %s (primary): _agent/, _skills/, wiki/ (KB), raw/ (immutable), Observational Memory; auto-write: [%s]; HITL elsewhere\n", PrimaryVaultName, strings.Join(cfg.AutoWriteDirs, ", "))
-	b.WriteString("Use `vault_list`, `vault_search` (`path_prefix`), `vault_read`, `vault_write`, `vault_append`, `vault_delete`, and `skill_read(\"llm-wiki\")`. Personal vaults live in plugins (`big-boi`). Use `wiki_search` across wikis and `wiki_route` to file captures between `agent` and plugin wikis.\n")
+	b.WriteString("Use `vault_list`, `vault_search` (`path_prefix`), `vault_read`, `vault_write`, `vault_append`, `vault_delete`, and `skill_read(\"llm-wiki\")`. Personal vaults live in domain plugins. Use `wiki_search` across wikis and `wiki_route` to file captures between `agent` and plugin wikis.\n")
 	for _, wk := range e.RegisteredWikis() {
 		if wk.IsPrimary {
 			continue
@@ -620,7 +620,7 @@ func (e *Engine) buildInstalledPluginsPromptSection() string {
 			}
 		}
 	}
-	b.WriteString("- **Scope routing:** Self-configure stateless/ad-hoc connectors via `mcp_configure`; for account-bound, stateful, event-emitting, or UI-backed integrations (e.g., personal Google Workspace/DoorDash/GitHub/home -> `big-boi`, Slack -> `slacker`), recommend and offer to extend matching plugin or build a new plugin (`skill_read(\"credentials-and-mcp\")`).\n")
+	b.WriteString("- **Scope routing:** Self-configure stateless/ad-hoc connectors via `mcp_configure`; for account-bound, stateful, event-emitting, or UI-backed integrations (e.g., personal Google Workspace/DoorDash/GitHub/home -> an installed personal/domain plugin, Slack -> `slacker`), recommend and offer to extend a matching plugin or build a new plugin (`skill_read(\"credentials-and-mcp\")`).\n")
 	return b.String()
 }
 

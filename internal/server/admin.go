@@ -252,15 +252,18 @@ func buildOverviewPayload(ctx context.Context, fleet *core.Fleet, c *registry.De
 		return payload, nil
 	}
 	var asstSummary map[string]any
+	asstRunning := false
 	if bridge != nil {
 		if s, sErr := bridge.Summary(ctx); sErr == nil && s != nil {
 			asstSummary = s
+			asstRunning = true
 		}
 	}
 	if asstSummary == nil {
 		asstSummary = map[string]any{"enabled": false, "configured": false}
 	}
 	payload["assistant"] = asstSummary
+	payload["layers"] = buildLayersSummary(fleet, asstSummary, asstRunning)
 	return appendAdminOverviewFields(payload, fleet, tlsMgr) //nolint:contextcheck // cached 2s launchctl probe uses independent timeout
 }
 
