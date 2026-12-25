@@ -225,11 +225,15 @@ func (h *ApprovalHub) Decide(id, status, note, decidedBy, grantScope string) (Ap
 	}
 	decidedAt := nowISO()
 	h.store.mu.Lock()
-	_, err = h.store.db.Exec(`UPDATE tool_approvals SET status=?, decision_note=?, decided_by=?, grant_scope=?, decided_at=? WHERE id=? AND status='pending'`,
+	res, err := h.store.db.Exec(`UPDATE tool_approvals SET status=?, decision_note=?, decided_by=?, grant_scope=?, decided_at=? WHERE id=? AND status='pending'`,
 		st, strings.TrimSpace(note), strings.TrimSpace(decidedBy), strings.TrimSpace(grantScope), decidedAt, id)
 	h.store.mu.Unlock()
 	if err != nil {
 		return Approval{}, err
+	}
+	if n, rErr := res.RowsAffected(); rErr == nil && n == 0 {
+		latest, _, _ := h.Get(id)
+		return latest, newErr(409, "already_decided", fmt.Sprintf("approval %q was already decided", id))
 	}
 	cur.Status = st
 	cur.DecisionNote = strings.TrimSpace(note)
@@ -243,6 +247,26 @@ func (h *ApprovalHub) Decide(id, status, note, decidedBy, grantScope string) (Ap
 	return cur, nil
 }
 
+// ClaimApproved atomically transitions an approved request to executing so it cannot run twice.
+func (h *ApprovalHub) ClaimApproved(id string) (bool, error) {
+	h.store.mu.Lock()
+	defer h.store.mu.Unlock()
+	res, err := h.store.db.Exec(`UPDATE tool_approvals SET status='executing' WHERE id=? AND status='approved'`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// MarkFailed marks an executing approval failed so it cannot be replayed after an execution error.
+func (h *ApprovalHub) MarkFailed(id, errMsg string) error {
+	h.store.mu.Lock()
+	defer h.store.mu.Unlock()
+	_, err := h.store.db.Exec(`UPDATE tool_approvals SET status='failed', result_json=? WHERE id=? AND status='executing'`, errMsg, id)
+	return err
+}
+
 // MarkConsumed marks an approved request consumed after execution and stores its serialized result.
 func (h *ApprovalHub) MarkConsumed(id, resultJSON string) error {
 	h.store.mu.Lock()
@@ -251,16 +275,35 @@ func (h *ApprovalHub) MarkConsumed(id, resultJSON string) error {
 	return err
 }
 
+func (h *ApprovalHub) removeWaiter(id string, ch chan Approval) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	list := h.waiters[id]
+	for i, w := range list {
+		if w == ch {
+			list = slices.Delete(list, i, i+1)
+			break
+		}
+	}
+	if len(list) == 0 {
+		delete(h.waiters, id)
+	} else {
+		h.waiters[id] = list
+	}
+}
+
 // Wait blocks until the approval leaves pending state or timeout elapses.
 func (h *ApprovalHub) Wait(ctx context.Context, id string, timeout time.Duration) (Approval, bool, error) {
-	cur, ok, err := h.Get(id)
-	if err != nil || !ok || cur.Status != "pending" {
-		return cur, ok, err
-	}
 	ch := make(chan Approval, 1)
 	h.mu.Lock()
 	h.waiters[id] = append(h.waiters[id], ch)
 	h.mu.Unlock()
+	defer h.removeWaiter(id, ch)
+
+	cur, ok, err := h.Get(id)
+	if err != nil || !ok || cur.Status != "pending" {
+		return cur, ok, err
+	}
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()

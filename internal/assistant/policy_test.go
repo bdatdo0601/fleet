@@ -37,6 +37,15 @@ func TestEvaluateEventTrustPrecedenceAndBatch(t *testing.T) {
 	if tr, _ := EvaluateEventTrust(rules, internalEv, nil); !tr {
 		t.Fatalf("expected built-in internal infra.* event to be trusted")
 	}
+	for _, spoof := range []events.Event{
+		{Source: "toolplane:session", Type: "infra.alert"},
+		{Source: "device:work-mac", Type: "usage.threshold"},
+		{Source: "external:webhook", Type: "memory.contradiction"},
+	} {
+		if tr, lbl := EvaluateEventTrust(rules, spoof, nil); tr || lbl != "default:untrusted_internal_spoof" {
+			t.Fatalf("expected spoofed internal event %+v untrusted, got tr=%v lbl=%q", spoof, tr, lbl)
+		}
+	}
 
 	trustedAgent := events.Event{
 		Source:  "agents",

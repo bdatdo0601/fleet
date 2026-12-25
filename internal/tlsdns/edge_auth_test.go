@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1502,5 +1503,52 @@ func TestIsMachineLaneRequestBoundariesAndDotDot(t *testing.T) {
 		if got := isMachineLaneRequest(req, true, route); got != tc.want {
 			t.Errorf("isMachineLaneRequest(%q, browser=%v) = %v, want %v", tc.path, tc.browser, got, tc.want)
 		}
+	}
+}
+
+func TestLoopbackEdgeFetchesSnapshotAndDoesNotMintMachineJWT(t *testing.T) {
+	stateDir := t.TempDir()
+	edgeTok := "edge-loopback-test-tok"
+	if err := os.WriteFile(filepath.Join(stateDir, "edge.token"), []byte(edgeTok+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := auth.EnsureIdentityKey(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.EnsureSessionKey(stateDir); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotIdentityHeader string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotIdentityHeader = r.Header.Get(auth.HeaderIdentity)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	provider := func(context.Context) (DNSSnapshot, error) {
+		return DNSSnapshot{
+			Domain:          "fleet.example.com",
+			RevocationEpoch: 7,
+		}, nil
+	}
+	// 1. allowEdgeMeshPeer must populate real DNSSnapshot on loopback instead of returning empty snapshot.
+	snap, allowed := allowEdgeMeshPeer(context.Background(), netip.MustParseAddr("127.0.0.1"), false, pluginRoute{}, provider, nil, nil)
+	if !allowed || snap.Domain != "fleet.example.com" || snap.RevocationEpoch != 7 {
+		t.Fatalf("expected real snapshot on loopback, got allowed=%v snap=%+v", allowed, snap)
+	}
+
+	// 2. Unauthenticated loopback machine-lane request must not receive a minted lighthouse X-Fleet-Identity JWT.
+	proxyHandler, err := newHTTPSProxyWithTracker(upstream.URL, stateDir, nil, nil, provider)
+	if err != nil {
+		t.Fatalf("newHTTPSProxyWithTracker: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://fleet.example.com/v1/sessions", nil)
+	req.Host = "fleet.example.com"
+	req.RemoteAddr = "127.0.0.1:54321"
+	rec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(rec, req)
+	if gotIdentityHeader != "" {
+		t.Fatalf("expected no X-Fleet-Identity JWT minted for unauthenticated loopback caller, got %q", gotIdentityHeader)
 	}
 }

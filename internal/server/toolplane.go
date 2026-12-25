@@ -3,16 +3,17 @@ package server
 import (
 	"cmp"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/agents"
+	"github.com/bdatdo0601/fleet/internal/auth"
 	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/registry"
@@ -20,11 +21,46 @@ import (
 	"github.com/bdatdo0601/fleet/internal/toolplane"
 )
 
-func principalFromDevice(c *registry.Device, sessionID, grant string) toolplane.Principal {
+func isVerifiedToolPlaneAdmin(r *http.Request, fleet *core.Fleet, c *registry.Device) bool {
+	if c == nil || !core.IsAdmin(c) {
+		return false
+	}
+	if fleet == nil || r == nil {
+		return true
+	}
+	cfg, err := auth.LoadConfig(fleet.Root)
+	if err != nil || !cfg.Enabled {
+		return true
+	}
+	if fleet.AdminToken != "" && validAdminRequestToken(r, fleet.AdminToken) {
+		return true
+	}
+	if _, pub, kErr := auth.LoadIdentityKey(fleet.Root); kErr == nil && len(pub) == ed25519.PublicKeySize {
+		now := time.Now().UTC()
+		if _, ok := verifyHumanIdentity(r, fleet, c, pub, now); ok {
+			return true
+		}
+		if tok := strings.TrimSpace(r.Header.Get(auth.HeaderCLISession)); tok != "" {
+			if _, vErr := auth.VerifyCLISessionToken(tok, pub, c.Name, fleet.CurrentRevocationEpoch(), now); vErr == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func principalFromRequest(r *http.Request, fleet *core.Fleet, c *registry.Device, sessionID, grant string) toolplane.Principal {
 	if c == nil {
 		return toolplane.Principal{Kind: toolplane.PrincipalSession, ID: "anonymous", Profile: "work"}
 	}
-	if core.IsAdmin(c) && sessionID == "" && grant == "" {
+	sid := strings.TrimSpace(sessionID)
+	gr := strings.TrimSpace(grant)
+	if sid != "" && !core.IsAdmin(c) && fleet != nil && fleet.Agents != nil {
+		if sess, err := fleet.Agents.GetSession(sid); err == nil && sess.Device != "" && sess.Device != c.Name {
+			sid = ""
+		}
+	}
+	if sid == "" && gr == "" && isVerifiedToolPlaneAdmin(r, fleet, c) {
 		return toolplane.Principal{
 			Kind:      toolplane.PrincipalAdmin,
 			ID:        c.Name,
@@ -38,16 +74,20 @@ func principalFromDevice(c *registry.Device, sessionID, grant string) toolplane.
 	}
 	return toolplane.Principal{
 		Kind:      toolplane.PrincipalSession,
-		ID:        cmp.Or(strings.TrimSpace(sessionID), c.Name),
+		ID:        cmp.Or(sid, c.Name),
 		Device:    c.Name,
 		Group:     c.Grp,
 		Profile:   c.Profile,
 		Tags:      c.Tags,
-		SessionID: strings.TrimSpace(sessionID),
-		Grant:     strings.TrimSpace(grant),
+		SessionID: sid,
+		Grant:     gr,
 		TrustTier: "trusted",
 		Source:    "session",
 	}
+}
+
+func principalFromDevice(c *registry.Device, sessionID, grant string) toolplane.Principal {
+	return principalFromRequest(nil, nil, c, sessionID, grant)
 }
 
 // NodeBundleFromToolPlane builds a Cedar-filtered NodeBundleResult directly from Tool Plane (no assistant required).
@@ -104,8 +144,8 @@ func registerToolPlaneRoutes(
 		return
 	}
 	registerToolPlaneStyleRoutes(mux, tp, route)
-	registerToolPlaneCompatRoutes(mux, tp, route)
-	registerToolPlanePackRoutes(mux, tp, route)
+	registerToolPlaneCompatRoutes(mux, fleet, tp, route)
+	registerToolPlanePackRoutes(mux, fleet, tp, route)
 	registerToolPlaneApprovalRoutes(mux, fleet, tp, route)
 }
 
@@ -154,11 +194,12 @@ func registerToolPlaneStyleRoutes(
 
 func registerToolPlaneCompatRoutes(
 	mux *http.ServeMux,
+	fleet *core.Fleet,
 	tp *toolplane.Service,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mux.HandleFunc("GET /v1/fleet/mcp/tools", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		p := principalFromDevice(c, r.URL.Query().Get("session_id"), r.URL.Query().Get("grant"))
+		p := principalFromRequest(r, fleet, c, r.URL.Query().Get("session_id"), r.URL.Query().Get("grant"))
 		list := tp.SearchTools(p, "", "", 100)
 		type toolDTO struct {
 			FullName        string         `json:"full_name"`
@@ -195,7 +236,16 @@ func registerToolPlaneCompatRoutes(
 		if fullName == "" {
 			return &core.FleetError{Msg: "tool name is required", Status: http.StatusBadRequest}
 		}
-		p := principalFromDevice(c, "", "")
+		p := toolplane.Principal{
+			Kind:      toolplane.PrincipalSession,
+			ID:        c.Name,
+			Device:    c.Name,
+			Group:     c.Grp,
+			Profile:   c.Profile,
+			Tags:      c.Tags,
+			TrustTier: "trusted",
+			Source:    "session",
+		}
 		res, err := tp.CallTool(r.Context(), p, fullName, req.Arguments)
 		if err != nil {
 			return err
@@ -209,16 +259,17 @@ func registerToolPlaneCompatRoutes(
 
 func registerToolPlanePackRoutes(
 	mux *http.ServeMux,
+	fleet *core.Fleet,
 	tp *toolplane.Service,
 	route func(bool, func(http.ResponseWriter, *http.Request, *registry.Device) error) http.HandlerFunc,
 ) {
 	mux.HandleFunc("GET /v1/tools/packs", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		p := principalFromDevice(c, r.URL.Query().Get("session_id"), r.URL.Query().Get("grant"))
+		p := principalFromRequest(r, fleet, c, r.URL.Query().Get("session_id"), r.URL.Query().Get("grant"))
 		writeJSON(w, http.StatusOK, map[string]any{"packs": tp.ListPacks(p)})
 		return nil
 	}))
 	mux.HandleFunc("GET /v1/tools/packs/{slug}", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
-		p := principalFromDevice(c, r.URL.Query().Get("session_id"), r.URL.Query().Get("grant"))
+		p := principalFromRequest(r, fleet, c, r.URL.Query().Get("session_id"), r.URL.Query().Get("grant"))
 		res, err := tp.ReadPack(p, r.PathValue("slug"), r.URL.Query().Get("file"))
 		if err != nil {
 			return err
@@ -237,7 +288,7 @@ func registerToolPlanePackRoutes(
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
-		p := principalFromDevice(c, req.SessionID, req.Grant)
+		p := principalFromRequest(r, fleet, c, req.SessionID, req.Grant)
 		writeJSON(w, http.StatusOK, map[string]any{"tools": tp.SearchTools(p, req.Query, req.Pack, req.Limit)})
 		return nil
 	}))
@@ -250,7 +301,7 @@ func registerToolPlanePackRoutes(
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
-		p := principalFromDevice(c, req.SessionID, req.Grant)
+		p := principalFromRequest(r, fleet, c, req.SessionID, req.Grant)
 		writeJSON(w, http.StatusOK, map[string]any{"tools": tp.DescribeTools(p, req.IDs)})
 		return nil
 	}))
@@ -265,7 +316,7 @@ func registerToolPlanePackRoutes(
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
-		p := principalFromDevice(c, req.SessionID, req.Grant)
+		p := principalFromRequest(r, fleet, c, req.SessionID, req.Grant)
 		res, err := tp.CallTool(r.Context(), p, req.Tool, req.Arguments)
 		if err != nil {
 			if aprErr, ok := errors.AsType[*toolplane.ApprovalRequiredError](err); ok && req.WaitSec > 0 {
@@ -295,7 +346,7 @@ func registerToolPlanePackRoutes(
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
-		p := principalFromDevice(c, req.SessionID, req.Grant)
+		p := principalFromRequest(r, fleet, c, req.SessionID, req.Grant)
 		res, err := tp.ExecCode(r.Context(), p, req.Lang, req.Code, time.Duration(req.TimeoutSec)*time.Second)
 		if err != nil {
 			return err
@@ -311,7 +362,7 @@ func registerToolPlanePackRoutes(
 		if r.ContentLength > 0 {
 			_ = json.NewDecoder(r.Body).Decode(&req)
 		}
-		p := principalFromDevice(c, req.SessionID, req.Grant)
+		p := principalFromRequest(r, fleet, c, req.SessionID, req.Grant)
 		res, err := tp.ResumeRequest(r.Context(), p, r.PathValue("id"))
 		if err != nil {
 			return err
@@ -381,11 +432,21 @@ func registerToolPlaneApprovalRoutes(
 		if strings.HasPrefix(clean, "..") || filepath.IsAbs(clean) {
 			return &core.FleetError{Msg: "invalid asset path", Status: http.StatusBadRequest}
 		}
-		uiFile := filepath.Join(paths.ToolPlanePacksDir(fleet.Root), slug, "ui", clean)
-		if _, err := os.Stat(uiFile); err != nil {
+		uiRoot := filepath.Join(paths.ToolPlanePacksDir(fleet.Root), slug, "ui")
+		uiRootReal, err := filepath.EvalSymlinks(uiRoot)
+		if err != nil {
 			return &core.FleetError{Msg: "ui asset not found", Status: http.StatusNotFound}
 		}
-		http.ServeFile(w, r, uiFile)
+		uiFile := filepath.Join(uiRootReal, clean)
+		uiFileReal, err := filepath.EvalSymlinks(uiFile)
+		if err != nil {
+			return &core.FleetError{Msg: "ui asset not found", Status: http.StatusNotFound}
+		}
+		if uiFileReal != uiRootReal && !strings.HasPrefix(uiFileReal, strings.TrimSuffix(uiRootReal, string(filepath.Separator))+string(filepath.Separator)) {
+			return &core.FleetError{Msg: "invalid asset path", Status: http.StatusForbidden}
+		}
+		w.Header().Set("Content-Security-Policy", "sandbox allow-scripts")
+		http.ServeFile(w, r, uiFileReal)
 		return nil
 	}))
 

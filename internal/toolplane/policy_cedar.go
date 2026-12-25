@@ -39,6 +39,14 @@ forbid (
   principal.trust_tier == "untrusted" && resource.effect == "mutation"
 };
 
+forbid (
+  principal is Fleet::Assistant,
+  action == Fleet::Action::"code_exec",
+  resource
+) when {
+  principal.trust_tier == "untrusted"
+};
+
 // 3. Admins can discover, invoke, and run Code Mode freely.
 permit (
   principal is Fleet::Admin,
@@ -158,6 +166,7 @@ func (pe *PolicyEngine) Rebuild(packs []Pack, grants []SessionGrant, rules []Pol
 	}
 	for _, g := range grants {
 		if g.Revoked {
+			addChunk("grant-revoked:"+g.ID, compileRevokedGrantCedar(g.ID))
 			continue
 		}
 		if src := compileGrantCedar(g); src != "" {
@@ -221,6 +230,13 @@ func compilePackCedar(pk Pack) string {
 			cedarQuote(toolID))
 	}
 	return b.String()
+}
+
+func compileRevokedGrantCedar(id string) string {
+	return fmt.Sprintf(
+		`forbid (principal is Fleet::Session, action in [Fleet::Action::"discover", Fleet::Action::"invoke", Fleet::Action::"invoke_auto", Fleet::Action::"code_exec"], resource) when { principal.grant == %s };`+"\n",
+		cedarQuote(id),
+	)
 }
 
 func compileGrantCedar(g SessionGrant) string {
@@ -424,14 +440,27 @@ func (pe *PolicyEngine) CanCodeExec(p Principal) bool {
 	return ok
 }
 
-// IsRelaxation reports whether updating a rule introduces any permit or invoke_auto relaxation.
-func IsRelaxation(oldCedar, newCedar string) bool {
-	lowNew := strings.ToLower(newCedar)
-	lowOld := strings.ToLower(oldCedar)
-	if strings.TrimSpace(oldCedar) == "" {
-		return strings.Contains(lowNew, "permit")
+// IsPureForbidCedar reports whether raw compiles as a non-empty Cedar policy set containing only forbid rules.
+func IsPureForbidCedar(raw string) bool {
+	ps, err := cedar.NewPolicySetFromBytes("policy.cedar", []byte(raw))
+	if err != nil {
+		return false
 	}
-	return strings.Count(lowNew, "permit") > strings.Count(lowOld, "permit") ||
-		strings.Count(lowNew, "forbid") < strings.Count(lowOld, "forbid") ||
-		(strings.Contains(lowNew, "invoke_auto") && !strings.Contains(lowOld, "invoke_auto"))
+	count := 0
+	for _, pol := range ps.All() {
+		count++
+		if pol.Effect() != cedar.Forbid {
+			return false
+		}
+	}
+	return count > 0
+}
+
+// IsRelaxation reports whether creating or modifying a Cedar rule could widen permissions.
+// Only creating a new pure-forbid policy (or leaving an existing policy text unchanged) is non-relaxing.
+func IsRelaxation(oldCedar, newCedar string) bool {
+	if strings.TrimSpace(oldCedar) == "" {
+		return !IsPureForbidCedar(newCedar)
+	}
+	return strings.TrimSpace(oldCedar) != strings.TrimSpace(newCedar)
 }

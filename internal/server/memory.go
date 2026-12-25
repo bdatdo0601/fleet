@@ -37,7 +37,7 @@ func splitNonEmptyCSV(raw string) []string {
 	return out
 }
 
-func isManagedAssistantScope(c *registry.Device, rawScope string) bool {
+func isForbiddenManagedMemoryScope(c *registry.Device, rawScope string) bool {
 	if core.IsAdmin(c) {
 		return false
 	}
@@ -45,14 +45,28 @@ func isManagedAssistantScope(c *registry.Device, rawScope string) bool {
 	if err != nil {
 		return false
 	}
-	return norm == "assistant" || strings.HasPrefix(norm, "channel:")
+	if norm == "assistant" || strings.HasPrefix(norm, "channel:") {
+		return true
+	}
+	if dev, ok := strings.CutPrefix(norm, "device:"); ok {
+		return c == nil || !strings.EqualFold(dev, strings.TrimSpace(c.Name))
+	}
+	return false
+}
+
+func checkManagedMemoryScope(c *registry.Device, rawScope string) error {
+	if isForbiddenManagedMemoryScope(c, rawScope) {
+		return &memory.MemoryError{Msg: "only admin devices can access restricted memory scopes", Status: http.StatusForbidden}
+	}
+	return nil
+}
+
+func isManagedAssistantScope(c *registry.Device, rawScope string) bool {
+	return isForbiddenManagedMemoryScope(c, rawScope)
 }
 
 func checkManagedAssistantScope(c *registry.Device, rawScope string) error {
-	if isManagedAssistantScope(c, rawScope) {
-		return &memory.MemoryError{Msg: "only admin devices can access assistant memory scopes", Status: http.StatusForbidden}
-	}
-	return nil
+	return checkManagedMemoryScope(c, rawScope)
 }
 
 func registerMemoryRoutes(
@@ -150,6 +164,9 @@ func handleMemoryContext(fleet *core.Fleet) func(http.ResponseWriter, *http.Requ
 			return nil
 		}
 		dev := cmp.Or(q.Get("device"), c.Name)
+		if !core.IsAdmin(c) {
+			dev = c.Name
+		}
 		ctxRes, err := fleet.Memory.RenderContext(q.Get("repo"), dev)
 		if err != nil {
 			return err
@@ -180,10 +197,13 @@ func handleMemoryUpsert(fleet *core.Fleet) func(http.ResponseWriter, *http.Reque
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
-		if err := checkManagedAssistantScope(c, req.Scope); err != nil {
+		if err := checkManagedMemoryScope(c, req.Scope); err != nil {
 			return err
 		}
 		req.Device = cmp.Or(req.Device, c.Name)
+		if !core.IsAdmin(c) {
+			req.Device = c.Name
+		}
 		res, err := fleet.Memory.Upsert(req)
 		if err != nil {
 			return err
@@ -205,7 +225,7 @@ func handleMemorySync(fleet *core.Fleet) func(http.ResponseWriter, *http.Request
 			return err
 		}
 		for _, it := range req.Items {
-			if err := checkManagedAssistantScope(c, it.Scope); err != nil {
+			if err := checkManagedMemoryScope(c, it.Scope); err != nil {
 				return err
 			}
 		}
@@ -245,7 +265,7 @@ func handleMemoryDelete(fleet *core.Fleet) func(http.ResponseWriter, *http.Reque
 			scope, key, hard = body.Scope, body.Key, body.Hard
 			harness, sessionID, reason = body.Harness, body.SessionID, body.Reason
 		}
-		if err := checkManagedAssistantScope(c, scope); err != nil {
+		if err := checkManagedMemoryScope(c, scope); err != nil {
 			return err
 		}
 		if hard && !core.IsAdmin(c) {
@@ -298,7 +318,7 @@ func registerMemoryHistoryRoutes(
 		if err := readJSONBody(w, r, &req); err != nil {
 			return err
 		}
-		if err := checkManagedAssistantScope(c, req.Scope); err != nil {
+		if err := checkManagedMemoryScope(c, req.Scope); err != nil {
 			return err
 		}
 		item, err := fleet.Memory.Revert(req.Scope, req.Key, req.Revision, c.Name)
@@ -396,7 +416,7 @@ func registerMemoryReflectorRoutes(
 		},
 	)))
 
-	mux.HandleFunc("POST /v1/memory/reflect", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	mux.HandleFunc("POST /v1/memory/reflect", route(false, func(w http.ResponseWriter, r *http.Request, c *registry.Device) error {
 		if fleet.Reflector == nil {
 			return &memory.MemoryError{Msg: "memory reflector unavailable", Status: http.StatusServiceUnavailable}
 		}
@@ -406,6 +426,14 @@ func registerMemoryReflectorRoutes(
 		}
 		if r.Body != nil && r.ContentLength != 0 {
 			if err := readJSONBody(w, r, &req); err != nil {
+				return err
+			}
+		}
+		if !core.IsAdmin(c) {
+			if strings.TrimSpace(req.Scope) == "" {
+				return &memory.MemoryError{Msg: "managed devices must specify an allowed scope to reflect", Status: http.StatusForbidden}
+			}
+			if err := checkManagedMemoryScope(c, req.Scope); err != nil {
 				return err
 			}
 		}
@@ -424,7 +452,7 @@ func registerMemoryReflectorRoutes(
 		return nil
 	}))
 
-	mux.HandleFunc("POST /v1/memory/observe", route(false, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
+	mux.HandleFunc("POST /v1/memory/observe", route(true, func(w http.ResponseWriter, r *http.Request, _ *registry.Device) error {
 		var req struct {
 			Limit int `json:"limit"`
 		}

@@ -696,6 +696,11 @@ func (l *edgeAuthLoader) authenticateAndMintJWT(w http.ResponseWriter, r *http.R
 		}
 	}
 
+	if isLoopbackIPString(peerIP) && claims.ActorType != "human" {
+		// Never mint a lighthouse machine JWT for unauthenticated local processes dialing 127.0.0.1:443.
+		return edgeIdentityResult{}, true
+	}
+
 	var res edgeIdentityResult
 	if len(st.privKey) == ed25519.PrivateKeySize {
 		if tok, err := auth.SignIdentityJWT(st.privKey, claims, now); err == nil {

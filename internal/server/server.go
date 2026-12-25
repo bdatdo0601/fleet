@@ -287,11 +287,24 @@ func redactedRequestURI(u *url.URL) string {
 	return cmp.Or(u.EscapedPath(), "/") + "?" + q.Encode()
 }
 
+func isLoopbackPeerIP(peerIP string) bool {
+	addr, err := netip.ParseAddr(strings.TrimSpace(peerIP))
+	return err == nil && addr.Unmap().IsLoopback()
+}
+
 func checkAdminRouteToken(r *http.Request, fleet *core.Fleet, caller *registry.Device, peerIP string, isLocal, viaEdge bool) (int, string, bool) {
-	if fleet.AdminToken == "" || !strings.HasPrefix(r.URL.Path, "/v1/") || r.URL.Path == "/v1/auth/local" || isBootstrapMeshRoute(r) {
+	if fleet.AdminToken == "" || !strings.HasPrefix(r.URL.Path, "/v1/") || r.URL.Path == "/v1/auth/local" {
 		return 0, "", true
 	}
-	if viaEdge && (r.URL.Path == "/v1/dns/records" || r.URL.Path == "/v1/edge/events") {
+	if isBootstrapMeshRoute(r) {
+		// Under strict loopback isolation, proxied loopback callers through fleet edge must present admin/human credentials.
+		proxiedStrictLoopback := fleet.StrictLoopbackEdgeTokenEnabled() && viaEdge && r.Header.Get("X-Forwarded-Proto") != "" && isLoopbackPeerIP(peerIP)
+		if !proxiedStrictLoopback {
+			return 0, "", true
+		}
+	}
+	// Only direct internal fleet-edge requests (without X-Forwarded-Proto) bypass admin.token on edge-internal endpoints.
+	if viaEdge && r.Header.Get("X-Forwarded-Proto") == "" && (r.URL.Path == "/v1/dns/records" || r.URL.Path == "/v1/edge/events") {
 		return 0, "", true
 	}
 	if !isLocal && peerIP != paths.LighthouseIP && caller.Kind != "lighthouse" {

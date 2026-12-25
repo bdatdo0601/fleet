@@ -65,29 +65,38 @@ func verifyHumanIdentity(r *http.Request, fleet *core.Fleet, caller *registry.De
 	return claims, true
 }
 
+var sensitiveCLIAdminPOSTPaths = map[string]bool{
+	"/v1/approve":            true,
+	"/v1/revoke":             true,
+	"/v1/cert/renew":         true,
+	"/v1/set-group":          true,
+	"/v1/set-profile":        true,
+	"/v1/set-tags":           true,
+	"/v1/recover/approve":    true,
+	"/v1/auth/ssh-cert":      true,
+	"/v1/plugins/install":    true,
+	"/v1/plugins/setup":      true,
+	"/v1/plugins/update":     true,
+	"/v1/assistant/op-token": true,
+	"/v1/settings/hardening": true,
+}
+
 func isSensitiveCLIAdminMutation(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
 	p := r.URL.Path
+	if r.Method == http.MethodPost && sensitiveCLIAdminPOSTPaths[p] {
+		return true
+	}
 	switch {
-	case p == "/v1/approve" && r.Method == http.MethodPost,
-		p == "/v1/revoke" && r.Method == http.MethodPost,
-		p == "/v1/cert/renew" && r.Method == http.MethodPost,
-		p == "/v1/set-group" && r.Method == http.MethodPost,
-		p == "/v1/set-profile" && r.Method == http.MethodPost,
-		p == "/v1/set-tags" && r.Method == http.MethodPost,
-		p == "/v1/recover/approve" && r.Method == http.MethodPost,
-		p == "/v1/auth/config" && r.Method == http.MethodPut,
-		p == "/v1/auth/ssh-cert" && r.Method == http.MethodPost,
-		p == "/v1/plugins/install" && r.Method == http.MethodPost,
-		p == "/v1/plugins/setup" && r.Method == http.MethodPost,
-		p == "/v1/plugins/update" && r.Method == http.MethodPost,
+	case p == "/v1/auth/config" && r.Method == http.MethodPut,
 		strings.HasPrefix(p, "/v1/plugins/") && strings.HasSuffix(p, "/config") && r.Method == http.MethodPut,
 		strings.HasPrefix(p, "/v1/plugins/") && r.Method == http.MethodDelete,
 		strings.HasPrefix(p, "/v1/assistant/permissions") && r.Method != http.MethodGet,
-		p == "/v1/assistant/op-token" && r.Method == http.MethodPost,
-		strings.HasPrefix(p, "/v1/assistant/approvals/") && strings.HasSuffix(p, "/decide") && r.Method == http.MethodPost:
+		strings.HasPrefix(p, "/v1/assistant/approvals/") && strings.HasSuffix(p, "/decide") && r.Method == http.MethodPost,
+		strings.HasPrefix(p, "/v1/tools/approvals/") && strings.HasSuffix(p, "/decide") && r.Method == http.MethodPost,
+		strings.HasPrefix(p, "/v1/tools/admin/") && r.Method != http.MethodGet && p != "/v1/tools/admin/simulate":
 		return true
 	}
 	return false

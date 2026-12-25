@@ -64,10 +64,70 @@ func TestSeatbeltProfileIncludesToolPlaneSecretShield(t *testing.T) {
 		Ephemeral:  true,
 		BridgePort: 54321,
 	})
-	for _, want := range []string{"toolplane.db", "toolplane.sock", "localhost:54321", "(deny network-outbound"} {
+	for _, want := range []string{"toolplane.db", "toolplane.sock", "localhost:54321", "(deny network-outbound", ".aws", ".kube", ".netrc"} {
 		if !strings.Contains(prof, want) {
 			t.Fatalf("expected %q in profile:\n%s", want, prof)
 		}
+	}
+}
+
+func TestBuildBwrapArgsMasksStateRootAndSensitiveHomePaths(t *testing.T) {
+	home := t.TempDir()
+	stateRoot := filepath.Join(home, ".fleet")
+	workDir := filepath.Join(t.TempDir(), "work")
+	for _, d := range []string{stateRoot, workDir, filepath.Join(home, ".ssh"), filepath.Join(home, ".aws")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	netrc := filepath.Join(home, ".netrc")
+	if err := os.WriteFile(netrc, []byte("machine example password secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := buildBwrapArgs(LocalExecOpts{
+		WorkDir:      workDir,
+		StateRoot:    stateRoot,
+		BridgeSocket: "/tmp/bridge.sock",
+		Offline:      true,
+		Command:      []string{"python3", "main.py"},
+	}, os.Stat)
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--unshare-net",
+		"--tmpfs " + stateRoot,
+		"--tmpfs " + filepath.Join(home, ".ssh"),
+		"--tmpfs " + filepath.Join(home, ".aws"),
+		"--ro-bind /dev/null " + netrc,
+		"--bind " + workDir + " " + workDir,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %q in bwrap args:\n%s", want, joined)
+		}
+	}
+	if strings.Index(joined, "--tmpfs "+stateRoot) > strings.Index(joined, "--bind "+workDir) {
+		t.Fatalf("expected StateRoot tmpfs mask before WorkDir bind:\n%s", joined)
+	}
+}
+
+func TestBuildExecEnvUsesStrictAllowlist(t *testing.T) {
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
+	t.Setenv("GITHUB_TOKEN", "ghp-secret")
+	t.Setenv("CUSTOM_UNLISTED_TOKEN", "custom-secret")
+	t.Setenv("FLEET_ADMIN_TOKEN", "fleet-secret")
+	workDir := t.TempDir()
+	env := buildExecEnv(LocalExecOpts{
+		WorkDir:   workDir,
+		Ephemeral: true,
+		StateRoot: "/tmp/fake-fleet",
+	})
+	joined := strings.Join(env, "\n")
+	for _, leaked := range []string{"aws-secret", "ghp-secret", "custom-secret", "fleet-secret"} {
+		if strings.Contains(joined, leaked) {
+			t.Fatalf("secret leaked into sandbox env: %q", leaked)
+		}
+	}
+	if !strings.Contains(joined, "HOME="+workDir) {
+		t.Fatalf("expected ephemeral HOME=%s in env", workDir)
 	}
 }
 

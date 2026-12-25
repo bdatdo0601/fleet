@@ -86,14 +86,87 @@ func LoadGraphQLFromFile(pack Pack, filePath string) ([]ToolDef, error) {
 	return CompileGraphQLSDL(pack.Slug, pack.Endpoint, string(raw)), nil
 }
 
+var gqlIdentRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func validateRawGraphQLQuery(tool ToolDef, rawQuery string) error {
+	// Strip comments and string literals before inspecting operation keywords so mutation/subscription cannot sneak past EffectQuery.
+	var stripped strings.Builder
+	inComment := false
+	inStr := false
+	escaped := false
+	for i := 0; i < len(rawQuery); i++ {
+		ch := rawQuery[i]
+		if inComment {
+			if ch == '\n' {
+				inComment = false
+				stripped.WriteByte('\n')
+			}
+			continue
+		}
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if ch == '#' {
+			inComment = true
+			continue
+		}
+		if ch == '"' {
+			inStr = true
+			stripped.WriteByte(' ')
+			continue
+		}
+		stripped.WriteByte(ch)
+	}
+	cleaned := stripped.String()
+	if tool.Effect == EffectQuery || strings.EqualFold(tool.GQLOp, "query") {
+		if regexp.MustCompile(`(?i)\b(mutation|subscription)\b`).MatchString(cleaned) {
+			return newErr(403, "graphql_mutation_denied", "mutation/subscription operations are forbidden on read-only GraphQL query tools")
+		}
+	}
+	if tool.GQLField != "" && !regexp.MustCompile(`\b`+regexp.QuoteMeta(tool.GQLField)+`\b`).MatchString(cleaned) {
+		return newErr(403, "graphql_field_mismatch", fmt.Sprintf("GraphQL query must target field %q", tool.GQLField))
+	}
+	return nil
+}
+
 func (svc *Service) invokeGraphQLTool(ctx context.Context, pack Pack, tool ToolDef, args map[string]any) (any, error) {
 	var body string
 	if rawQuery, ok := args["query"].(string); ok && strings.TrimSpace(rawQuery) != "" {
+		if err := validateRawGraphQLQuery(tool, rawQuery); err != nil {
+			return nil, err
+		}
 		b, _ := json.Marshal(map[string]any{"query": rawQuery, "variables": args["variables"]})
 		body = string(b)
 	} else {
-		var argDefs, argRefs []string
+		var allowedProps map[string]any
+		if tool.InputSchema != nil {
+			allowedProps, _ = tool.InputSchema["properties"].(map[string]any)
+		}
+		keys := make([]string, 0, len(args))
 		for k := range args {
+			if !gqlIdentRE.MatchString(k) {
+				return nil, newErr(400, "invalid_graphql_arg", fmt.Sprintf("invalid GraphQL argument name %q", k))
+			}
+			if len(allowedProps) > 0 {
+				if _, ok := allowedProps[k]; !ok {
+					return nil, newErr(400, "unknown_graphql_arg", fmt.Sprintf("undeclared GraphQL argument %q", k))
+				}
+			}
+			keys = append(keys, k)
+		}
+		var argDefs, argRefs []string
+		for _, k := range keys {
 			argDefs = append(argDefs, fmt.Sprintf("$%s: String", k))
 			argRefs = append(argRefs, fmt.Sprintf("%s: $%s", k, k))
 		}

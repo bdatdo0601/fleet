@@ -121,6 +121,15 @@ func ResolveJailedPath(root, cleanRel, escapeMsg string) (string, error) {
 	}
 }
 
+func hasForbiddenGitSegment(slashPath string) bool {
+	for seg := range strings.SplitSeq(slashPath, "/") {
+		if strings.EqualFold(strings.TrimSpace(seg), ".git") {
+			return true
+		}
+	}
+	return false
+}
+
 // ResolveRel validates and resolves a relative vault path without escaping Root.
 func (v *Vault) ResolveRel(rel string) (string, string, error) {
 	if strings.ContainsRune(rel, 0) {
@@ -134,11 +143,15 @@ func (v *Vault) ResolveRel(rel string) (string, string, error) {
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
 		return "", "", newErr("path must stay inside vault", http.StatusBadRequest)
 	}
+	slash := filepath.ToSlash(clean)
+	if hasForbiddenGitSegment(slash) {
+		return "", "", newErr("access to .git paths is forbidden", http.StatusForbidden)
+	}
 	full, err := ResolveJailedPath(v.Root, clean, "symlink escapes vault")
 	if err != nil {
 		return "", "", err
 	}
-	return filepath.ToSlash(clean), full, nil
+	return slash, full, nil
 }
 
 // NormalizeVaultPrefix validates and normalizes a relative vault directory prefix.
@@ -157,6 +170,9 @@ func NormalizeVaultPrefix(prefix string) (string, error) {
 	clean := filepath.ToSlash(filepath.Clean(slash))
 	if clean == "." {
 		return "", nil
+	}
+	if hasForbiddenGitSegment(clean) {
+		return "", newErr("access to .git paths is forbidden", http.StatusForbidden)
 	}
 	if clean == ".." || strings.HasPrefix(clean, "../") {
 		return "", newErr("prefix must stay inside vault", http.StatusBadRequest)

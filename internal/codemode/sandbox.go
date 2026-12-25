@@ -217,26 +217,33 @@ func appendNetworkRules(b *strings.Builder, opts LocalExecOpts) {
 	}
 }
 
-var strippedEnvKeys = map[string]bool{
-	"OP_SERVICE_ACCOUNT_TOKEN": true,
-	"FLEET_ADMIN_TOKEN":        true,
-	"FLEET_EDGE_TOKEN":         true,
-	"OPENROUTER_API_KEY":       true,
-	"ANTHROPIC_API_KEY":        true,
-	"OPENAI_API_KEY":           true,
-	"DISCORD_BOT_TOKEN":        true,
+var allowedExecEnvKeys = map[string]bool{
+	"PATH":             true,
+	"LANG":             true,
+	"LC_ALL":           true,
+	"LC_CTYPE":         true,
+	"TERM":             true,
+	"TZ":               true,
+	"USER":             true,
+	"LOGNAME":          true,
+	"SSL_CERT_FILE":    true,
+	"SSL_CERT_DIR":     true,
+	"PYTHONIOENCODING": true,
+	"BUN_INSTALL":      true,
 }
 
 func buildExecEnv(opts LocalExecOpts) []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, ok := strings.Cut(kv, "=")
-		if !ok || strippedEnvKeys[k] || strings.HasPrefix(k, "FLEET_") {
+		if !ok || !allowedExecEnvKeys[k] {
 			continue
 		}
 		env = append(env, kv)
 	}
-	if opts.StateRoot != "" {
+	if opts.Ephemeral && opts.WorkDir != "" {
+		env = append(env, "HOME="+opts.WorkDir)
+	} else if opts.StateRoot != "" {
 		if homeDir := filepath.Dir(opts.StateRoot); homeDir != "" && homeDir != "." {
 			env = append(env, "HOME="+homeDir)
 		}
