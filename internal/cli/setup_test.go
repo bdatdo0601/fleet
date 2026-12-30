@@ -200,6 +200,20 @@ func TestSetupAssistantFlow(t *testing.T) {
 	if !slices.Equal(calls, []string{"assistant-doctor:"}) {
 		t.Fatalf("expected only doctor on already-provisioned run, got %v", calls)
 	}
+
+	// Third run when daemon is installed but ephemeral run dir was wiped (e.g. macOS reboot)
+	// re-provisions the run dir and restarts fleet serve.
+	calls = nil
+	if err := os.RemoveAll(runDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSetup([]string{"assistant", "--yes"}, newTestSetupIO(&out, &errBuf), deps); err != nil {
+		t.Fatal(err)
+	}
+	wantRepair := []string{"assistant-user-create:", "restart-serve", "assistant-doctor:"}
+	if !slices.Equal(calls, wantRepair) {
+		t.Fatalf("expected run-dir repair calls %v, got %v", wantRepair, calls)
+	}
 }
 
 func TestSetupPluginFlow(t *testing.T) {

@@ -24,7 +24,7 @@
   import EmptyState from "./components/ui/EmptyState.svelte";
   import { AUTH_REQUIRED_EVENT } from "./lib/api";
   import { getStringProp, readErrorMessage, readJsonObject } from "./lib/decode";
-  import { isAssistantAvailable } from "./lib/layers";
+  import { isAssistantAvailable, isAssistantInstalled } from "./lib/layers";
   import { appStore } from "./lib/stores/app.svelte";
   import { isChunkLoadError } from "./lib/stores/appUpdates";
 
@@ -57,6 +57,7 @@
   );
 
   const assistantReady = $derived(!appStore.overview || isAssistantAvailable(appStore.overview));
+  const assistantInstalled = $derived(isAssistantInstalled(appStore.overview));
 
   const ActiveAdminView = $derived(
     activeAdminRoute ? (loadedAdminViews[activeAdminRoute] ?? null) : null,
@@ -299,18 +300,33 @@
       </AlertBanner>
     {:else if appStore.route === "chat"}
       {#if appStore.overview && !assistantReady}
-        <LayerSetupCard
-          badge="Layer 2 · Assistant"
-          title="Fleet Assistant is not configured"
-          description="Layer 1 Core is active. Run the assistant setup command on your lighthouse to enable Chat, Digest, Briefing, Triage, and Actions."
-          command="fleet setup assistant"
-          steps={[
-            "Provisions the isolated fleet-assistant OS user and sockets.",
-            "Configures your vault path and LLM provider API key.",
-            "Reloads the control plane automatically once ready.",
-          ]}
-          onNavigateOverview={() => appStore.navigate("#overview")}
-        />
+        {#if assistantInstalled}
+          <LayerSetupCard
+            badge="Layer 2 · Assistant"
+            title="Fleet Assistant is stopped"
+            description="Layer 2 Assistant is installed on the lighthouse, but the assistant daemon is not running or its socket is unreachable."
+            command="sudo fleet sync"
+            steps={[
+              "Recreates ephemeral runtime directories (/var/run/fleet-assistant) after a reboot.",
+              "Restarts fleet serve and fleet assistant so sockets reconnect.",
+              "Run 'fleet assistant status' to verify the daemon is healthy.",
+            ]}
+            onNavigateOverview={() => appStore.navigate("#overview")}
+          />
+        {:else}
+          <LayerSetupCard
+            badge="Layer 2 · Assistant"
+            title="Fleet Assistant is not configured"
+            description="Layer 1 Core is active. Run the assistant setup command on your lighthouse to enable Chat, Digest, Briefing, Triage, and Actions."
+            command="fleet setup assistant"
+            steps={[
+              "Provisions the isolated fleet-assistant OS user and sockets.",
+              "Configures your vault path and LLM provider API key.",
+              "Reloads the control plane automatically once ready.",
+            ]}
+            onNavigateOverview={() => appStore.navigate("#overview")}
+          />
+        {/if}
       {:else if loadedChatView}
         {@const ChatView = loadedChatView}
         <ChatView ctx={navCtx} sub={appStore.subRoute} />

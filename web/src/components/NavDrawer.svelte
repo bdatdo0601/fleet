@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { isAssistantAvailable } from "../lib/layers";
+  import { isAssistantInstalled } from "../lib/layers";
   import { appStore } from "../lib/stores/app.svelte";
   import { focusElementAfterTick, trapFocusInContainer } from "../lib/stores/appTypes";
   import HardReloadButton from "./HardReloadButton.svelte";
@@ -17,8 +17,8 @@
   let wasOpen = false;
   let returnFocusEl: HTMLElement | null = null;
 
-  const assistantReady = $derived(!appStore.overview || isAssistantAvailable(appStore.overview));
-  const visibleItems = $derived(getVisibleNavItems(appStore.isAdmin, assistantReady));
+  const showChatNav = $derived(!appStore.overview || isAssistantInstalled(appStore.overview));
+  const visibleItems = $derived(getVisibleNavItems(appStore.isAdmin, showChatNav));
 
   $effect(() => {
     const isOpen = appStore.drawerOpen;

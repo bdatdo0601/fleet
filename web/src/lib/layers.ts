@@ -34,3 +34,17 @@ export function isAssistantAvailable(ov: OverviewData | null | undefined) {
 
   return Boolean(ov.assistant?.enabled);
 }
+
+export function isAssistantInstalled(ov: OverviewData | null | undefined) {
+  if (!ov) {
+    return false;
+  }
+
+  if (ov.layers?.assistant) {
+    return (
+      ov.layers.assistant.installed || ov.layers.assistant.running || ov.layers.assistant.enabled
+    );
+  }
+
+  return Boolean(ov.assistant?.enabled);
+}
