@@ -644,4 +644,60 @@ describe('App shell routing and admin console integration', () => {
     window.dispatchEvent(new HashChangeEvent('hashchange'));
     await screen.findByText('Event Triage requires Layer 2');
   });
+
+  it('keeps chat nav visible and renders stopped state when Layer 2 is installed but unreachable', async () => {
+    window.location.hash = '';
+
+    const stoppedAssistantOverview = {
+      ...buildOverviewPayload(true),
+      assistant: { enabled: false, configured: false },
+      layers: {
+        core: {
+          ready: true,
+          tls: true,
+          auth: true,
+          auth_plugin_installed: true,
+          observability: true,
+          toolplane: true,
+          events: true,
+          memory: true,
+        },
+        assistant: {
+          installed: true,
+          running: false,
+          enabled: false,
+          configured: false,
+        },
+        plugins: {
+          installed: 0,
+          names: [],
+        },
+      },
+    };
+
+    let chatChannelsHit = 0;
+
+    testServer.use(
+      http.get('/v1/overview', () => HttpResponse.json(stoppedAssistantOverview)),
+      http.get('/v1/assistant/channels', () => {
+        chatChannelsHit += 1;
+
+        return HttpResponse.json({ channels: [] });
+      })
+    );
+
+    render(App);
+
+    await screen.findByRole('heading', { name: /Fleet Overview/i }, { timeout: 5000 });
+    await screen.findByText('Stopped');
+    expect(screen.getByText('sudo fleet sync')).toBeTruthy();
+
+    const mainNav = screen.getByRole('navigation', { name: 'Primary' });
+    expect(within(mainNav).getByRole('link', { name: /^Chat$/i })).toBeTruthy();
+
+    window.location.hash = '#chat';
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    await screen.findByText('Fleet Assistant is stopped');
+    expect(chatChannelsHit).toBe(0);
+  });
 });

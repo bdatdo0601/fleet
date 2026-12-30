@@ -45,6 +45,11 @@ func cmdEdge(args []string, cio *IO) error {
 	if resolvedState == "" {
 		resolvedState = paths.StateDir()
 	}
+	if system.IsRoot() {
+		if node, err := client.LoadNode(); err == nil {
+			ensureLighthouseRuntimeDirs(cio, time.Now().Format("2006-01-02T15:04:05"), node)
+		}
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

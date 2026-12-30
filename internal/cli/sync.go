@@ -552,6 +552,9 @@ func cmdSync(args []string, cio *IO) error {
 	stamp := time.Now().Format("2006-01-02T15:04:05")
 	isLighthouse := strings.HasPrefix(node.API, "http://127.0.0.1")
 	node = backfillSyncNode(node, isLighthouse)
+	if isLighthouse {
+		ensureLighthouseRuntimeDirs(cio, stamp, node)
+	}
 	statePath := paths.SyncStatePath()
 	reqDirs := hubSyncNowReqDirs(node.Owner, node.StateDir, isLighthouse)
 

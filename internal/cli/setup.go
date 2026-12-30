@@ -606,7 +606,7 @@ func runSetupAssistant(args []string, cio *IO, deps setupDeps) error {
 
 	effectiveRunDir := cmp.Or(strings.TrimSpace(*runDir), deps.runDir())
 	provisioned := false
-	if *reprovision || !deps.assistantInstalled() {
+	if *reprovision || !deps.assistantInstalled() || !dirExists(effectiveRunDir) {
 		userArgs := buildAssistantUserCreateArgs(*userName, *groupName, *runDir, *vaultPath, *vaultMode, *skipVenv, *skipDaemons, untrustedNetSet, *untrustedNet)
 		if err := deps.runAssistantUserCreate(userArgs, cio); err != nil {
 			return err

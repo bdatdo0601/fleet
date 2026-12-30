@@ -47,6 +47,10 @@
     return flags.length > 0 ? `fleet setup core ${flags.join(" ")}` : "";
   });
 
+  const assistantRecoveryCmd = $derived(
+    layers.assistant.installed ? "sudo fleet sync" : "fleet setup assistant",
+  );
+
   const pluginNamesText = $derived(
     layers.plugins.names.length > 0 ? layers.plugins.names.join(", ") : "None installed yet",
   );
@@ -82,14 +86,16 @@
       <p class="m-0 text-[12px] text-text-soft">
         {#if layers.assistant.running || layers.assistant.enabled}
           Chat, digest, briefing, triage, and actions are active.
+        {:else if layers.assistant.installed}
+          Assistant daemon is installed but stopped or unreachable.
         {:else}
           Optional isolated assistant daemon for chat, digest, triage, and briefing.
         {/if}
       </p>
       {#if !(layers.assistant.running || layers.assistant.enabled)}
         <div class="flex items-center justify-between gap-2 rounded-[8px] border border-border-subtle bg-surface-alt px-2.5 py-1.5">
-          <code class="min-w-0 flex-1 overflow-x-auto font-mono text-[11.5px] text-text-soft">fleet setup assistant</code>
-          <button type="button" class="btn btn-sm shrink-0" onclick={() => void appStore.copyText("fleet setup assistant")}>
+          <code class="min-w-0 flex-1 overflow-x-auto font-mono text-[11.5px] text-text-soft">{assistantRecoveryCmd}</code>
+          <button type="button" class="btn btn-sm shrink-0" onclick={() => void appStore.copyText(assistantRecoveryCmd)}>
             Copy
           </button>
         </div>
