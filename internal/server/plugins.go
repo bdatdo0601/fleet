@@ -94,9 +94,36 @@ func shouldManagePluginUserAgent(stateDir string, inst plugins.InstalledPlugin) 
 	return inst.Manifest.Service != nil && len(inst.Manifest.Service.Command) > 0
 }
 
+func shouldUseCorePluginDaemon(name string) bool {
+	if !plugins.IsCoreBootPlugin(name) {
+		return false
+	}
+	return system.DaemonInstalled(paths.PluginLabelFor(name)) || system.DaemonInstalled(paths.SyncLabel)
+}
+
+func requestCorePluginDaemonAction(stateDir, name, action string) error {
+	req, err := core.RequestPluginDaemonSync(stateDir, name, action, "server_"+action)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	st, err := core.WaitForPluginDaemonStatus(ctx, stateDir, req.ID, 20*time.Second)
+	if err != nil {
+		return err
+	}
+	if st != nil && !st.OK {
+		return fmt.Errorf("core plugin daemon %s failed for %s: %s", action, name, cmp.Or(st.Error, "unknown error"))
+	}
+	return nil
+}
+
 func defaultServerInstallPluginAgent(stateDir string, inst plugins.InstalledPlugin) error {
 	if !shouldManagePluginUserAgent(stateDir, inst) {
 		return nil
+	}
+	if shouldUseCorePluginDaemon(inst.Manifest.Name) {
+		return requestCorePluginDaemonAction(stateDir, inst.Manifest.Name, core.PluginDaemonActionReconcile)
 	}
 	binPath := paths.InstalledBinaryPath()
 	if _, err := os.Stat(binPath); err != nil {
@@ -117,6 +144,9 @@ func defaultServerRestartPluginAgent(stateDir string, inst plugins.InstalledPlug
 	if !shouldManagePluginUserAgent(stateDir, inst) {
 		return nil
 	}
+	if shouldUseCorePluginDaemon(inst.Manifest.Name) {
+		return requestCorePluginDaemonAction(stateDir, inst.Manifest.Name, core.PluginDaemonActionRestart)
+	}
 	label := paths.PluginLabelFor(inst.Manifest.Name)
 	if system.UserAgentLoaded(label) {
 		return system.StartUserAgent(label)
@@ -130,6 +160,9 @@ func defaultServerUninstallPluginAgent(stateDir, name string) error {
 	}
 	if filepath.Clean(stateDir) != filepath.Clean(paths.StateDir()) {
 		return nil
+	}
+	if shouldUseCorePluginDaemon(name) {
+		return requestCorePluginDaemonAction(stateDir, name, core.PluginDaemonActionUninstall)
 	}
 	return system.UninstallUserAgent(paths.PluginLabelFor(name))
 }

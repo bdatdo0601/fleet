@@ -41,6 +41,7 @@ func syncWatchPaths(owner, stateDir string) []string {
 	}
 	if strings.TrimSpace(stateDir) != "" {
 		add(filepath.Join(stateDir, core.NebulaRestartReqFile))
+		add(filepath.Join(stateDir, core.PluginDaemonReqFile))
 		add(filepath.Join(stateDir, core.SyncNowReqFile))
 	}
 	if strings.TrimSpace(owner) != "" {

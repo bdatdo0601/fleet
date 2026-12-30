@@ -84,12 +84,7 @@ func ensureAssistantSocketDir(socketPath string, perm os.FileMode, label string,
 }
 
 func isCoreBuiltinPlugin(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case plugins.PocketIDPluginName, plugins.ObservabilityPluginName:
-		return true
-	default:
-		return false
-	}
+	return plugins.IsCoreBootPlugin(name)
 }
 
 func boolFromSummary(m map[string]any, key string) bool {
