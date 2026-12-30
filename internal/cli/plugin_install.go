@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bdatdo0601/fleet/internal/client"
+	"github.com/bdatdo0601/fleet/internal/core"
 	"github.com/bdatdo0601/fleet/internal/paths"
 	"github.com/bdatdo0601/fleet/internal/plugins"
 	"github.com/bdatdo0601/fleet/internal/slackerplugin"
@@ -31,7 +32,51 @@ func shouldManagePluginUserAgent(stateDir string, inst plugins.InstalledPlugin) 
 	return inst.Manifest.Service != nil && len(inst.Manifest.Service.Command) > 0
 }
 
+func shouldUseCorePluginDaemonCLI(name string) bool {
+	if !plugins.IsCoreBootPlugin(name) {
+		return false
+	}
+	return system.IsRoot() || system.DaemonInstalled(paths.PluginLabelFor(name)) || system.DaemonInstalled(paths.SyncLabel)
+}
+
+func requestCorePluginDaemonCLI(stateDir, name, action string) error {
+	req, err := core.RequestPluginDaemonSync(stateDir, name, action, "cli_"+action)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	st, err := core.WaitForPluginDaemonStatus(ctx, stateDir, req.ID, 20*time.Second)
+	if err != nil {
+		return err
+	}
+	if st != nil && !st.OK {
+		return fmt.Errorf("core plugin daemon %s failed for %s: %s", action, name, cmp.Or(st.Error, "unknown error"))
+	}
+	return nil
+}
+
 func installOrRestartPluginAgent(stateDir string, inst plugins.InstalledPlugin) error {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		return nil
+	}
+	if inst.Manifest.Service == nil || len(inst.Manifest.Service.Command) == 0 {
+		return nil
+	}
+	if shouldUseCorePluginDaemonCLI(inst.Manifest.Name) {
+		if system.IsRoot() {
+			owner := ""
+			if node, nErr := client.LoadNode(); nErr == nil {
+				owner = node.Owner
+			}
+			label := paths.PluginLabelFor(inst.Manifest.Name)
+			_, _ = system.UninstallUserAgentForOwner(owner, label)
+			return system.InstallPluginDaemon(paths.InstalledBinaryPath(), owner, stateDir, inst.Manifest.Name, inst.Dir)
+		}
+		if filepath.Clean(stateDir) == filepath.Clean(paths.StateDir()) {
+			return requestCorePluginDaemonCLI(stateDir, inst.Manifest.Name, core.PluginDaemonActionReconcile)
+		}
+	}
 	if !shouldManagePluginUserAgent(stateDir, inst) {
 		return nil
 	}
@@ -51,6 +96,18 @@ func installOrRestartPluginAgent(stateDir string, inst plugins.InstalledPlugin) 
 }
 
 func restartPluginAgent(stateDir string, inst plugins.InstalledPlugin) error {
+	if shouldUseCorePluginDaemonCLI(inst.Manifest.Name) {
+		if system.IsRoot() {
+			label := paths.PluginLabelFor(inst.Manifest.Name)
+			if system.LaunchdLoaded(label) {
+				return system.StartDaemon(label)
+			}
+			return installOrRestartPluginAgent(stateDir, inst)
+		}
+		if filepath.Clean(stateDir) == filepath.Clean(paths.StateDir()) {
+			return requestCorePluginDaemonCLI(stateDir, inst.Manifest.Name, core.PluginDaemonActionRestart)
+		}
+	}
 	if !shouldManagePluginUserAgent(stateDir, inst) {
 		return nil
 	}

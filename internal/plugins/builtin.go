@@ -57,6 +57,23 @@ var builtinRegistry = map[string]bool{
 	ObservabilityPluginName: true,
 }
 
+// CoreBootPlugins lists Layer 1 built-in plugins that run as boot-level system daemons
+// so Passkey SSO and observability survive headless reboots without a GUI desktop login.
+var CoreBootPlugins = []string{
+	PocketIDPluginName,
+	ObservabilityPluginName,
+}
+
+// IsCoreBootPlugin reports whether name is a Layer 1 core built-in plugin managed as a boot-level daemon.
+func IsCoreBootPlugin(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case PocketIDPluginName, ObservabilityPluginName:
+		return true
+	default:
+		return false
+	}
+}
+
 // ParseBuiltinRef parses `builtin:<name>[@tag]` or bare built-in plugin names (e.g. `pocket-id`, `pocket-id@v2.19.3`).
 func ParseBuiltinRef(raw string) (name, tag string, ok bool) {
 	trimmed := strings.TrimSpace(raw)

@@ -554,6 +554,7 @@ func cmdSync(args []string, cio *IO) error {
 	node = backfillSyncNode(node, isLighthouse)
 	if isLighthouse {
 		ensureLighthouseRuntimeDirs(cio, stamp, node)
+		reconcileCorePluginDaemons(cio, stamp, node)
 	}
 	statePath := paths.SyncStatePath()
 	reqDirs := hubSyncNowReqDirs(node.Owner, node.StateDir, isLighthouse)
@@ -689,7 +690,8 @@ func ensureLighthousePublishedRelease(cio *IO, stamp string, node client.NodeCon
 // restartStaleLighthouseDaemons restarts lighthouse daemons that still run a replaced fleet binary.
 func restartStaleLighthouseDaemons(cio *IO, stamp string) {
 	restarted, err := system.RestartStaleDaemons(paths.InstalledBinaryPath(),
-		paths.ServeLabel, paths.AssistantLabel, paths.EdgeLabel, paths.DDNSLabel, paths.ProxyLabel)
+		paths.ServeLabel, paths.AssistantLabel, paths.EdgeLabel, paths.DDNSLabel, paths.ProxyLabel,
+		paths.PluginLabelFor(plugins.ObservabilityPluginName))
 	if len(restarted) > 0 {
 		cio.printf("%s restarted %s (binary updated)\n", stamp, strings.Join(restarted, ", "))
 	}
@@ -734,7 +736,11 @@ func cmdStatus(args []string, cio *IO) error {
 		cio.printf("%-44s %s\n", label+":", st)
 	}
 	if isLighthouse {
-		printInstalledDaemons(cio, []string{paths.SlackerLabel, paths.EdgeLabel, paths.ProxyLabel, paths.AssistantLabel})
+		lhDaemons := []string{paths.SlackerLabel, paths.EdgeLabel, paths.ProxyLabel, paths.AssistantLabel}
+		for _, corePlug := range plugins.CoreBootPlugins {
+			lhDaemons = append(lhDaemons, paths.PluginLabelFor(corePlug))
+		}
+		printInstalledDaemons(cio, lhDaemons)
 	}
 	printInstalledDaemons(cio, []string{paths.VNCLabel})
 	for _, label := range []string{paths.NodeLabel, paths.SlackerWorkerLabel, paths.LegacySandboxAgentLabel} {

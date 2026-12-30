@@ -35,6 +35,9 @@ func restartStaleFleetPlugins(cio *IO, stamp, owner, stateDir string) {
 			continue
 		}
 		label := paths.PluginLabelFor(inst.Manifest.Name)
+		if plugins.IsCoreBootPlugin(inst.Manifest.Name) && system.DaemonInstalled(label) {
+			continue
+		}
 		if restarted, rErr := system.RestartStaleUserAgent(owner, label, binPath); rErr != nil {
 			cio.printf("%s plugin %s restart warning: %v\n", stamp, inst.Manifest.Name, rErr)
 		} else if restarted {

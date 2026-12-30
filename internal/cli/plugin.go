@@ -467,8 +467,16 @@ func cmdPluginRemove(args []string, cio *IO) error {
 		return nil
 	}
 	sd := resolvePluginStateDir(*stateDir)
-	if (runtime.GOOS == "darwin" || runtime.GOOS == "linux") && !system.IsRoot() && filepath.Clean(sd) == filepath.Clean(paths.StateDir()) {
-		_ = system.UninstallUserAgent(paths.PluginLabelFor(name))
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		if shouldUseCorePluginDaemonCLI(name) {
+			if system.IsRoot() {
+				_ = system.UninstallDaemon(paths.PluginLabelFor(name))
+			} else if filepath.Clean(sd) == filepath.Clean(paths.StateDir()) {
+				_ = requestCorePluginDaemonCLI(sd, name, core.PluginDaemonActionUninstall)
+			}
+		} else if !system.IsRoot() && filepath.Clean(sd) == filepath.Clean(paths.StateDir()) {
+			_ = system.UninstallUserAgent(paths.PluginLabelFor(name))
+		}
 	}
 	if err := plugins.Remove(sd, name); err != nil {
 		return err

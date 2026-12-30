@@ -483,6 +483,28 @@ func InstallProxyDaemon(binPath, username, stateDir, workDir string) error {
 	})
 }
 
+// InstallPluginDaemon installs/updates a boot-level LaunchDaemon (or systemd service on Linux)
+// running `fleet plugin run` under the lighthouse owner user so core plugins start without GUI login.
+func InstallPluginDaemon(binPath, username, stateDir, pluginName, workDir string) error {
+	if binPath == "" {
+		binPath = paths.InstalledBinaryPath()
+	}
+	if stateDir == "" {
+		stateDir = paths.StateDirForOwner(username)
+	}
+	if workDir == "" {
+		workDir = filepath.Join(paths.PluginsDir(stateDir), pluginName)
+	}
+	return InstallDaemon(DaemonOpts{
+		Label:     paths.PluginLabelFor(pluginName),
+		Args:      []string{binPath, "plugin", "run", "--state-dir", stateDir, pluginName},
+		User:      username,
+		KeepAlive: true,
+		LogPath:   paths.PluginLogPath(stateDir, pluginName),
+		WorkDir:   workDir,
+	})
+}
+
 // StartDaemon kickstarts or bootstraps a system daemon.
 func StartDaemon(label string) error {
 	if runtime.GOOS == "linux" {
@@ -681,6 +703,12 @@ func UninstallUserAgentForOwner(owner, label string) (bool, error) {
 		if _, pErr := runCmdTimeout(nil, "launchctl", "print", target); pErr == nil {
 			loaded = true
 			_, _ = runCmdTimeout(nil, "launchctl", "bootout", target)
+			for range launchdUnloadWaitAttempts {
+				if _, checkErr := runCmdTimeout(nil, "launchctl", "print", target); checkErr != nil {
+					break
+				}
+				time.Sleep(launchdUnloadPollInterval)
+			}
 		}
 	}
 	if statErr != nil && !loaded {
