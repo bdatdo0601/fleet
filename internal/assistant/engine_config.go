@@ -153,6 +153,9 @@ func mergePreservedConfig(cur, next Config, clearAPIKey bool) Config {
 	} else {
 		next.MCPServers = preserveMaskedMCPEnv(cur.MCPServers, next.MCPServers)
 	}
+	if next.BackgroundMaxToolRounds == 0 {
+		next.BackgroundMaxToolRounds = cur.BackgroundMaxToolRounds
+	}
 	mergeOptionalSubconfigs(cur, &next)
 	return NormalizeConfig(next)
 }
