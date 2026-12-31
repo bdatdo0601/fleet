@@ -31,6 +31,10 @@ const (
 	DefaultReflectorModel   = "deepseek/deepseek-v4.1-flash-1214"
 	DefaultObserverIdleMins = 30
 
+	DefaultBackgroundMaxToolRounds = 40
+	MinBackgroundMaxToolRounds     = 4
+	MaxBackgroundMaxToolRounds     = 200
+
 	RoutingModeOff     = "off"
 	RoutingModeHybrid  = "hybrid"
 	RoutingModeGate    = "gate"
@@ -328,36 +332,38 @@ type CompactionConfig struct {
 
 // Config holds persistent configuration for the lighthouse assistant.
 type Config struct {
-	Enabled                bool                `json:"enabled"`
-	BaseURL                string              `json:"base_url"`
-	APIKey                 string              `json:"api_key,omitempty"`
-	APIKeyOPRef            string              `json:"api_key_op_ref,omitempty"`
-	ZDR                    bool                `json:"zdr"`
-	AutoApprove            bool                `json:"auto_approve"`
-	DataCollection         string              `json:"data_collection,omitempty"`
-	VaultPath              string              `json:"vault_path,omitempty"`
-	AutoWriteDirs          []string            `json:"auto_write_dirs,omitempty"`
-	GitAutoCommit          bool                `json:"git_auto_commit"`
-	ObserverIdleMinutes    int                 `json:"observer_idle_minutes"`
-	WidgetActionTTLMinutes *int                `json:"widget_action_ttl_minutes,omitempty"`
-	Compaction             CompactionConfig    `json:"compaction,omitzero"`
-	Models                 ModelConfig         `json:"models"`
-	LocalLLM               LocalLLMConfig      `json:"local_llm"`
-	Embeddings             memory.EmbedConfig  `json:"embeddings"`
-	Transcribe             TranscribeConfig    `json:"transcribe"`
-	TTS                    TTSConfig           `json:"tts,omitzero"`
-	Routing                RoutingConfig       `json:"routing"`
-	Topics                 TopicsConfig        `json:"topics"`
-	Events                 EventsConfig        `json:"events"`
-	MCPServers             []MCPServerConfig   `json:"mcp_servers,omitempty"`
-	Credentials            []CredentialPolicy  `json:"credentials,omitempty"`
-	Notifications          NotificationsConfig `json:"notifications"`
-	Discord                DiscordConfig       `json:"discord"`
-	Sandbox                SandboxConfig       `json:"sandbox"`
-	HostAccess             HostAccessConfig    `json:"host_access"`
-	Location               LocationConfig      `json:"location"`
-	HITL                   HITLPolicyConfig    `json:"hitl,omitzero"`
-	UpdatedAt              string              `json:"updated_at,omitempty"`
+	Enabled                bool     `json:"enabled"`
+	BaseURL                string   `json:"base_url"`
+	APIKey                 string   `json:"api_key,omitempty"`
+	APIKeyOPRef            string   `json:"api_key_op_ref,omitempty"`
+	ZDR                    bool     `json:"zdr"`
+	AutoApprove            bool     `json:"auto_approve"`
+	DataCollection         string   `json:"data_collection,omitempty"`
+	VaultPath              string   `json:"vault_path,omitempty"`
+	AutoWriteDirs          []string `json:"auto_write_dirs,omitempty"`
+	GitAutoCommit          bool     `json:"git_auto_commit"`
+	ObserverIdleMinutes    int      `json:"observer_idle_minutes"`
+	WidgetActionTTLMinutes *int     `json:"widget_action_ttl_minutes,omitempty"`
+	// BackgroundMaxToolRounds caps tool rounds for timer and other background turns without a dedicated limit (0 = default).
+	BackgroundMaxToolRounds int                 `json:"background_max_tool_rounds,omitempty"`
+	Compaction              CompactionConfig    `json:"compaction,omitzero"`
+	Models                  ModelConfig         `json:"models"`
+	LocalLLM                LocalLLMConfig      `json:"local_llm"`
+	Embeddings              memory.EmbedConfig  `json:"embeddings"`
+	Transcribe              TranscribeConfig    `json:"transcribe"`
+	TTS                     TTSConfig           `json:"tts,omitzero"`
+	Routing                 RoutingConfig       `json:"routing"`
+	Topics                  TopicsConfig        `json:"topics"`
+	Events                  EventsConfig        `json:"events"`
+	MCPServers              []MCPServerConfig   `json:"mcp_servers,omitempty"`
+	Credentials             []CredentialPolicy  `json:"credentials,omitempty"`
+	Notifications           NotificationsConfig `json:"notifications"`
+	Discord                 DiscordConfig       `json:"discord"`
+	Sandbox                 SandboxConfig       `json:"sandbox"`
+	HostAccess              HostAccessConfig    `json:"host_access"`
+	Location                LocationConfig      `json:"location"`
+	HITL                    HITLPolicyConfig    `json:"hitl,omitzero"`
+	UpdatedAt               string              `json:"updated_at,omitempty"`
 }
 
 // CredentialView is the secret-free view of a CredentialPolicy returned to API callers.
@@ -372,38 +378,39 @@ type CredentialView struct {
 
 // ConfigView exposes non-secret assistant configuration to CLI and web clients.
 type ConfigView struct {
-	Enabled                bool                `json:"enabled"`
-	Configured             bool                `json:"configured"`
-	BaseURL                string              `json:"base_url"`
-	APIKeyHint             string              `json:"api_key_hint"`
-	APIKeyOPRef            string              `json:"api_key_op_ref,omitempty"`
-	ZDR                    bool                `json:"zdr"`
-	AutoApprove            bool                `json:"auto_approve"`
-	DataCollection         string              `json:"data_collection"`
-	VaultPath              string              `json:"vault_path"`
-	EffectiveVaultPath     string              `json:"effective_vault_path"`
-	AutoWriteDirs          []string            `json:"auto_write_dirs"`
-	GitAutoCommit          bool                `json:"git_auto_commit"`
-	ObserverIdleMinutes    int                 `json:"observer_idle_minutes"`
-	WidgetActionTTLMinutes int                 `json:"widget_action_ttl_minutes"`
-	Compaction             CompactionConfig    `json:"compaction"`
-	Models                 ModelConfig         `json:"models"`
-	LocalLLM               LocalLLMConfig      `json:"local_llm"`
-	Embeddings             memory.EmbedConfig  `json:"embeddings"`
-	Transcribe             TranscribeConfig    `json:"transcribe"`
-	TTS                    TTSConfigView       `json:"tts"`
-	Routing                RoutingConfig       `json:"routing"`
-	Topics                 TopicsConfig        `json:"topics"`
-	Events                 EventsConfig        `json:"events"`
-	MCPServers             []MCPServerConfig   `json:"mcp_servers"`
-	Credentials            []CredentialView    `json:"credentials"`
-	Notifications          NotificationsConfig `json:"notifications"`
-	Discord                DiscordConfig       `json:"discord"`
-	Sandbox                SandboxConfig       `json:"sandbox"`
-	HostAccess             HostAccessConfig    `json:"host_access"`
-	Location               LocationConfig      `json:"location"`
-	HITL                   HITLPolicyConfig    `json:"hitl"`
-	UpdatedAt              string              `json:"updated_at,omitempty"`
+	Enabled                 bool                `json:"enabled"`
+	Configured              bool                `json:"configured"`
+	BaseURL                 string              `json:"base_url"`
+	APIKeyHint              string              `json:"api_key_hint"`
+	APIKeyOPRef             string              `json:"api_key_op_ref,omitempty"`
+	ZDR                     bool                `json:"zdr"`
+	AutoApprove             bool                `json:"auto_approve"`
+	DataCollection          string              `json:"data_collection"`
+	VaultPath               string              `json:"vault_path"`
+	EffectiveVaultPath      string              `json:"effective_vault_path"`
+	AutoWriteDirs           []string            `json:"auto_write_dirs"`
+	GitAutoCommit           bool                `json:"git_auto_commit"`
+	ObserverIdleMinutes     int                 `json:"observer_idle_minutes"`
+	WidgetActionTTLMinutes  int                 `json:"widget_action_ttl_minutes"`
+	BackgroundMaxToolRounds int                 `json:"background_max_tool_rounds"`
+	Compaction              CompactionConfig    `json:"compaction"`
+	Models                  ModelConfig         `json:"models"`
+	LocalLLM                LocalLLMConfig      `json:"local_llm"`
+	Embeddings              memory.EmbedConfig  `json:"embeddings"`
+	Transcribe              TranscribeConfig    `json:"transcribe"`
+	TTS                     TTSConfigView       `json:"tts"`
+	Routing                 RoutingConfig       `json:"routing"`
+	Topics                  TopicsConfig        `json:"topics"`
+	Events                  EventsConfig        `json:"events"`
+	MCPServers              []MCPServerConfig   `json:"mcp_servers"`
+	Credentials             []CredentialView    `json:"credentials"`
+	Notifications           NotificationsConfig `json:"notifications"`
+	Discord                 DiscordConfig       `json:"discord"`
+	Sandbox                 SandboxConfig       `json:"sandbox"`
+	HostAccess              HostAccessConfig    `json:"host_access"`
+	Location                LocationConfig      `json:"location"`
+	HITL                    HITLPolicyConfig    `json:"hitl"`
+	UpdatedAt               string              `json:"updated_at,omitempty"`
 }
 
 // builtInModel names the models shipped with Fleet. Configured aliases can also use custom model IDs.
@@ -491,13 +498,14 @@ func ValidateExposure(raw, label string) error {
 // DefaultConfig returns a baseline assistant configuration with safe defaults.
 func DefaultConfig() Config {
 	return Config{
-		BaseURL:             DefaultOpenRouterURL,
-		ZDR:                 true,
-		DataCollection:      "deny",
-		AutoWriteDirs:       []string{"_agent", "_skills", "Daily", "Inbox", "wiki"},
-		GitAutoCommit:       true,
-		ObserverIdleMinutes: DefaultObserverIdleMins,
-		Compaction:          normalizeCompactionConfig(CompactionConfig{}),
+		BaseURL:                 DefaultOpenRouterURL,
+		ZDR:                     true,
+		DataCollection:          "deny",
+		AutoWriteDirs:           []string{"_agent", "_skills", "Daily", "Inbox", "wiki"},
+		GitAutoCommit:           true,
+		ObserverIdleMinutes:     DefaultObserverIdleMins,
+		BackgroundMaxToolRounds: DefaultBackgroundMaxToolRounds,
+		Compaction:              normalizeCompactionConfig(CompactionConfig{}),
 		Models: ModelConfig{
 			DefaultChat: DefaultChatModel,
 			Fast:        DefaultFastModel,
@@ -612,37 +620,38 @@ func (c Config) View(effectiveVault string) ConfigView {
 	embView := normalizeAssistantEmbedConfig(c.Embeddings)
 	embView.APIKey = maskSecret(embView.APIKey)
 	return ConfigView{
-		Enabled:                c.Enabled,
-		Configured:             strings.TrimSpace(c.APIKey) != "" || strings.TrimSpace(c.APIKeyOPRef) != "" || c.LocalLLM.Enabled,
-		BaseURL:                c.BaseURL,
-		APIKeyHint:             maskSecret(c.APIKey),
-		APIKeyOPRef:            c.APIKeyOPRef,
-		ZDR:                    c.ZDR,
-		AutoApprove:            c.AutoApprove,
-		DataCollection:         c.DataCollection,
-		VaultPath:              c.VaultPath,
-		EffectiveVaultPath:     effectiveVault,
-		AutoWriteDirs:          append([]string(nil), c.AutoWriteDirs...),
-		GitAutoCommit:          c.GitAutoCommit,
-		ObserverIdleMinutes:    c.ObserverIdleMinutes,
-		WidgetActionTTLMinutes: effectiveWidgetActionTTLMinutes(c),
-		Models:                 c.Models,
-		LocalLLM:               normalizeLocalLLMConfig(c.LocalLLM),
-		Embeddings:             embView,
-		Transcribe:             normalizeTranscribeConfig(c.Transcribe),
-		TTS:                    c.TTS.view(),
-		Routing:                normalizeRoutingConfig(c.Routing),
-		Topics:                 copyTopicsConfig(c.Topics),
-		Events:                 copyEventsConfig(c.Events),
-		MCPServers:             redactMCPServers(c.MCPServers),
-		Credentials:            creds,
-		Notifications:          normalizeNotificationsConfig(c.Notifications),
-		Discord:                normalizeDiscordConfig(c.Discord),
-		Sandbox:                copySandboxConfig(c.Sandbox),
-		HostAccess:             copyHostAccessConfig(c.HostAccess),
-		Location:               copyLocationConfig(c.Location),
-		HITL:                   copyHITLPolicyConfig(c.HITL),
-		UpdatedAt:              c.UpdatedAt,
+		Enabled:                 c.Enabled,
+		Configured:              strings.TrimSpace(c.APIKey) != "" || strings.TrimSpace(c.APIKeyOPRef) != "" || c.LocalLLM.Enabled,
+		BaseURL:                 c.BaseURL,
+		APIKeyHint:              maskSecret(c.APIKey),
+		APIKeyOPRef:             c.APIKeyOPRef,
+		ZDR:                     c.ZDR,
+		AutoApprove:             c.AutoApprove,
+		DataCollection:          c.DataCollection,
+		VaultPath:               c.VaultPath,
+		EffectiveVaultPath:      effectiveVault,
+		AutoWriteDirs:           append([]string(nil), c.AutoWriteDirs...),
+		GitAutoCommit:           c.GitAutoCommit,
+		ObserverIdleMinutes:     c.ObserverIdleMinutes,
+		WidgetActionTTLMinutes:  effectiveWidgetActionTTLMinutes(c),
+		BackgroundMaxToolRounds: normalizeBackgroundMaxToolRounds(c.BackgroundMaxToolRounds),
+		Models:                  c.Models,
+		LocalLLM:                normalizeLocalLLMConfig(c.LocalLLM),
+		Embeddings:              embView,
+		Transcribe:              normalizeTranscribeConfig(c.Transcribe),
+		TTS:                     c.TTS.view(),
+		Routing:                 normalizeRoutingConfig(c.Routing),
+		Topics:                  copyTopicsConfig(c.Topics),
+		Events:                  copyEventsConfig(c.Events),
+		MCPServers:              redactMCPServers(c.MCPServers),
+		Credentials:             creds,
+		Notifications:           normalizeNotificationsConfig(c.Notifications),
+		Discord:                 normalizeDiscordConfig(c.Discord),
+		Sandbox:                 copySandboxConfig(c.Sandbox),
+		HostAccess:              copyHostAccessConfig(c.HostAccess),
+		Location:                copyLocationConfig(c.Location),
+		HITL:                    copyHITLPolicyConfig(c.HITL),
+		UpdatedAt:               c.UpdatedAt,
 	}
 }
 

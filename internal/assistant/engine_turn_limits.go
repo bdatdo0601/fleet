@@ -169,7 +169,10 @@ func (e *Engine) effectiveMaxToolRoundsForTurn(source, proactiveDecision string)
 	case proactiveDecision == "quiet_prep":
 		return defaultQuietPrepMaxToolRounds
 	default:
-		return defaultBackgroundMaxToolRounds
+		if e == nil {
+			return DefaultBackgroundMaxToolRounds
+		}
+		return normalizeBackgroundMaxToolRounds(e.Config().BackgroundMaxToolRounds)
 	}
 }
 

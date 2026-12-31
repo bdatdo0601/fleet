@@ -16,15 +16,14 @@ import (
 )
 
 const (
-	maxToolRounds                  = 1000
-	defaultBackgroundMaxToolRounds = 12
-	defaultQuietPrepMaxToolRounds  = 4
-	defaultDelegatedMaxToolRounds  = 20
-	maxConcurrentWorkers           = 8
-	maxBackgroundWorkers           = 4
-	maxInboxTransientRetries       = 2
-	maxParallelToolCalls           = 12
-	maxConcurrentLocalCompute      = 2
+	maxToolRounds                 = 1000
+	defaultQuietPrepMaxToolRounds = 4
+	defaultDelegatedMaxToolRounds = 20
+	maxConcurrentWorkers          = 8
+	maxBackgroundWorkers          = 4
+	maxInboxTransientRetries      = 2
+	maxParallelToolCalls          = 12
+	maxConcurrentLocalCompute     = 2
 
 	// FrontierEscalationTool is the synthetic HITL approval tool name used when gating frontier model escalation.
 	FrontierEscalationTool = "frontier_escalation"

@@ -121,6 +121,14 @@ func upgradeLegacyModel(raw, fallback string) string {
 	return clean
 }
 
+// normalizeBackgroundMaxToolRounds maps unset or non-positive values to the default and clamps the rest.
+func normalizeBackgroundMaxToolRounds(rounds int) int {
+	if rounds <= 0 {
+		return DefaultBackgroundMaxToolRounds
+	}
+	return min(max(rounds, MinBackgroundMaxToolRounds), MaxBackgroundMaxToolRounds)
+}
+
 // NormalizeConfig fills missing defaults and cleans fields.
 func NormalizeConfig(cfg Config) Config {
 	def := DefaultConfig()
@@ -137,6 +145,7 @@ func NormalizeConfig(cfg Config) Config {
 	if cfg.ObserverIdleMinutes < 0 {
 		cfg.ObserverIdleMinutes = 0
 	}
+	cfg.BackgroundMaxToolRounds = normalizeBackgroundMaxToolRounds(cfg.BackgroundMaxToolRounds)
 	if cfg.WidgetActionTTLMinutes != nil {
 		clamped := min(max(*cfg.WidgetActionTTLMinutes, 0), MaxWidgetActionTTLMinutes)
 		cfg.WidgetActionTTLMinutes = &clamped
