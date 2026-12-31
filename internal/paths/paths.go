@@ -232,6 +232,11 @@ func AssistantStateDirForUser(username string) string {
 	return filepath.Join(homeDir(), ".fleet-assistant")
 }
 
+// AssistantLogPath returns the isolated assistant daemon's log path, resolved from any user's process.
+func AssistantLogPath() string {
+	return filepath.Join(AssistantStateDirForUser(DefaultAssistantUser), "assistant.log")
+}
+
 // AssistantRunDir returns FLEET_ASSISTANT_RUN_DIR if set, otherwise DefaultAssistantRunDir.
 func AssistantRunDir() string {
 	if v := os.Getenv("FLEET_ASSISTANT_RUN_DIR"); v != "" {

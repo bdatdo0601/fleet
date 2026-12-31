@@ -146,10 +146,15 @@ func (e *Engine) synthesizeStage3Batch(
 
 func applyRouteMetadataToDecision(dec *triageDecisionItem, rt triageRouteDecision, item stage2LLMRequestPacket) {
 	dec.DigestID = item.Packet.ID
-	if item.ActiveBrief != nil || rt.TargetBriefingID != "" {
+	switch {
+	case rt.TargetBriefingID != "":
+		// The routed target can be missing from the active board, so ActiveBrief may be nil here.
 		dec.Action = "update_briefing"
-		dec.TargetBriefingID = cmp.Or(rt.TargetBriefingID, item.ActiveBrief.ID)
-	} else {
+		dec.TargetBriefingID = rt.TargetBriefingID
+	case item.ActiveBrief != nil:
+		dec.Action = "update_briefing"
+		dec.TargetBriefingID = item.ActiveBrief.ID
+	default:
 		dec.Action = "create_briefing"
 	}
 	if len(rt.AbsorbBriefingIDs) > 0 {

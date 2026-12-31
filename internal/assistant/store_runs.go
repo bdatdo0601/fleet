@@ -55,6 +55,8 @@ type AssistantRun struct {
 	Round            int             `json:"round"`
 	PausedLimitRound int             `json:"paused_limit_round,omitempty"`
 	RestartCount     int             `json:"restart_count"`
+	StalledRestarts  int             `json:"stalled_restarts"` // restarts since the run last completed a new round
+	RestartRound     int             `json:"restart_round"`    // round reached at the most recent restart
 	Usage            StreamUsage     `json:"usage"`
 	Notes            []string        `json:"notes,omitempty"`
 	Reasoning        string          `json:"reasoning,omitempty"`
@@ -88,7 +90,8 @@ type RunStep struct {
 
 const runSelectCols = `id, inbox_event_id, origin_source, channel_id, topic_id, context_epoch, status, model,
 	round, paused_limit_round, restart_count, usage_json, notes_json, reasoning, widgets_json, last_ui_text,
-	topic_resolved, visibility, lane, approval_policy, result_summary, result_json, escalated_topic_id, created_at, updated_at`
+	topic_resolved, visibility, lane, approval_policy, result_summary, result_json, escalated_topic_id, created_at, updated_at,
+	stalled_restarts, restart_round`
 
 func scanAssistantRun(scanner interface{ Scan(...any) error }) (AssistantRun, error) {
 	var r AssistantRun
@@ -98,6 +101,7 @@ func scanAssistantRun(scanner interface{ Scan(...any) error }) (AssistantRun, er
 		&r.ID, &r.InboxEventID, &r.OriginSource, &r.ChannelID, &r.TopicID, &r.ContextEpoch, &r.Status, &r.Model,
 		&r.Round, &r.PausedLimitRound, &r.RestartCount, &usageRaw, &notesRaw, &r.Reasoning, &widgetsRaw, &r.LastUIText,
 		&topicRes, &r.Visibility, &r.Lane, &r.ApprovalPolicy, &r.ResultSummary, &r.ResultJSON, &r.EscalatedTopicID, &r.CreatedAt, &r.UpdatedAt,
+		&r.StalledRestarts, &r.RestartRound,
 	); err != nil {
 		return AssistantRun{}, err
 	}
@@ -155,6 +159,16 @@ func lookupInboxSource(q interface{ QueryRow(string, ...any) *sql.Row }, inboxEv
 	return strings.TrimSpace(src)
 }
 
+// noteRestart counts a restart and tracks whether the run advanced since the previous one.
+func (r *AssistantRun) noteRestart() {
+	r.RestartCount++
+	if r.Round > r.RestartRound {
+		r.StalledRestarts = 0
+	}
+	r.StalledRestarts++
+	r.RestartRound = r.Round
+}
+
 // CreateOrResumeRun creates a new AssistantRun for inboxEventID or increments restart_count when resuming an interrupted one.
 func (s *Store) CreateOrResumeRun(inboxEventID int64, channelID, topicID string, epoch int, model string) (AssistantRun, bool, error) {
 	s.mu.Lock()
@@ -173,7 +187,7 @@ func (s *Store) CreateOrResumeRun(inboxEventID int64, channelID, topicID string,
 		if existing.OriginSource == "" {
 			existing.OriginSource = lookupInboxSource(s.db, inboxEventID)
 		}
-		existing.RestartCount++
+		existing.noteRestart()
 		existing.Status = RunStatusRunning
 		if existing.TopicID == "" && strings.TrimSpace(topicID) != "" {
 			existing.TopicID = strings.TrimSpace(topicID)
@@ -183,8 +197,8 @@ func (s *Store) CreateOrResumeRun(inboxEventID int64, channelID, topicID string,
 		}
 		existing.UpdatedAt = now
 		if _, uErr := s.db.Exec(
-			`UPDATE assistant_runs SET origin_source = ?, restart_count = ?, status = ?, topic_id = ?, model = ?, updated_at = ? WHERE id = ?`,
-			existing.OriginSource, existing.RestartCount, existing.Status, existing.TopicID, existing.Model, now, existing.ID,
+			`UPDATE assistant_runs SET origin_source = ?, restart_count = ?, stalled_restarts = ?, restart_round = ?, status = ?, topic_id = ?, model = ?, updated_at = ? WHERE id = ?`,
+			existing.OriginSource, existing.RestartCount, existing.StalledRestarts, existing.RestartRound, existing.Status, existing.TopicID, existing.Model, now, existing.ID,
 		); uErr != nil {
 			return AssistantRun{}, false, uErr
 		}
@@ -241,12 +255,12 @@ func (s *Store) ReopenRunForResume(runID string, newInboxEventID int64) (Assista
 		if run.OriginSource == "" {
 			run.OriginSource = lookupInboxSource(s.db, run.InboxEventID)
 		}
-		run.RestartCount++
+		run.noteRestart()
 		run.Status = RunStatusRunning
 		run.UpdatedAt = now
 		if _, err := s.db.Exec(
-			`UPDATE assistant_runs SET origin_source = ?, restart_count = ?, status = ?, updated_at = ? WHERE id = ?`,
-			run.OriginSource, run.RestartCount, run.Status, now, run.ID,
+			`UPDATE assistant_runs SET origin_source = ?, restart_count = ?, stalled_restarts = ?, restart_round = ?, status = ?, updated_at = ? WHERE id = ?`,
+			run.OriginSource, run.RestartCount, run.StalledRestarts, run.RestartRound, run.Status, now, run.ID,
 		); err != nil {
 			return AssistantRun{}, false, err
 		}
@@ -271,10 +285,12 @@ func (s *Store) ReopenRunForResume(runID string, newInboxEventID int64) (Assista
 	run.InboxEventID = newInboxEventID
 	run.Status = RunStatusRunning
 	run.RestartCount = 0
+	run.StalledRestarts = 0
+	run.RestartRound = run.Round
 	run.UpdatedAt = now
 	if _, err := tx.Exec(
-		`UPDATE assistant_runs SET origin_source = ?, inbox_event_id = ?, status = ?, paused_limit_round = ?, restart_count = 0, updated_at = ? WHERE id = ?`,
-		run.OriginSource, run.InboxEventID, run.Status, run.PausedLimitRound, now, run.ID,
+		`UPDATE assistant_runs SET origin_source = ?, inbox_event_id = ?, status = ?, paused_limit_round = ?, restart_count = 0, stalled_restarts = 0, restart_round = ?, updated_at = ? WHERE id = ?`,
+		run.OriginSource, run.InboxEventID, run.Status, run.PausedLimitRound, run.RestartRound, now, run.ID,
 	); err != nil {
 		return AssistantRun{}, false, err
 	}

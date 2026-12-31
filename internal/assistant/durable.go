@@ -10,7 +10,8 @@ import (
 )
 
 const (
-	defaultMaxRunRestarts     = 5
+	defaultMaxRunRestarts     = 5  // consecutive restarts without a new round
+	maxTotalRunRestarts       = 25 // all restarts, so a run that advances and crashes repeatedly still stops
 	runStepRetention          = 24 * time.Hour
 	runRowRetention           = 7 * 24 * time.Hour
 	maxReplayRoundsOnContinue = 40

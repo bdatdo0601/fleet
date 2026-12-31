@@ -17,6 +17,11 @@ func (e *Engine) effectiveMaxRunRestarts() int {
 	return defaultMaxRunRestarts
 }
 
+// runRestartsExhausted reports whether run stopped advancing across restarts or hit the total restart cap.
+func (e *Engine) runRestartsExhausted(run *AssistantRun) bool {
+	return run.StalledRestarts >= e.effectiveMaxRunRestarts() || run.RestartCount >= maxTotalRunRestarts
+}
+
 func (e *Engine) acquireTurnRun(ch Channel, opts turnOptions) (*AssistantRun, bool, error) {
 	if e == nil || e.store == nil || (opts.EventID <= 0 && opts.ResumeRunID == "") {
 		return nil, false, nil

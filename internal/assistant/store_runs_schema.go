@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS assistant_runs (
   round              INTEGER NOT NULL DEFAULT 0,
   paused_limit_round INTEGER NOT NULL DEFAULT 0,
   restart_count      INTEGER NOT NULL DEFAULT 0,
+  stalled_restarts   INTEGER NOT NULL DEFAULT 0,
+  restart_round      INTEGER NOT NULL DEFAULT 0,
   usage_json         TEXT NOT NULL DEFAULT '{}',
   notes_json         TEXT NOT NULL DEFAULT '[]',
   reasoning          TEXT NOT NULL DEFAULT '',
@@ -157,6 +159,8 @@ func missingAssistantRunColumns(cols map[string]bool) []string {
 	}{
 		{"origin_source", `ALTER TABLE assistant_runs ADD COLUMN origin_source TEXT NOT NULL DEFAULT ''`},
 		{"paused_limit_round", `ALTER TABLE assistant_runs ADD COLUMN paused_limit_round INTEGER NOT NULL DEFAULT 0`},
+		{"stalled_restarts", `ALTER TABLE assistant_runs ADD COLUMN stalled_restarts INTEGER NOT NULL DEFAULT 0`},
+		{"restart_round", `ALTER TABLE assistant_runs ADD COLUMN restart_round INTEGER NOT NULL DEFAULT 0`},
 		{"visibility", `ALTER TABLE assistant_runs ADD COLUMN visibility TEXT NOT NULL DEFAULT 'chat'`},
 		{"lane", `ALTER TABLE assistant_runs ADD COLUMN lane TEXT NOT NULL DEFAULT ''`},
 		{"approval_policy", `ALTER TABLE assistant_runs ADD COLUMN approval_policy TEXT NOT NULL DEFAULT ''`},
