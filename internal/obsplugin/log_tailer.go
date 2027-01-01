@@ -129,7 +129,7 @@ func (t *LogTailer) PollOnce(ctx context.Context) {
 func (t *LogTailer) discoverTargets() []logTarget {
 	var out []logTarget
 	if t.stateDir != "" {
-		for _, svc := range []string{"serve", "ddns", "slacker", "proxy", "assistant"} {
+		for _, svc := range []string{"serve", "ddns", "slacker", "proxy"} {
 			out = append(out, logTarget{
 				service: svc,
 				source:  "core",
@@ -137,6 +137,7 @@ func (t *LogTailer) discoverTargets() []logTarget {
 			})
 		}
 		out = append(out,
+			logTarget{service: "assistant", source: "core", path: paths.AssistantLogPath()},
 			logTarget{service: "edge", source: "core", path: defaultSystemEdgeLog},
 			logTarget{service: "sync", source: "core", path: defaultSystemSyncLog},
 			logTarget{service: "nebula", source: "core", path: defaultSystemNebulaLog},

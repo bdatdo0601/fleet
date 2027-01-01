@@ -225,7 +225,7 @@ func (e *Engine) runAgentTurn(ctx context.Context, cfg Config, ch Channel, sourc
 		committedDigestIDs:  make(map[string]struct{}),
 	}
 	if ts.run != nil {
-		if ts.run.RestartCount >= e.effectiveMaxRunRestarts() {
+		if e.runRestartsExhausted(ts.run) {
 			stopMsg := fmt.Sprintf("Stopped after %d interrupted restarts to prevent a crash loop. Send a new message to retry.", ts.run.RestartCount)
 			return e.finalizeAgentTurnWithRun(ctx, cfg, ch, model, stopMsg, ts.run.Usage, ts.widgets, ts.steps, ts.run.Reasoning, ts.run.Notes, route, opts, ts.run.TopicResolved, ts.turnAlert, ts.run, RunStatusFailed)
 		}
